@@ -4,7 +4,7 @@ use rune::{Chord, ChordKey, ChordMod};
 use strata_components::footer::reference::{
     self as reference, Context, ReferenceKeys, ReferenceLabels, ShortcutData,
 };
-use strata_core::i18n::{integer, tr};
+use strata_core::i18n::{count, tr};
 use strata_desktop::keys::{
     self, Binding, Command, Key, Keys, Modifiers, Shown,
     bindings::{
@@ -113,67 +113,83 @@ pub(super) fn labels() -> ReferenceLabels {
     ReferenceLabels {
         title: tr("Keyboard shortcuts"),
         search: tr("Search actions or keys…"),
-        categories: String::new(),
-        all: "All".to_owned(),
-        results: String::new(),
+        categories: tr("Categories"),
+        all: tr("All"),
+        results: tr("Shortcuts"),
         no_match: tr("No matching shortcuts"),
-        count: std::rc::Rc::new(|count| integer(count as u64)),
+        count: std::rc::Rc::new(|n| count("shortcuts", n)),
+        matches: std::rc::Rc::new(|n| count("matching_shortcuts", n)),
         note: note(),
     }
 }
 
-/// `reference_note`, hint by hint.
+/// `reference_note`, hint by hint; unbound commands are omitted.
 fn note() -> Vec<String> {
-    let label = |keys| keys::label(&keys);
-    rust_i18n::t!(
-        "%{category_keys} categories · %{search_keys} search · %{list_keys} list · %{move_keys} move · %{cycle_keys} cycle · %{close_keys} close",
-        category_keys = label(Keys::One(REFERENCE_CATEGORIES.shown())),
-        search_keys = label(Keys::One(REFERENCE_SEARCH.shown())),
-        list_keys = label(Keys::One(REFERENCE_LIST.shown())),
-        move_keys = label(Keys::Any(shown![
-            DOWN.alternate(1),
-            UP.alternate(1),
-            UP.alternate(0),
-            DOWN.alternate(0)
-        ])),
-        cycle_keys = label(Keys::One(FOCUS_NEXT.shown())),
-        close_keys = label(Keys::One(ESCAPE.shown()))
-    )
-    .split(" · ")
-    .map(str::to_owned)
+    let hint = |keys, template| {
+        let keys = keys::label(&keys);
+        (!keys.is_empty()).then(|| rust_i18n::t!(template, keys = keys).into_owned())
+    };
+    [
+        hint(
+            Keys::One(REFERENCE_CATEGORIES.shown()),
+            "%{keys} categories",
+        ),
+        hint(Keys::One(REFERENCE_SEARCH.shown()), "%{keys} search"),
+        hint(Keys::One(REFERENCE_LIST.shown()), "%{keys} list"),
+        hint(
+            Keys::Any(shown![
+                DOWN.alternate(1),
+                UP.alternate(1),
+                UP.alternate(0),
+                DOWN.alternate(0)
+            ]),
+            "%{keys} move",
+        ),
+        hint(Keys::One(FOCUS_NEXT.shown()), "%{keys} cycle"),
+        hint(Keys::One(ESCAPE.shown()), "%{keys} close"),
+    ]
+    .into_iter()
+    .flatten()
     .collect()
 }
 
 pub(super) fn panel_keys(tenxer: bool) -> ReferenceKeys {
-    let mut toggle = chords(REFERENCE);
-    if tenxer {
-        for tilde in ReferenceKeys::tenxer().toggle {
-            if !toggle.contains(&tilde) {
-                toggle.push(tilde);
-            }
+    let map = if tenxer {
+        keys::Map::Tenxer
+    } else {
+        keys::Map::Default
+    };
+    let mut toggle = chords(REFERENCE, map);
+    // Keep the US Shift+` chord only while `~` is still bound so non-Latin layouts close from
+    // categories/results without reintroducing `~` after the user unbinds it.
+    if toggle.contains(&Chord::new(ChordKey::Char('~'))) {
+        let us_tilde = reference::tilde();
+        if !toggle.contains(&us_tilde) {
+            toggle.push(us_tilde);
         }
     }
     ReferenceKeys {
         toggle,
-        categories: chords(REFERENCE_CATEGORIES),
-        search: chords(REFERENCE_SEARCH),
-        list: chords(REFERENCE_LIST),
+        categories: chords(REFERENCE_CATEGORIES, map),
+        search: chords(REFERENCE_SEARCH, map),
+        list: chords(REFERENCE_LIST, map),
     }
 }
 
-fn chords(command: Command) -> Vec<Chord> {
+fn chords(command: Command, map: keys::Map) -> Vec<Chord> {
     Shown::Command(command)
-        .bindings(keys::Map::active())
+        .bindings(map)
         .into_iter()
         .filter_map(chord)
         .collect()
 }
 
-fn chord(binding: Binding) -> Option<Chord> {
+pub(crate) fn chord(binding: Binding) -> Option<Chord> {
     let key = binding.key();
     let named = [
         (Key::Return, ChordKey::Enter),
         (Key::Tab, ChordKey::Tab),
+        (Key::ISO_Left_Tab, ChordKey::Tab),
         (Key::Escape, ChordKey::Escape),
         (Key::BackSpace, ChordKey::Backspace),
         (Key::Delete, ChordKey::Delete),
@@ -187,6 +203,9 @@ fn chord(binding: Binding) -> Option<Chord> {
         (Key::Up, ChordKey::Up),
         (Key::Down, ChordKey::Down),
         (Key::Menu, ChordKey::ContextMenu),
+        (Key::Print, ChordKey::PrintScreen),
+        (Key::Scroll_Lock, ChordKey::ScrollLock),
+        (Key::Pause, ChordKey::Pause),
     ];
     let function = key
         .keysym()

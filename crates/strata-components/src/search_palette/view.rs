@@ -22,10 +22,10 @@ use super::{
     BAR_GAP, BAR_HEIGHT, FOOTER_GAP, FOOTER_HEIGHT, HINT_GAP, HINT_ICON, PAD_X, PANEL_WIDTH,
     RESULTS_HEIGHT, ROW_GAP, STATUS_PAD_X, STATUS_PAD_Y, field, option_key, results_key,
 };
-use crate::contract::{MatchedText, Point};
+use crate::contract::{Entry, EntryId, EntryKind, MatchedText, OwnedGlyph, Point};
 use crate::dialog::DialogShell;
 use crate::scroll::{BarLook, overlay};
-use crate::thumbnails::{Step, ThumbnailStore, picture};
+use crate::thumbnails::{Step, ThumbnailStore, entry_glyph, picture};
 
 pub(super) type Emit<S> = Rc<dyn Fn(&mut S, PaletteIntent, &mut Tx)>;
 type Visible<S> = Rc<dyn Fn(&mut S, Range<usize>) -> bool>;
@@ -55,6 +55,8 @@ pub(super) struct Ctx<S> {
     pub reveal: Rc<[Chord]>,
     /// Whether a middle click opens a result ([`SearchPalette::middle_click_opens`]).
     pub middle_opens: bool,
+    /// Whether secondary presses on the field emit [`PaletteIntent::FieldMenu`].
+    pub field_menu: bool,
 }
 
 pub struct SearchPalette<S> {
@@ -68,6 +70,7 @@ pub struct SearchPalette<S> {
     return_focus_on_open: Option<String>,
     reduced_motion: bool,
     middle_opens: bool,
+    field_menu: bool,
     emit: Emit<S>,
 }
 
@@ -88,6 +91,7 @@ impl<S: 'static> SearchPalette<S> {
             return_focus_on_open: None,
             reduced_motion: false,
             middle_opens: true,
+            field_menu: true,
             emit: Rc::new(|_, _, _| {}),
         }
     }
@@ -127,6 +131,13 @@ impl<S: 'static> SearchPalette<S> {
         self
     }
 
+    /// Whether secondary presses on the field emit [`PaletteIntent::FieldMenu`] instead of
+    /// reaching Rune's native field menu (`App::on_field_menu`). Enabled by default.
+    pub fn field_menu(mut self, emit: bool) -> Self {
+        self.field_menu = emit;
+        self
+    }
+
     /// Where the palette's intents go.
     pub fn on_intent(mut self, f: impl Fn(&mut S, PaletteIntent, &mut Tx) + 'static) -> Self {
         self.emit = Rc::new(f);
@@ -153,6 +164,7 @@ impl<S: 'static> SearchPalette<S> {
             new_tab: self.new_tab.into(),
             reveal: self.reveal.into(),
             middle_opens: self.middle_opens,
+            field_menu: self.field_menu,
         };
         let mode = state.mode();
         let title = mode.map_or(String::new(), |m| m.title.clone());
@@ -394,9 +406,9 @@ impl<S: 'static> Rows<S> {
         let thumb = self
             .thumbs
             .and_then(|(store, step)| Some((store(s), step, item.thumb?)))
-            .filter(|(store, _, _)| store.enabled());
+            .filter(|(store, _, _)| store.enabled() && item.glyph.is_none());
         let mut h = DefaultHasher::new();
-        item.hash(&mut h);
+        hash_item(item, &mut h);
         active.hash(&mut h);
         self.look_key.hash(&mut h);
         if let Some((store, step, key)) = thumb {
@@ -473,18 +485,24 @@ fn row_content<S>(
 ) -> El {
     let look = &rows.look;
     let k = &look.kit;
-    let glyph = match (rows.kind, item.icon) {
+    let fallback = match (rows.kind, item.icon) {
         (ResultKind::Folders, IconName::File) => IconName::Folder,
         (_, name) => name,
     };
-    let art = item
+    let kind = if rows.kind == ResultKind::Folders || fallback == IconName::Folder {
+        EntryKind::Folder
+    } else {
+        EntryKind::File
+    };
+    let icon_key = item
         .icon_key
         .as_deref()
-        .and_then(|key| look.icon_named(key))
-        .unwrap_or_else(|| look.icon(glyph));
-    let icon_el = icon(art, look.icon_size.lg)
-        .color(k.c.icon_accent)
-        .a11y_hidden();
+        .filter(|key| look.icon_named(key).is_some())
+        .unwrap_or_else(|| fallback.id());
+    let entry = Entry::new(EntryId::new(0), &item.label, kind, icon_key)
+        .maybe_glyph(item.glyph.as_ref().map(OwnedGlyph::as_glyph))
+        .maybe_color(item.color);
+    let icon_el = entry_glyph(look, entry, look.icon_size.lg, k.c.icon_accent);
     let pic = match thumb {
         Some(t) => picture(t, icon_el, PALETTE_THUMB, PALETTE_THUMB),
         None => row()
@@ -548,7 +566,7 @@ fn result_row<S: 'static>(
     let k = &look.kit;
     let actions = row_actions(rows, &item.id, handler);
     let (press_box, press_opt) = (actions.press.clone(), actions.press);
-    let (menu_box, menu_opt) = (actions.menu.clone(), actions.menu);
+    let menu_box = actions.menu;
     let middle = actions.middle;
     let pressable = col()
         .key(format!("result-{}", escape(&item.id)))
@@ -562,7 +580,7 @@ fn result_row<S: 'static>(
         .on_middle_press(move |s, tx| middle(s, tx))
         .on_secondary_press(move |s, p, tx| menu_box(s, p, tx))
         .child(row_content(rows, item, active, thumb))
-        .child(rule(k.c.border_weak));
+        .child(rule(k.c.border_muted));
     col()
         .role("option")
         // Strata names a row by its full path.
@@ -571,8 +589,9 @@ fn result_row<S: 'static>(
         .w_full()
         .h(look.row.palette)
         .preserve_focus_on_press(true)
+        // Secondary press stays on the inner pointer box so `active_descendant` does not steal
+        // `Menu` / `Shift+F10` from the focused search field's text-editing menu.
         .on_press_tx(move |s, tx| press_opt(s, tx))
-        .on_secondary_press(move |s, p, tx| menu_opt(s, p, tx))
         .child(pressable)
 }
 
@@ -594,12 +613,16 @@ fn footer<S: 'static>(cx: &Ctx<S>, look: &Look, state: &PaletteState, mode: &Pal
     let mut hints = row()
         .key(format!("{}-footer", cx.key))
         .w_full()
-        .h(FOOTER_HEIGHT)
+        .min_h(FOOTER_HEIGHT)
         .px(PAD_X)
-        .gap(FOOTER_GAP)
+        .py(look.space.sm)
+        .gaps(look.space.sm, FOOTER_GAP)
         .items_center()
+        .flex_wrap()
         .fill(k.c.surface_weak);
     for hint in &mode.hints {
+        // Under flex-wrap, each hint wraps onto its own line at natural width before shrinking;
+        // `.shrink()` only caps a single hint wider than the entire footer row.
         let mut h = row().gap(HINT_GAP).items_center().min_w(0.0).shrink();
         if let Some(name) = hint.icon {
             h = h.child(
@@ -624,9 +647,10 @@ fn footer<S: 'static>(cx: &Ctx<S>, look: &Look, state: &PaletteState, mode: &Pal
                 .role("note")
                 .label(mode.partial.clone())
                 .description(causes.to_owned())
-                .help(causes.to_owned())
                 .gap(HINT_GAP)
                 .items_center()
+                .min_w(0.0)
+                .shrink()
                 .child(
                     icon(look.icon(IconName::Warning), HINT_ICON + 1.0)
                         .color(k.c.text_accent)
@@ -636,11 +660,28 @@ fn footer<S: 'static>(cx: &Ctx<S>, look: &Look, state: &PaletteState, mode: &Pal
                     text(mode.partial.clone())
                         .font(k.ty.small)
                         .color(k.c.text_accent)
+                        .truncate()
                         .a11y_hidden(),
                 ),
         );
     }
     col().w_full().child(rule(k.c.border_base)).child(hints)
+}
+
+/// Everything in a result item that affects its rendered row, as memo hash input.
+fn hash_item(item: &PaletteItem, h: &mut impl Hasher) {
+    item.id.hash(h);
+    item.label.hash(h);
+    item.matched.hash(h);
+    item.detail.hash(h);
+    item.detail_matched.hash(h);
+    item.icon.hash(h);
+    item.icon_key.hash(h);
+    item.glyph.hash(h);
+    item.color
+        .map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits))
+        .hash(h);
+    item.thumb.hash(h);
 }
 
 /// Everything in the look a row reads, as a memo version.

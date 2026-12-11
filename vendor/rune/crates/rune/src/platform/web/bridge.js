@@ -90,7 +90,7 @@ function isPlainCopyChord(event) {
 
 function browserShortcut(event, inField = false) {
     const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
-    if (event.key === 'F5' || event.key === 'F12') return true;
+    if (event.key === 'F5' || event.key === 'F12' || BROWSER_NAV_KEYS.includes(event.key)) return true;
     if (!chord) return false;
     const k = event.key.toLowerCase();
     // With Alt only the developer tools' chords are the browser's: Ctrl+Alt+W and the like are
@@ -134,6 +134,8 @@ const SCROLL_KEYS = [' ', 'PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'Arrow
 const FUNCTION_KEY = /^F([1-9]|1\d|2[0-4])$/;
 // Hardware media transport keys Rune parses when opted in via `App::media_keys`.
 const MEDIA_KEYS = ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaTrackNext', 'MediaTrackPrevious', 'MediaStop', 'MediaFastForward', 'MediaRewind'];
+// Dedicated browser/history navigation keys; left un-prevented unless a Rune handler consumes them.
+const BROWSER_NAV_KEYS = ['BrowserBack', 'BrowserForward'];
 
 const graphemeSegmenter = typeof Intl?.Segmenter === 'function'
     ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -752,11 +754,12 @@ export function mount(canvas, callback, embedded, fitHeight, page) {
             // focused fields receive them as canvas focus does.
             const functionKey = FUNCTION_KEY.test(event.key) && !browserShortcut(event, inField);
             const mediaKey = h.mediaKeys && MEDIA_KEYS.includes(event.key);
+            const browserNavKey = BROWSER_NAV_KEYS.includes(event.key);
             // When no Rune text field is active, single printable characters are control/shortcut
             // keys (matching canvas focus) rather than text input for the hidden proxy.
             const printableKey = !inField && !chord && typeof event.key === 'string'
                 && Array.from(event.key).length === 1 && !/[\u0000-\u001f\u007f-\u009f]/.test(event.key);
-            if (!chord && !functionKey && !mediaKey && !printableKey && !editing.includes(event.key)) return;
+            if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableKey && !editing.includes(event.key)) return;
             if (inField && chord && event.key.toLowerCase() === 'v') return;
             // Browser-reserved chords stay un-prevented unless a Rune handler consumes them
             // synchronously (signaled via `syncKey`), while text-editing chords always preventDefault.
@@ -2032,8 +2035,9 @@ function itemStyle(h, item, origin) {
     if (item.k === 'image' || item.k === 'button' || item.k === 'progressbar' || item.k === 'textbox') return css + 'overflow:hidden;pointer-events:none;font:14px/1.25 sans-serif;';
     const fs = item.s || 14;
     if (!item.f) return css + `font:${fs}px/1.25 sans-serif;overflow:hidden;white-space:pre-wrap;pointer-events:none;`;
-    const [fam, weight, lh, tracking, italic, align] = item.f;
-    css += `font:${italic ? 'italic ' : ''}${weight} ${fs}px/${lh}px ${family(fam)};letter-spacing:${tracking}px;text-align:${align};white-space:pre-wrap;overflow-wrap:break-word;overflow:visible;`;
+    const [fam, weight, lh, tracking, italic, align, textTransform] = item.f;
+    const tt = (textTransform === 'uppercase' || textTransform === 'lowercase') ? `text-transform:${textTransform};` : '';
+    css += `font:${italic ? 'italic ' : ''}${weight} ${fs}px/${lh}px ${family(fam)};letter-spacing:${tracking}px;text-align:${align};${tt}white-space:pre-wrap;overflow-wrap:break-word;overflow:visible;`;
     return css + (item.e ? 'pointer-events:auto;user-select:text;-webkit-user-select:text;cursor:text;' : 'pointer-events:none;user-select:none;-webkit-user-select:none;');
 }
 
@@ -2229,7 +2233,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     }
     const combobox = item.k === 'button' && item.o === 'combobox';
     const textbox = item.k === 'textbox';
-    const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton');
+    const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton' || item.o === 'scrollbar');
     if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl) {
         if (item.t) {
             if (el.getAttribute('aria-label') !== item.t) el.setAttribute('aria-label', item.t);
@@ -2939,6 +2943,39 @@ export function presented(h) {
     if (h.page) requestAnimationFrame(() => requestAnimationFrame(() => { if (!h.disposed) dropStatic(h); }));
 }
 
+// CSSOM `CSS.escape` for `#id` selectors (leading digits, `-<digit>`, lone `-`, etc.).
+export function cssEscape(value) {
+    const s = String(value);
+    if (typeof globalThis.CSS?.escape === 'function') return globalThis.CSS.escape(s);
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code === 0) { out += '\uFFFD'; continue; }
+        if (
+            (code >= 0x0001 && code <= 0x001f)
+            || code === 0x007f
+            || (i === 0 && code >= 0x0030 && code <= 0x0039)
+            || (i === 1 && code >= 0x0030 && code <= 0x0039 && s.charCodeAt(0) === 0x002d)
+        ) {
+            out += `\\${code.toString(16)} `;
+            continue;
+        }
+        if (i === 0 && s.length === 1 && code === 0x002d) { out += '\\-'; continue; }
+        if (
+            code >= 0x0080
+            || code === 0x002d || code === 0x005f
+            || (code >= 0x0030 && code <= 0x0039)
+            || (code >= 0x0041 && code <= 0x005a)
+            || (code >= 0x0061 && code <= 0x007a)
+        ) {
+            out += s.charAt(i);
+        } else {
+            out += `\\${s.charAt(i)}`;
+        }
+    }
+    return out;
+}
+
 function dropStatic(h) {
     if (h.disposed || h.swapped) return;
     const parts = [...document.querySelectorAll('[data-rune-static]')];
@@ -2968,7 +3005,7 @@ function dropStatic(h) {
         el.removeAttribute('data-rune-static');
         el.setAttribute('data-rune-static-hidden', '');
     }
-    const live = anchor && h.a11y.querySelector(`#${CSS.escape(anchor)}`);
+    const live = anchor && h.a11y.querySelector(`#${cssEscape(anchor)}`);
     if (live) {
         const delta = live.getBoundingClientRect().top - offset;
         // The export's CSS and the live layout differ by a pixel or two here and there; taking the

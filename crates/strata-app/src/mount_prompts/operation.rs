@@ -10,11 +10,24 @@ use gio::prelude::*;
 use rune::Tx;
 use strata_components::mount_prompts::{
     Choice, MountRequest, MountResponse, PasswordRequest, QuestionRequest, Remember, Secret,
+    looks_like_rejection,
 };
-use strata_core::i18n::{list, tr};
+use strata_core::{
+    i18n::{list, tr},
+    model::Location,
+};
+use strata_fs::{
+    app::typed_location_uri,
+    services::{
+        LocationValidationError, UriCredentials, sanitize_failure_message,
+        sanitize_uri_credentials, trust_question_result,
+    },
+};
 
 use super::{PromptTicket, next_id, open_prompt, withdraw_prompt};
 use crate::{App, slots::WeakLater};
+
+mod processes;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct MountCredentials {
@@ -88,6 +101,16 @@ impl RetryDefaults {
 }
 
 impl MountCredentials {
+    pub(crate) fn from_uri(credentials: UriCredentials) -> Self {
+        Self {
+            anonymous: false,
+            username: credentials.username,
+            domain: credentials.domain.unwrap_or_default(),
+            password: credentials.password,
+            save: gio::PasswordSave::Never,
+        }
+    }
+
     pub(crate) fn from_response(response: &MountResponse) -> Option<Self> {
         match response {
             MountResponse::Anonymous => Some(Self {
@@ -109,6 +132,17 @@ impl MountCredentials {
     }
 }
 
+/// Strips embedded URI credentials into one-shot [`MountCredentials`] that are never saved.
+pub(crate) fn credentials_from_location_input(
+    input: &str,
+) -> Result<(String, Option<MountCredentials>), LocationValidationError> {
+    let Some(uri) = typed_location_uri(input).filter(|uri| uri.contains("://")) else {
+        return Ok((input.to_owned(), None));
+    };
+    let (sanitized, credentials) = sanitize_uri_credentials(uri)?;
+    Ok((sanitized, credentials.map(MountCredentials::from_uri)))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MountPromptDetails {
     pub(crate) message: String,
@@ -119,6 +153,20 @@ pub(crate) struct MountPromptDetails {
 }
 
 impl MountPromptDetails {
+    pub(crate) fn fallback(location: &Location) -> Self {
+        Self {
+            message: rust_i18n::t!(
+                "Enter your credentials for “%{value1}”.",
+                value1 = location.display_path()
+            )
+            .into_owned(),
+            default_user: String::new(),
+            default_domain: String::new(),
+            flags: fallback_ask_password_flags(location),
+            encrypted: false,
+        }
+    }
+
     pub(crate) fn password_request(
         &self,
         retry: bool,
@@ -149,6 +197,20 @@ impl MountPromptDetails {
     }
 }
 
+fn fallback_ask_password_flags(location: &Location) -> gio::AskPasswordFlags {
+    let flags = gio::AskPasswordFlags::NEED_USERNAME
+        | gio::AskPasswordFlags::NEED_PASSWORD
+        | gio::AskPasswordFlags::SAVING_SUPPORTED;
+    if location
+        .uri_value()
+        .is_some_and(|uri| uri.starts_with("smb://"))
+    {
+        flags | gio::AskPasswordFlags::NEED_DOMAIN | gio::AskPasswordFlags::ANONYMOUS_SUPPORTED
+    } else {
+        flags
+    }
+}
+
 /// How a mount operation ended, with non-secret retry defaults and what the backend asked for.
 pub(crate) struct MountOutcome {
     pub(crate) result: Result<(), glib::Error>,
@@ -166,6 +228,7 @@ type PendingPrompts = Rc<RefCell<Vec<(u64, Rc<Cell<bool>>)>>>;
 #[derive(Default)]
 pub(crate) struct OperationOptions {
     pub(crate) encrypted: bool,
+    pub(crate) host_key: bool,
     pub(crate) supplied: Option<MountCredentials>,
     pub(crate) on_prompt_open: Option<Rc<dyn Fn()>>,
     pub(crate) on_submitted: Option<Rc<dyn Fn()>>,
@@ -176,20 +239,24 @@ pub(crate) struct BoundOperation {
     operation: gio::MountOperation,
     later: WeakLater<App>,
     pending: PendingPrompts,
+    processes: processes::ProcessesState,
     attempted: Rc<RefCell<Option<RetryDefaults>>>,
     details: Rc<RefCell<Option<MountPromptDetails>>>,
+    question_declined: Rc<Cell<bool>>,
 }
 
 impl BoundOperation {
     pub(crate) fn new(later: WeakLater<App>, options: OperationOptions) -> Self {
         let operation = gio::MountOperation::new();
         let pending: PendingPrompts = Rc::default();
+        let processes = processes::ProcessesState::default();
         let initial_attempted = options
             .supplied
             .as_ref()
             .map(RetryDefaults::from_credentials);
         let attempted = Rc::new(RefCell::new(initial_attempted));
         let details = Rc::new(RefCell::new(None));
+        let question_declined = Rc::new(Cell::new(false));
 
         connect_ask_password(
             &operation,
@@ -205,18 +272,39 @@ impl BoundOperation {
                 on_submitted: options.on_submitted,
             },
         );
-        connect_ask_question(&operation, later.clone(), Rc::clone(&pending));
+        connect_ask_question(
+            &operation,
+            later.clone(),
+            QuestionState {
+                host_key: options.host_key,
+                pending: Rc::clone(&pending),
+                declined: Rc::clone(&question_declined),
+            },
+        );
+        processes::connect_show_processes(
+            &operation,
+            later.clone(),
+            Rc::clone(&pending),
+            processes.clone(),
+        );
         if let Some(on_progress) = options.on_unmount_progress {
             connect_unmount_progress(&operation, on_progress);
         }
-        connect_aborted(&operation, later.clone(), Rc::clone(&pending));
+        connect_aborted(
+            &operation,
+            later.clone(),
+            Rc::clone(&pending),
+            processes.clone(),
+        );
 
         Self {
             operation,
             later,
             pending,
+            processes,
             attempted,
             details,
+            question_declined,
         }
     }
 
@@ -225,9 +313,9 @@ impl BoundOperation {
     }
 
     pub(crate) fn finish(self, result: Result<(), glib::Error>) -> MountOutcome {
-        withdraw_all(&self.later, &self.pending);
+        withdraw_all(&self.later, &self.pending, &self.processes);
         MountOutcome {
-            result,
+            result: trust_question_result(result, self.question_declined.get()),
             attempted: self.attempted.borrow().clone(),
             details: self.details.borrow().clone(),
         }
@@ -236,7 +324,7 @@ impl BoundOperation {
 
 impl Drop for BoundOperation {
     fn drop(&mut self) {
-        withdraw_all(&self.later, &self.pending);
+        withdraw_all(&self.later, &self.pending, &self.processes);
     }
 }
 
@@ -275,7 +363,7 @@ fn connect_ask_password(
             on_open();
         }
         let retry = state.already_prompted.replace(true);
-        let request = info.password_request(retry, None);
+        let request = info.password_request(retry, state.attempted.borrow().as_ref());
         let op = op.clone();
         let attempted = Rc::clone(&state.attempted);
         let on_submitted = state.on_submitted.clone();
@@ -299,10 +387,61 @@ fn connect_ask_password(
     });
 }
 
+struct QuestionState {
+    host_key: bool,
+    pending: PendingPrompts,
+    declined: Rc<Cell<bool>>,
+}
+
+const GVFS_REJECTION_LABELS: [&str; 7] = [
+    "Cancel",
+    "Cancel Login",
+    "No",
+    "Reject",
+    "Deny",
+    "Abort",
+    "Disconnect",
+];
+
+fn gvfs_choice_rejects(label: &str) -> bool {
+    if looks_like_rejection(label) {
+        return true;
+    }
+    let normalized = label.trim().to_lowercase();
+    GVFS_REJECTION_LABELS.iter().any(|&english| {
+        let translated = glib::dgettext(Some("gvfs"), english).trim().to_lowercase();
+        !translated.is_empty()
+            && (normalized == translated || normalized.starts_with(&format!("{translated} ")))
+    })
+}
+
+fn mark_default_host_key_rejection(choices: &mut [Choice]) {
+    if choices.len() != 2 {
+        return;
+    }
+    if !choices.iter().any(|choice| choice.rejects) {
+        choices[1].rejects = true;
+    }
+}
+
+fn question_choices(raw: &glib::StrV, host_key: bool) -> Vec<Choice> {
+    let mut choices: Vec<Choice> = raw
+        .iter()
+        .map(|label| Choice {
+            label: label.as_str().to_owned(),
+            rejects: gvfs_choice_rejects(label.as_str()),
+        })
+        .collect();
+    if host_key {
+        mark_default_host_key_rejection(&mut choices);
+    }
+    choices
+}
+
 fn connect_ask_question(
     operation: &gio::MountOperation,
     later: WeakLater<App>,
-    pending: PendingPrompts,
+    state: QuestionState,
 ) {
     operation.connect_local("ask-question", false, move |values| {
         let op = values.first()?.get::<gio::MountOperation>().ok()?;
@@ -313,24 +452,38 @@ fn connect_ask_question(
             op.reply(gio::MountOperationResult::Unhandled);
             return None;
         }
+        let choices = question_choices(&choices, state.host_key);
+        let rejects: Vec<bool> = choices.iter().map(|choice| choice.rejects).collect();
+        let message = if state.host_key {
+            sanitize_failure_message(&message)
+        } else {
+            message
+        };
         let request = QuestionRequest {
             message,
-            choices: choices
-                .iter()
-                .map(|choice| Choice::new(choice.as_str()))
-                .collect(),
-            host_key: false,
+            choices,
+            host_key: state.host_key,
         };
+        let host_key = state.host_key;
+        let declined = Rc::clone(&state.declined);
         enqueue_prompt(
             &later,
-            &pending,
+            &state.pending,
             MountRequest::Question(request),
             move |response| match response {
                 MountResponse::Choice(index) => {
+                    if host_key && rejects.get(index).copied().unwrap_or(false) {
+                        declined.set(true);
+                    }
                     op.set_choice(i32::try_from(index).unwrap_or(i32::MAX));
                     op.reply(gio::MountOperationResult::Handled);
                 }
-                _ => op.reply(gio::MountOperationResult::Aborted),
+                _ => {
+                    if host_key {
+                        declined.set(true);
+                    }
+                    op.reply(gio::MountOperationResult::Aborted);
+                }
             },
         );
         None
@@ -348,8 +501,9 @@ fn connect_aborted(
     operation: &gio::MountOperation,
     later: WeakLater<App>,
     pending: PendingPrompts,
+    processes: processes::ProcessesState,
 ) {
-    operation.connect_aborted(move |_| withdraw_all(&later, &pending));
+    operation.connect_aborted(move |_| withdraw_all(&later, &pending, &processes));
 }
 
 fn enqueue_prompt(
@@ -372,7 +526,12 @@ fn enqueue_prompt(
     });
 }
 
-fn withdraw_all(later: &WeakLater<App>, pending: &PendingPrompts) {
+fn withdraw_all(
+    later: &WeakLater<App>,
+    pending: &PendingPrompts,
+    processes: &processes::ProcessesState,
+) {
+    processes.invalidate();
     let ids: Vec<u64> = pending
         .borrow_mut()
         .drain(..)
@@ -400,7 +559,7 @@ pub(crate) fn show_retry_prompt(
     previous: Option<&RetryDefaults>,
     on_submit: impl FnOnce(MountCredentials) + 'static,
     on_cancel: impl FnOnce() + 'static,
-) {
+) -> u64 {
     let retry = previous.is_some();
     let defaults = previous
         .cloned()
@@ -416,6 +575,7 @@ pub(crate) fn show_retry_prompt(
         }
     });
     open_prompt(app, MountRequest::Password(request), ticket);
+    id
 }
 
 /// Applies `credentials` onto a [`gio::MountOperation`] before replying `Handled`.
@@ -468,3 +628,6 @@ pub(crate) fn authentication_retry_message(
         .into_owned()
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -23,13 +23,15 @@ pub(super) fn cancels_pending_bookmark(browser: &Browser, event: &BrowserEvent) 
         BrowserEvent::NavigationStarting { .. } => true,
         BrowserEvent::FocusChanged { .. }
         | BrowserEvent::SelectionSetChanged { .. }
-        | BrowserEvent::SelectionSynced { .. } => !browser.focus_follows_external_change(),
+        | BrowserEvent::SelectionSynced { .. } => {
+            !browser.focus_follows_external_change() && !browser.focus_follows_background_load()
+        }
         _ => false,
     }
 }
 
 pub(super) fn on_entry_key(app: &mut App, call: &Call<'_>, _: &mut Tx) -> Outcome {
-    if call.press.is_some_and(|press| !press.is_modifier()) {
+    if call.press.is_some_and(super::keys::reads_press) {
         crate::open_with::cancel_target_lookup(app);
         if app.tenxer.bookmark_pending {
             cancel_chord(app);
@@ -225,3 +227,6 @@ fn apply_jump_outcome(app: &mut App, letter: char, outcome: JumpOutcome, tx: &mu
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -83,9 +83,17 @@ impl Columns {
         for depth in 0..open {
             self.hand_over(depth, browser);
         }
+        // Only a column the view itself made active is the browser's to follow. The browser
+        // may have moved on, into a child still loading, in an event not applied here yet.
         let active = self.state.active();
-        if active < open && browser.active_depth() != Some(active) {
-            browser.set_active_column(active);
+        let moved = self.published_active.replace(active) != Some(active);
+        if moved && active < open {
+            if browser.active_depth() != Some(active) {
+                browser.set_active_column(active);
+            }
+            if self.state.awaits_first(active) {
+                browser.select_first_on_load(active);
+            }
         }
         self.follow(browser, input);
     }
@@ -194,6 +202,7 @@ impl Columns {
     }
 
     pub(crate) fn end_gestures(&mut self) {
+        self.location_hold = None;
         self.state.reset();
         for depth in 0..self.state.len() {
             if let Some(column) = self.state.column_mut(depth) {

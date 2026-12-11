@@ -99,10 +99,11 @@ fn with_detail(label: El, detail: Option<&str>, look: &Look) -> El {
 }
 
 fn shows_tooltip(rcx: &RowCx<'_>) -> bool {
-    !rcx.state.renaming
+    rcx.hover_live
+        && !rcx.state.renaming
         && !rcx.state.marks.dragging
         && !rcx.state.marks.peek_anchor
-        && !rcx.entry.name.is_empty()
+        && !rcx.entry.shown_name().is_empty()
 }
 
 /// Version of column `serial`'s hover tooltip for `rcx`.
@@ -116,7 +117,45 @@ fn tooltip_version_in(p: &ColumnsParts<'_>, depth: Option<usize>, rcx: &RowCx<'_
     p.sources.tooltip_version(depth, rcx.index)
 }
 
-/// Column `serial`'s unconditional hover tooltip text for `rcx` (for example `"{name}\n{date}"`).
+fn column_width_in(p: &ColumnsParts<'_>, depth: Option<usize>) -> Option<f32> {
+    let depth = depth?;
+    let column = p.state.column(depth)?;
+    Some(
+        p.state
+            .drawn_width(depth, column, super::width::scale(p.look)),
+    )
+}
+
+fn column_trailing_inset(p: &ColumnsParts<'_>, depth: Option<usize>) -> f32 {
+    let bar_shown = depth
+        .and_then(|d| p.state.column(d))
+        .is_some_and(|c| c.collection.vertical_bar_shown());
+    crate::collection::element::row_trailing_inset(
+        p.look,
+        Some(crate::scroll::BarLook::column(p.look)),
+        bar_shown,
+    )
+}
+
+fn name_truncated(col_w: f32, trailing_inset: f32, rcx: &RowCx<'_>) -> bool {
+    let look = rcx.look;
+    let row_chrome = strata_kit::slots::collection::row_inset(look)
+        + trailing_inset
+        + 2.0 * look.space.xs
+        + look.icon_size.md
+        + look.space.sm;
+    let chevron = if rcx.entry.kind.is_folder_like() {
+        look.space.sm + look.icon_size.sm
+    } else {
+        0.0
+    };
+    let room = (col_w - row_chrome - chevron).max(0.0);
+    rune::text::advance(rcx.entry.shown_name(), look.kit.ty.ui_compact) > room + 0.5
+}
+
+/// Column `serial`'s hover tooltip text for `rcx`: the source's tooltip (for example
+/// `"{name}\n{date}"`), or the full shown name when no source tooltip exists and the label
+/// truncates.
 fn row_tooltip_in<'s>(
     p: &ColumnsParts<'s>,
     depth: Option<usize>,
@@ -126,9 +165,16 @@ fn row_tooltip_in<'s>(
         return None;
     }
     let depth = depth?;
-    p.sources
+    if let Some(tip) = p
+        .sources
         .tooltip(depth, rcx.index)
         .filter(|t| !t.is_empty())
+    {
+        return Some(tip);
+    }
+    let col_w = column_width_in(p, Some(depth))?;
+    let trailing = column_trailing_inset(p, Some(depth));
+    name_truncated(col_w, trailing, rcx).then(|| Cow::Owned(rcx.entry.shown_name().to_owned()))
 }
 
 pub(super) fn content<S: 'static>(sh: &Rc<Shared<S>>, serial: u64) -> ContentSlot<S> {
@@ -140,6 +186,8 @@ pub(super) fn content<S: 'static>(sh: &Rc<Shared<S>>, serial: u64) -> ContentSlo
             let mut h = std::hash::DefaultHasher::new();
             detail_text_in(&p, depth, rcx).hash(&mut h);
             tooltip_version_in(&p, depth, rcx).hash(&mut h);
+            column_width_in(&p, depth).map(f32::to_bits).hash(&mut h);
+            rune::text::font_epoch().hash(&mut h);
             h.finish()
                 ^ version_of(
                     shown_text_in(&p, depth, rcx, (v.show_sizes)(s)).as_deref(),
@@ -151,33 +199,27 @@ pub(super) fn content<S: 'static>(sh: &Rc<Shared<S>>, serial: u64) -> ContentSlo
             let p = (b.parts)(s);
             let depth = depth_in(&p, serial);
             let tooltip = row_tooltip_in(&p, depth, rcx);
-            let label = if tooltip.is_none() && shows_tooltip(rcx) {
-                label.help_when_truncated(rcx.entry.name.to_owned())
-            } else {
-                label
-            };
             let label = with_detail(label, detail_text_in(&p, depth, rcx).as_deref(), look);
             let mut middle = row().grow(1.0).h_full().min_w(0.0).center_y().child(label);
             let shown = shown_text_in(&p, depth, rcx, (b.show_sizes)(s));
-            let live = shown.is_some()
-                && depth
-                    .and_then(|d| p.state.column(d))
-                    .is_none_or(|c| c.collection.row_hover());
+            let live = shown.is_some() && rcx.hover_live;
             if let Some(t) = &shown {
                 middle = middle.child(chip(look, t, rcx, live));
             }
             let mut content = row()
                 .w_full()
                 .h_full()
-                .gap(look.space.sm)
+                .gap(look.space.md)
                 .center_y()
-                .child(row_icon)
+                .child(row_icon.ml(1.0))
                 .child(middle);
             if rcx.entry.kind.is_folder_like() {
                 content = content.child(folder_chevron(look, rcx));
             }
             if let Some(tip) = tooltip {
-                content = content.help(tip.into_owned());
+                content = content
+                    .help(crate::tooltip::wrappable(&tip).into_owned())
+                    .help_delay(crate::tooltip::ENTRY_DELAY_SECS);
             }
             if shown.is_some() {
                 let enter = if look.animations {
@@ -231,8 +273,7 @@ fn chip(look: &Look, t: &str, rcx: &RowCx<'_>, hover_live: bool) -> El {
         kit.c.surface_raised
     };
     let inset = tokens::badge_inset(look);
-    let inner_h = look.row.columns - 2.0 * super::view::ROW_GAP_Y;
-    let h = (inner_h - 2.0 * inset).max(1.0);
+    let h = (look.row.columns - 2.0 * inset).max(1.0);
     text(t.to_owned())
         .key(BADGE)
         .font(kit.ty.small)

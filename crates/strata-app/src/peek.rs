@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: MIT
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::{
+    cell::Cell,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use rune::{El, Tx};
 use strata_components::{
-    collection::element::{Collection, RowMarks},
-    contract::{EntryId, Rect},
-    folder_peek::{
-        Change, FolderPeek, More, Origin, PeekContents, PeekLabels, PeekState, PeekStatus,
+    collection::{
+        element::{Collection, RowMarks},
+        selection::Selection,
     },
+    contract::{EntryId, EntrySource, Rect},
+    folder_peek::{
+        Change, FolderPeek, More, Origin, PeekBehavior, PeekContents, PeekLabels, PeekState,
+        PeekStatus,
+    },
+    thumbnails::{Step, ThumbnailStore, Ticket, Viewport},
 };
 use strata_core::{
     i18n::tr,
@@ -25,6 +33,7 @@ use crate::{
     shell,
     single::SinglePane,
     slots::{Frame, Ids, Listener, Part, Place, Setup},
+    thumbnails::{self, Viewer},
 };
 
 #[cfg(test)]
@@ -39,6 +48,9 @@ pub(crate) struct Peek {
     entries: Vec<FileEntry>,
     rows: Column,
     ids: Ids,
+    thumbs: Viewer,
+    scale: Cell<f32>,
+    synced: Option<(u64, usize, Step)>,
 }
 
 impl Part for Peek {
@@ -51,8 +63,11 @@ impl Part for Peek {
             title: String::new(),
             status: PeekStatus::Loading,
             entries: Vec::new(),
-            rows: Column::new(Location::local("/"), true, None),
+            rows: Column::new(Location::local("/"), true, None).with_worn(setup.worn.clone()),
             ids: setup.ids.clone(),
+            thumbs: Viewer::new(setup.later.clone(), |_, _| None),
+            scale: Cell::new(1.0),
+            synced: None,
         }
     }
 
@@ -69,6 +84,11 @@ impl Part for Peek {
         }))
     }
 
+    fn customized(app: &mut App) {
+        let worn = shell::worn(app).clone();
+        app.peek.rows.set_worn(&worn);
+    }
+
     fn publish(app: &mut App) {
         close_once_moved(app);
         follow_preference(app);
@@ -82,17 +102,76 @@ impl Part for Peek {
     fn tab_hidden(app: &mut App, _: &mut Tx) {
         close(app);
     }
+
+    fn tab_shown(app: &mut App, _: &mut Tx) {
+        let worn = shell::worn(app).clone();
+        app.peek.rows.set_worn(&worn);
+    }
+
+    fn poll(app: &mut App, clock: f64, _: &mut Tx) -> bool {
+        poll_thumbnails(app, clock)
+    }
 }
 
 impl Peek {
     pub(crate) fn collect_ids(&self, out: &mut impl Extend<strata_components::contract::EntryId>) {
         self.rows.collect_ids(out);
     }
+
+    pub(crate) fn cancel_thumbnails(&mut self, tickets: &[Ticket]) {
+        self.thumbs.cancel(tickets);
+    }
+}
+
+/// The peeked folder's entry for `id`, for thumbnails of rows inside an open folder peek.
+pub(crate) fn entry(app: &App, id: EntryId) -> Option<&FileEntry> {
+    app.peek.state.target()?;
+    let index = app.peek.rows.index_of(id)?;
+    app.peek.entries.get(index)
+}
+
+fn thumb_parts(app: &mut App) -> (&mut Viewer, &mut ThumbnailStore) {
+    (&mut app.peek.thumbs, app.window.thumbnails_mut())
+}
+
+fn clear_thumbnails(app: &mut App) {
+    app.peek.synced = None;
+    if app.peek.thumbs.id().is_some() {
+        thumbnails::drop_viewer(app, thumb_parts);
+    }
+}
+
+fn poll_thumbnails(app: &mut App, clock: f64) -> bool {
+    if app.peek.state.target().is_none() {
+        if app.peek.thumbs.id().is_some() || app.peek.synced.is_some() {
+            clear_thumbnails(app);
+        }
+        return false;
+    }
+    let step = Step::for_tile(&app.look, app.look.icon_size.md, app.peek.scale.get());
+    let shown = app.peek.rows.len().min(PeekBehavior::STRATA.rows);
+    let version = app.peek.rows.thumb_version();
+    let store = app.window.thumbnails_mut();
+    app.peek.thumbs.fit(store, 1);
+    let mut pruned = false;
+    if let Some(id) = app.peek.thumbs.id()
+        && app.peek.synced != Some((version, shown, step))
+    {
+        app.peek.synced = Some((version, shown, step));
+        pruned = store.sync(
+            id,
+            &app.peek.rows,
+            Viewport::new(0..shown, step).listing(version),
+        );
+    }
+    Viewer::pump(app, thumb_parts, clock);
+    pruned
 }
 
 #[derive(Clone, Copy)]
 struct Opened {
     scope: &'static str,
+    results: bool,
     seen: Seen,
 }
 
@@ -117,35 +196,52 @@ fn listing_pane<'a>(app: &'a App, scope: &str) -> Option<&'a crate::pane::Pane> 
     }
 }
 
-fn relisting(app: &App, scope: &str) -> bool {
-    listing_pane(app, scope)
-        .and_then(crate::pane::Pane::listing)
-        .is_some_and(crate::listing::Column::is_loading)
+fn relisting(app: &App, opened: Opened) -> bool {
+    !opened.results
+        && listing_pane(app, opened.scope)
+            .and_then(crate::pane::Pane::listing)
+            .is_some_and(crate::listing::Column::is_loading)
 }
 
-/// The selection of the view keyed `scope`, while it shows its listing.
-fn seen(app: &App, scope: &str) -> Option<Seen> {
-    let pane = listing_pane(app, scope)?;
-    let selection = &pane.collection().selection;
+fn selection_seen(selection: &Selection, source: Option<&dyn EntrySource>) -> Seen {
     let mut picked = DefaultHasher::new();
     selection.cursor().hash(&mut picked);
-    if let Some(listing) = pane.listing() {
-        selection.selected_ids(listing).hash(&mut picked);
+    if let Some(source) = source {
+        selection.selected_ids(source).hash(&mut picked);
     }
-    Some(Seen {
+    Seen {
         revision: selection.revision(),
         picked: picked.finish(),
-    })
+    }
+}
+
+/// The selection of the view keyed `scope`, over its listing or filter results.
+fn seen(app: &App, scope: &str, results: bool) -> Option<Seen> {
+    if results {
+        if !app.filter.pane.shows() || !crate::tenxer::shows(app, scope) {
+            return None;
+        }
+        let hits = app.filter.pane.hits()?;
+        return Some(selection_seen(
+            &app.filter.pane.collection().selection,
+            Some(hits),
+        ));
+    }
+    let pane = listing_pane(app, scope)?;
+    Some(selection_seen(
+        &pane.collection().selection,
+        pane.listing().map(|listing| listing as &dyn EntrySource),
+    ))
 }
 
 fn close_once_moved(app: &mut App) -> bool {
     let Some(opened) = app.peek.opened else {
         return false;
     };
-    if relisting(app, opened.scope) {
+    if relisting(app, opened) {
         return false;
     }
-    match seen(app, opened.scope) {
+    match seen(app, opened.scope, opened.results) {
         Some(now) if now == opened.seen => false,
         Some(now) if now.picked == opened.seen.picked => {
             app.peek.opened = Some(Opened {
@@ -160,6 +256,7 @@ fn close_once_moved(app: &mut App) -> bool {
 
 fn ended(app: &mut App) {
     app.peek.opened = None;
+    clear_thumbnails(app);
     let on = pointer_peeking(app);
     app.peek.state.set_enabled(on);
 }
@@ -182,6 +279,7 @@ fn follow_preference(app: &mut App) {
     if app.peek.state.set_enabled(on) {
         app.browser.close_peek();
         app.peek.opened = None;
+        clear_thumbnails(app);
     }
     hold_rest(app);
 }
@@ -190,6 +288,7 @@ fn follow_preference(app: &mut App) {
 pub(crate) fn hold_rest(app: &mut App) {
     Icons::single_mut(app).pane.parts_mut().1.hold_rest();
     List::single_mut(app).pane.parts_mut().1.hold_rest();
+    app.filter.pane.parts_mut().1.hold_rest();
 }
 
 fn follow_cover(app: &mut App) {
@@ -206,6 +305,31 @@ fn follow_cover(app: &mut App) {
         app.browser.close_peek();
         ended(app);
     }
+}
+
+/// The visible horizontal scroll viewport of List's table when it is shown.
+fn list_bounds(app: &App) -> Option<Rect> {
+    (crate::tenxer::shows(app, List::KEY) && !app.filter.pane.shows()).then(|| app.list.viewport())
+}
+
+/// Constrains an open List peek synchronously when `list-scroll` lays out at a new rect.
+pub(crate) fn constrain_list_viewport(app: &mut App, _viewport: Rect, _: &mut Tx) -> bool {
+    if app.filter.pane.shows()
+        || app
+            .peek
+            .state
+            .target()
+            .is_none_or(|target| target.collection.as_ref() != List::KEY)
+    {
+        return false;
+    }
+    let viewport = peek().viewport(app, List::single(app).pane.collection().viewport());
+    if app.peek.state.constrain(viewport) == Change::Closed {
+        app.browser.close_peek();
+        ended(app);
+        return true;
+    }
+    false
 }
 
 fn pointer_opened(app: &mut App) {
@@ -225,7 +349,12 @@ fn pointer_opened(app: &mut App) {
         close(app);
         return;
     };
-    app.peek.opened = seen(app, scope).map(|seen| Opened { scope, seen });
+    let results = app.filter.pane.shows();
+    app.peek.opened = seen(app, scope, results).map(|seen| Opened {
+        scope,
+        results,
+        seen,
+    });
     listen_to(app, depth, entry);
 }
 
@@ -242,6 +371,9 @@ fn folder_of(app: &App, scope: &str, id: EntryId) -> Option<(usize, FileEntry)> 
         _ => &List::single(app).pane,
     };
     let depth = pane.depth()?;
+    if app.filter.pane.shows() {
+        return Some((depth, crate::filter::targets::at(app, depth, id)?));
+    }
     let position = pane.position(depth, id)?;
     Some((depth, app.browser.entry_at(depth, position)?))
 }
@@ -302,6 +434,8 @@ fn peek() -> FolderPeek<App> {
         |app: &App| &app.look,
     )
     .labels(labels())
+    .thumbnails(shell::thumbnails)
+    .bounds(list_bounds)
     .on_change(|app: &mut App, change, _| match change {
         Change::Closed => {
             app.browser.close_peek();
@@ -318,13 +452,22 @@ fn peek() -> FolderPeek<App> {
 }
 
 fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
-    peek().card(app, frame.layer);
+    let scale = frame.cx.env().scale;
+    if scale.is_finite() && scale > 0.0 {
+        app.peek.scale.set(scale);
+    }
+    peek().card(app, frame.cx, frame.layer);
     None
 }
 
 /// `base` with the anchor the card hangs from in its folder's row (Icons and List).
 pub(crate) fn rows(base: Collection<App>) -> Collection<App> {
     peek().rows(base)
+}
+
+/// Follows List's horizontal scroll so an open peek hides immediately on sideways motion.
+pub(crate) fn follow_sideways(app: &App) -> impl Fn(rune::ScrollPos) + use<> {
+    peek().follow_sideways(app)
 }
 
 /// `marks` with the row a peek is open from marked, in collection `scope`.
@@ -341,7 +484,11 @@ pub(crate) fn close(app: &mut App) -> bool {
 
 pub(crate) fn toggle_at_cursor(app: &mut App) -> bool {
     shell::publish(app);
-    let Some((depth, _, entry)) = app.browser.focused_item() else {
+    if app.peek.state.target().is_some() {
+        close(app);
+        return true;
+    }
+    let Some((depth, entry)) = cursor_entry(app) else {
         return false;
     };
     if !entry.is_directory() {
@@ -350,10 +497,6 @@ pub(crate) fn toggle_at_cursor(app: &mut App) -> bool {
     let Some(spot) = cursor_spot(app, &entry) else {
         return false;
     };
-    if app.peek.state.target().is_some() {
-        close(app);
-        return true;
-    }
     app.peek.state.set_enabled(true);
     let change = app.peek.state.open(
         spot.scope,
@@ -364,8 +507,10 @@ pub(crate) fn toggle_at_cursor(app: &mut App) -> bool {
     );
     match change {
         Change::Opened => {
-            app.peek.opened = seen(app, spot.scope).map(|seen| Opened {
+            let results = app.filter.pane.shows();
+            app.peek.opened = seen(app, spot.scope, results).map(|seen| Opened {
                 scope: spot.scope,
+                results,
                 seen,
             });
             listen_to(app, depth, entry);
@@ -375,11 +520,23 @@ pub(crate) fn toggle_at_cursor(app: &mut App) -> bool {
     true
 }
 
+fn cursor_entry(app: &App) -> Option<(usize, FileEntry)> {
+    if app.filter.pane.shows() {
+        crate::filter::targets::under_cursor(app)
+    } else {
+        app.browser
+            .focused_item()
+            .map(|(depth, _, entry)| (depth, entry))
+    }
+}
+
 fn listen_to(app: &mut App, depth: usize, entry: FileEntry) {
+    clear_thumbnails(app);
     app.peek.title = entry.display_name.clone();
     app.peek.status = PeekStatus::Loading;
     app.peek.entries.clear();
-    app.peek.rows = Column::new(entry.location.clone(), true, None);
+    app.peek.rows =
+        Column::new(entry.location.clone(), true, None).with_worn(shell::worn(app).clone());
     app.browser.begin_peek(depth, entry.location);
 }
 
@@ -391,10 +548,10 @@ struct Spot {
 }
 
 fn cursor_spot(app: &App, entry: &FileEntry) -> Option<Spot> {
-    if app.filter.pane.shows() {
-        return None;
-    }
     let id = shell::id_of(app, &entry.location);
+    if app.filter.pane.shows() {
+        return results_spot(app, id);
+    }
     if crate::tenxer::shows(app, "icons") {
         let collection = crate::icons::view::grid().collection(app);
         spot::<Icons>(app, &collection, id)
@@ -404,6 +561,25 @@ fn cursor_spot(app: &App, entry: &FileEntry) -> Option<Spot> {
     } else {
         None
     }
+}
+
+fn results_spot(app: &App, id: EntryId) -> Option<Spot> {
+    let (scope, collection) = if crate::tenxer::shows(app, "icons") {
+        (Icons::KEY, crate::icons::view::results().collection(app))
+    } else if crate::tenxer::shows(app, "list") {
+        (List::KEY, crate::list::view::results(app))
+    } else {
+        return None;
+    };
+    let hits = &app.filter.pane;
+    let index = hits.source().index_of(id)?;
+    let viewport = peek().viewport(app, hits.collection().viewport());
+    Some(Spot {
+        scope,
+        id,
+        item: collection.window_rect_of(app, index),
+        viewport,
+    })
 }
 
 fn spot<V: SinglePane>(app: &App, collection: &Collection<App>, id: EntryId) -> Option<Spot> {

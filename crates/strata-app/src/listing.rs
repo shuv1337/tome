@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     ffi::{OsStr, OsString},
     hash::{BuildHasherDefault, Hasher},
+    ops::Range,
     path::Path,
     rc::Rc,
 };
@@ -13,6 +15,7 @@ use strata_core::{
     i18n::tr,
     model::{EntryKind as Kind, FileEntry, Location, MetadataValue, ViewPreferences},
 };
+use strata_fs::services::{PathMatcher, PathQuery, filter_name_matches, fold_for_search};
 
 use crate::slots::{Ids, Worn};
 
@@ -302,6 +305,69 @@ pub(crate) enum Load {
     Failed(String),
 }
 
+/// An active in-place filter narrowing a listing's already-loaded rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RowFilter {
+    query: String,
+    tenxer: bool,
+}
+
+thread_local! {
+    static ROW_FILTER_MATCHER: RefCell<Option<(String, PathMatcher)>> =
+        const { RefCell::new(None) };
+}
+
+impl RowFilter {
+    pub(crate) fn new(query: &str, tenxer: bool) -> Option<Self> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(Self {
+            query: fold_for_search(trimmed),
+            tenxer,
+        })
+    }
+
+    fn with_matcher<R>(&self, apply: impl FnOnce(&mut PathMatcher) -> R) -> R {
+        ROW_FILTER_MATCHER.with_borrow_mut(|cached| {
+            if cached.as_ref().is_none_or(|(last, _)| last != &self.query) {
+                *cached = Some((
+                    self.query.clone(),
+                    PathMatcher::new(&PathQuery::parse(&self.query)),
+                ));
+            }
+            let (_, matcher) = cached.as_mut().expect("row filter matcher cached above");
+            apply(matcher)
+        })
+    }
+
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        let folded = fold_for_search(name);
+        if self.tenxer {
+            self.with_matcher(|matcher| matcher.score(&folded, 0).is_some())
+        } else {
+            filter_name_matches(&folded, &self.query)
+        }
+    }
+
+    pub(crate) fn highlight_ranges(&self, name: &str) -> Option<Vec<Range<usize>>> {
+        self.tenxer
+            .then(|| self.with_matcher(|matcher| matcher.highlight(name, 0)))
+    }
+}
+
+fn row_matches(show_hidden: bool, filter: Option<&RowFilter>, row: &Row) -> bool {
+    (show_hidden || !row.hidden) && filter.is_none_or(|filter| filter.matches(&row.name))
+}
+
+/// Optimistic display name for an entry whose plain inline rename was committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingName {
+    pub(crate) id: EntryId,
+    pub(crate) name: Rc<str>,
+}
+
 pub(crate) struct Column {
     location: Location,
     title: String,
@@ -312,12 +378,17 @@ pub(crate) struct Column {
     grouped: GroupedBuckets,
     positions: EntryIdMap<usize>,
     show_hidden: bool,
+    filter: Option<RowFilter>,
     /// Moves on every edit to the column's rows (including metadata refills).
     version: u64,
     key_version: u64,
     /// Moves when row keys, order, or any row's thumbnail key/model kind changes.
     thumb_version: u64,
     load: Load,
+    /// The last finished load stopped early (entry cap or timeout) and is partial.
+    truncated: bool,
+    /// The folder's source has stopped responding to reads or freshness probes.
+    not_responding: bool,
     /// A sort or a refresh is running over a listing that stays up.
     busy: bool,
     /// The row of the column before this one whose folder this is.
@@ -325,6 +396,8 @@ pub(crate) struct Column {
     grouping: Option<ViewPreferences>,
     /// The window's saved item colours and icons, indexed by [`EntryId`].
     worn: Rc<Worn>,
+    /// Optimistic label override for an in-flight or awaiting-refresh plain rename.
+    pending_rename: Option<PendingName>,
 }
 
 impl Column {
@@ -338,14 +411,18 @@ impl Column {
             grouped: GroupedBuckets::default(),
             positions: EntryIdMap::default(),
             show_hidden,
+            filter: None,
             version: 0,
             key_version: 0,
             thumb_version: 0,
             load: Load::Loading,
+            truncated: false,
+            not_responding: false,
             busy: false,
             from,
             grouping: None,
             worn: Worn::empty(),
+            pending_rename: None,
         }
     }
 
@@ -356,6 +433,26 @@ impl Column {
 
     pub(crate) fn set_worn(&mut self, worn: &Rc<Worn>) {
         self.worn = worn.clone();
+    }
+
+    pub(crate) fn with_pending_rename(mut self, pending: Option<PendingName>) -> Self {
+        self.pending_rename = pending;
+        self
+    }
+
+    pub(crate) fn set_pending_rename(&mut self, pending: Option<PendingName>) {
+        if self.pending_rename == pending {
+            return;
+        }
+        let affects = |item: &Option<PendingName>| {
+            item.as_ref()
+                .is_some_and(|pending| self.position_of(pending.id).is_some())
+        };
+        let touched = affects(&self.pending_rename) || affects(&pending);
+        self.pending_rename = pending;
+        if touched {
+            self.version += 1;
+        }
     }
 
     /// The same column under its folder's new location.
@@ -391,7 +488,29 @@ impl Column {
     }
 
     pub(crate) fn set_load(&mut self, load: Load) {
+        if load != Load::Listed {
+            self.truncated = false;
+        }
+        if matches!(load, Load::Failed(_)) {
+            self.not_responding = false;
+        }
         self.load = load;
+    }
+
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn set_truncated(&mut self, truncated: bool) {
+        self.truncated = truncated && self.load == Load::Listed;
+    }
+
+    pub(crate) fn not_responding(&self) -> bool {
+        self.not_responding
+    }
+
+    pub(crate) fn set_not_responding(&mut self, not_responding: bool) {
+        self.not_responding = not_responding && !matches!(self.load, Load::Failed(_));
     }
 
     pub(crate) fn set_busy(&mut self, busy: bool) {
@@ -405,6 +524,39 @@ impl Column {
         }
     }
 
+    pub(crate) fn has_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    pub(crate) fn filter(&self) -> Option<&RowFilter> {
+        self.filter.as_ref()
+    }
+
+    pub(crate) fn set_filter(&mut self, filter: Option<RowFilter>) -> bool {
+        if self.filter == filter {
+            return false;
+        }
+        self.filter = filter;
+        self.index();
+        true
+    }
+
+    /// How many visible rows this folder holds before any in-place filter narrows them.
+    pub(crate) fn unfiltered_len(&self) -> usize {
+        if self.filter.is_none() {
+            return self.shown.len();
+        }
+        if self.show_hidden {
+            self.rows.len()
+        } else {
+            self.rows.iter().filter(|row| !row.hidden).count()
+        }
+    }
+
+    fn row_visible(&self, row: &Row) -> bool {
+        row_matches(self.show_hidden, self.filter.as_ref(), row)
+    }
+
     pub(crate) fn apply(&mut self, edit: Edit) {
         match edit {
             Edit::Replace(mut rows) => {
@@ -413,8 +565,19 @@ impl Column {
                 self.index();
             }
             Edit::Insert(insertions) => {
+                // One index for the whole edit: a merged batch interleaves many runs.
+                let mut spliced = false;
                 for (position, rows) in insertions {
-                    self.insert(position, rows);
+                    if spliced || position < self.rows.len() {
+                        let at = position.min(self.rows.len());
+                        self.rows.splice(at..at, rows);
+                        spliced = true;
+                    } else {
+                        self.append(rows);
+                    }
+                }
+                if spliced {
+                    self.index();
                 }
             }
             Edit::Splice(splices) => {
@@ -435,12 +598,7 @@ impl Column {
         }
     }
 
-    fn insert(&mut self, position: usize, rows: Vec<Row>) {
-        if position < self.rows.len() {
-            self.rows.splice(position..position, rows);
-            self.index();
-            return;
-        }
+    fn append(&mut self, rows: Vec<Row>) {
         if let Some(preferences) = self.grouping {
             self.append_grouped(rows, preferences);
             return;
@@ -451,7 +609,7 @@ impl Column {
         for row in rows {
             let position = self.rows.len();
             self.positions.insert(row.id, position);
-            if self.show_hidden || !row.hidden {
+            if self.row_visible(&row) {
                 self.shown.push(position);
             }
             self.rows.push(row);
@@ -469,10 +627,12 @@ impl Column {
         self.rows.reserve(rows.len());
         self.positions.reserve(rows.len());
         let folder = &self.location;
+        let show_hidden = self.show_hidden;
+        let filter = self.filter.as_ref();
         for mut row in rows {
             let position = self.rows.len();
             self.positions.insert(row.id, position);
-            if self.show_hidden || !row.hidden {
+            if row_matches(show_hidden, filter, &row) {
                 let group = *row
                     .group
                     .get_or_insert_with(|| TypeGroup::of_row(folder, row.entry_kind, &row.name));
@@ -495,7 +655,7 @@ impl Column {
     fn append_single_group_tail(&mut self, start: usize) {
         self.back.resize(self.rows.len(), usize::MAX);
         for position in start..self.rows.len() {
-            if self.show_hidden || !self.rows[position].hidden {
+            if row_matches(self.show_hidden, self.filter.as_ref(), &self.rows[position]) {
                 let index = self.shown.len();
                 self.shown.push(position);
                 self.back[position] = index;
@@ -507,10 +667,12 @@ impl Column {
         let Some(current) = self.rows.get_mut(position) else {
             return;
         };
-        // A row that changed its name or its kind may have changed its type.
-        let retyped = current.name != row.name || current.entry_kind != row.entry_kind;
+        // A row that changed its name or its kind may have changed its type or filter match.
+        let name_changed = current.name != row.name;
+        let retyped = name_changed || current.entry_kind != row.entry_kind;
         let regroup = self.grouping.is_some() && retyped;
-        let moved = current.id != row.id || current.hidden != row.hidden || regroup;
+        let refilter = self.filter.is_some() && name_changed;
+        let moved = current.id != row.id || current.hidden != row.hidden || regroup || refilter;
         let old_thumb = current.thumbnail;
         let old_model = current.rendered_model;
         let group = current.group.filter(|_| !retyped);
@@ -539,9 +701,11 @@ impl Column {
         self.positions.reserve(self.rows.len());
         self.shown.clear();
         self.shown.reserve(self.rows.len());
+        let show_hidden = self.show_hidden;
+        let filter = self.filter.as_ref();
         for (position, row) in self.rows.iter().enumerate() {
             self.positions.insert(row.id, position);
-            if self.show_hidden || !row.hidden {
+            if row_matches(show_hidden, filter, row) {
                 self.shown.push(position);
             }
         }
@@ -593,6 +757,23 @@ impl Column {
             .and_then(|position| self.rows.get(position))
     }
 
+    pub(crate) fn thumbnail_of(&self, id: EntryId) -> Option<ThumbKey> {
+        self.row_of(id).and_then(|row| row.thumbnail)
+    }
+
+    /// The name rendered for entry `id`, honouring any optimistic pending rename.
+    pub(crate) fn displayed_name_of(&self, id: EntryId) -> Option<&str> {
+        let row = self.row_of(id)?;
+        Some(self.displayed_name(row))
+    }
+
+    fn displayed_name<'a>(&'a self, row: &'a Row) -> &'a str {
+        self.pending_rename
+            .as_ref()
+            .filter(|pending| pending.id == row.id)
+            .map_or(row.name.as_str(), |pending| pending.name.as_ref())
+    }
+
     /// The row shown at view index `index`, in O(1) without a hash lookup.
     pub(crate) fn row_at(&self, index: usize) -> Option<&Row> {
         self.rows.get(*self.shown.get(index)?)
@@ -634,6 +815,9 @@ impl Column {
         if let Some(from) = self.from {
             out.extend(std::iter::once(from));
         }
+        if let Some(pending) = &self.pending_rename {
+            out.extend(std::iter::once(pending.id));
+        }
     }
 
     /// The file type of the row shown at `index`.
@@ -672,9 +856,15 @@ impl EntrySource for Column {
 
     fn entry(&self, index: usize) -> Entry<'_> {
         let row = &self.rows[self.shown[index]];
+        let display_name = self
+            .pending_rename
+            .as_ref()
+            .filter(|pending| pending.id == row.id)
+            .map(|pending| pending.name.as_ref());
         let (color, glyph) = self.worn.get(row.id).unwrap_or((None, None));
         let has_glyph = glyph.is_some();
         let entry = Entry::new(row.id, &row.name, row.kind, row.icon)
+            .maybe_display_name(display_name)
             .maybe_color(color)
             .maybe_glyph(glyph);
         let allow_thumbnail = !has_glyph && (!row.rendered_model || self.worn.stl_thumbnails());

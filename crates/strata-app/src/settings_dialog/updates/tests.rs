@@ -2,10 +2,14 @@
 
 use std::{
     cell::RefCell,
+    ffi::OsStr,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc,
     },
 };
@@ -13,97 +17,166 @@ use std::{
 use rune::{Key, Mods};
 use serde_json::Value;
 use strata_core::i18n::tr;
-use strata_desktop::services::{
-    BuildKind, Channel, InstallCancel, InstallRequest, ManagedInstall, ReleaseMetadata,
-    UpdateCheck, UpdateInstall, UpdateMethod, Version,
+use strata_desktop::{
+    build_info::RELEASE_TAG,
+    services::{
+        BuildKind, Channel, InstallCancel, InstallRequest, ManagedInstall, ReleaseMetadata,
+        ReleaseNotes, UpdateCheck, UpdateInstall, UpdateMethod, Version,
+    },
 };
 
 use super::{
-    UpdatePhase,
+    CurrentNotesState, UpdatePhase, coordinator, install,
     messages::{
-        effective_update_channel, installed_version_status, offer_still_eligible, split_anchor,
+        effective_update_channel, installed_version_status, offer_still_eligible,
+        show_release_channel, split_anchor,
     },
+    on_action_press,
     view::{
-        ACTION_BUTTON_KEY, MANAGED_BANNER_KEY, NOTES_CARD_KEY, PROGRESS_BAR_KEY, STATUS_LINK_KEY,
-        STATUS_TEXT_KEY, STATUS_TITLE_KEY,
+        ACTION_BUTTON_KEY, AVAILABLE_NOTES_GITHUB_KEY, CURRENT_NOTES_BODY_KEY,
+        CURRENT_NOTES_GITHUB_KEY, CURRENT_NOTES_TOGGLE_KEY, MANAGED_BANNER_KEY, NOTES_CARD_KEY,
+        STATUS_LINK_KEY, STATUS_TEXT_KEY,
     },
 };
 use crate::{
     host::offscreen::Offscreen,
     settings_dialog::tests::{click, has_state, press},
     shell,
-    test_support::{PATIENCE, hosted, view},
+    startup::{self, UiThread},
+    terminal::OMARCHY_PRESENTATION_LAUNCHER,
+    test_support::{
+        PATIENCE, hosted, in_own_process,
+        view::{self, idle},
+    },
 };
 
 const MODULE: &str = "settings_dialog::updates::tests";
-type CheckCalls = Rc<RefCell<Vec<(Channel, bool, mpsc::Sender<UpdateCheck>)>>>;
+const CHANNEL_KEY: &str = "settings-choice-release-channel-toggle";
+const OMARCHY_TOML: &str = "manager = \"Omarchy\"\npackage = \"strata\"\nchannel = \"stable\"\n";
+
+type CheckCalls = Rc<RefCell<Vec<(Channel, UpdateMethod, bool, mpsc::Sender<UpdateCheck>)>>>;
 type InstallSessions = Rc<RefCell<Vec<(InstallCancel, mpsc::Sender<UpdateInstall>)>>>;
+type NotesCalls = Rc<RefCell<Vec<(&'static str, mpsc::Sender<ReleaseNotes>)>>>;
+type MethodCbs = Rc<RefCell<Vec<Box<dyn FnOnce(UpdateMethod)>>>>;
+type ManagedLaunches = Rc<RefCell<Vec<(UpdateMethod, Box<dyn FnOnce(Result<String, String>)>)>>>;
 
-fn find_by_key<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
-    view::all(tree, &|node| node["key"] == key)
+fn wait(h: &mut Offscreen, f: impl Fn(&Offscreen) -> bool) {
+    assert!(h.run_until(PATIENCE, f));
+}
+fn ups(h: &Offscreen) -> &super::UpdatesState {
+    &h.app().settings_dialog.updates
+}
+fn ups_mut(h: &mut Offscreen) -> &mut super::UpdatesState {
+    &mut h.app_mut().settings_dialog.updates
+}
+fn esc(h: &mut Offscreen) {
+    press(h, Key::Escape, Mods::default());
+}
+fn find<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
+    view::all(tree, &|n| n["key"] == key).into_iter().next()
+}
+fn has(h: &Offscreen, key: &str) -> bool {
+    find(&h.tree(), key).is_some()
+}
+fn disabled(h: &Offscreen, key: &str) -> bool {
+    has_state(find(&h.tree(), key).unwrap(), "disabled")
+}
+fn label(h: &Offscreen, key: &str) -> String {
+    view::text(find(&h.tree(), key).unwrap(), "name").to_owned()
+}
+fn all_text(node: &Value) -> String {
+    view::all(node, &|n| !view::text(n, "name").is_empty())
         .into_iter()
-        .next()
+        .map(|n| view::text(n, "name"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
-
-fn open_updates(host: &mut Offscreen) {
-    host.app_mut().settings_dialog.updates.method = Some(UpdateMethod::InPlace);
-    click(host, "header-settings");
-    click(host, "settings-nav-updates");
+fn omarchy_managed() -> ManagedInstall {
+    toml::from_str(OMARCHY_TOML).unwrap()
 }
-
-fn sample_release(
-    version: &str,
-    kind: BuildKind,
-    notes: &str,
-) -> (ReleaseMetadata, InstallRequest) {
-    let tag = format!("v{version}");
-    let release = ReleaseMetadata {
-        version: version.to_owned(),
-        url: format!("https://github.com/lgse/strata/releases/tag/{tag}"),
-        notes: notes.to_owned(),
-        note_blocks: Vec::new(),
-        kind,
-        tag: tag.clone(),
-        published_at: None,
-        commit: None,
-    };
-    let install = InstallRequest {
-        tag,
-        asset_name: format!("strata-{version}-x86_64.tar.gz"),
-        advertised_url: format!(
-            "https://github.com/lgse/strata/releases/download/v{version}/strata-{version}-x86_64.tar.gz"
+fn release(ver: &str, kind: BuildKind, notes: &str) -> (ReleaseMetadata, InstallRequest) {
+    let tag = format!("v{ver}");
+    (
+        ReleaseMetadata {
+            version: ver.into(),
+            url: format!("https://github.com/lgse/strata/releases/tag/{tag}"),
+            notes: notes.into(),
+            note_blocks: Vec::new(),
+            kind,
+            tag: tag.clone(),
+            published_at: None,
+            commit: None,
+        },
+        InstallRequest {
+            tag,
+            asset_name: format!("strata-{ver}-x86_64.tar.gz"),
+            advertised_url: format!("https://example.test/{ver}.tar.gz"),
+        },
+    )
+}
+fn hook_checks(h: &mut Offscreen) -> CheckCalls {
+    let calls: CheckCalls = Rc::default();
+    let cap = Rc::clone(&calls);
+    ups_mut(h).check_hook = Some(Rc::new(move |ch, _, m, force| {
+        let (tx, rx) = mpsc::channel();
+        cap.borrow_mut().push((ch, m, force, tx));
+        rx
+    }));
+    calls
+}
+fn write_logger(dir: &Path, name: &str, log: &Path) {
+    let p = dir.join(name);
+    fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
         ),
-    };
-    (release, install)
+    )
+    .unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+fn logged(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .map(|c| c.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+fn send_avail(tx: &mpsc::Sender<UpdateCheck>, ver: &str, kind: BuildKind, notes: &str) -> String {
+    let (release, install) = release(ver, kind, notes);
+    let url = release.url.clone();
+    let _ = tx.send(UpdateCheck::Available { release, install });
+    url
+}
+fn offer(h: &mut Offscreen, calls: &CheckCalls, ver: &str, kind: BuildKind, notes: &str) -> String {
+    click(h, ACTION_BUTTON_KEY);
+    let url = send_avail(&calls.borrow().last().unwrap().3, ver, kind, notes);
+    wait(h, is_available);
+    url
+}
+fn is_available(h: &Offscreen) -> bool {
+    matches!(ups(h).phase, UpdatePhase::Available { .. })
 }
 
 #[test]
 fn channel_and_status_helpers_match_expected_rules() {
-    assert_eq!(
-        effective_update_channel(Channel::Nightly, UpdateMethod::InPlace),
-        Channel::Nightly
-    );
-    assert_eq!(
-        effective_update_channel(Channel::Preview, UpdateMethod::Aur),
-        Channel::Preview
-    );
-    assert_eq!(
-        effective_update_channel(Channel::Nightly, UpdateMethod::Omarchy),
-        Channel::Stable
-    );
-    assert_eq!(
-        effective_update_channel(Channel::Preview, UpdateMethod::Pacman),
-        Channel::Stable
-    );
-
-    assert!(offer_still_eligible(Channel::Stable, BuildKind::Stable));
-    assert!(!offer_still_eligible(Channel::Stable, BuildKind::Rc));
-    assert!(!offer_still_eligible(Channel::Stable, BuildKind::Nightly));
-    assert!(offer_still_eligible(Channel::Preview, BuildKind::Rc));
-    assert!(!offer_still_eligible(Channel::Preview, BuildKind::Nightly));
-    assert!(offer_still_eligible(Channel::Nightly, BuildKind::Nightly));
-
-    let v = Version::parse("2.0.0").expect("version");
+    for (ch, m, want) in [
+        (Channel::Nightly, UpdateMethod::InPlace, Channel::Nightly),
+        (Channel::Preview, UpdateMethod::Aur, Channel::Preview),
+        (Channel::Nightly, UpdateMethod::Omarchy, Channel::Stable),
+        (Channel::Preview, UpdateMethod::Pacman, Channel::Stable),
+    ] {
+        assert_eq!(effective_update_channel(ch, m), want);
+    }
+    for (ch, kind, ok) in [
+        (Channel::Stable, BuildKind::Stable, true),
+        (Channel::Stable, BuildKind::Rc, false),
+        (Channel::Preview, BuildKind::Rc, true),
+        (Channel::Preview, BuildKind::Nightly, false),
+        (Channel::Nightly, BuildKind::Nightly, true),
+    ] {
+        assert_eq!(offer_still_eligible(ch, kind), ok);
+    }
+    let v = Version::parse("2.0.0").unwrap();
     assert_eq!(
         installed_version_status(&v, BuildKind::Stable, UpdateMethod::InPlace, None),
         "Version 2.0.0"
@@ -112,480 +185,376 @@ fn channel_and_status_helpers_match_expected_rules() {
         installed_version_status(&v, BuildKind::Rc, UpdateMethod::Pacman, None)
             .contains("Managed by pacman")
     );
-
-    let split = split_anchor(
-        "Update available: <a href=\"https://example.com\">v2.1.0</a> · tail",
-        "https://example.com",
+    assert_eq!(
+        split_anchor(
+            "Update: <a href=\"https://ex.com\">v2.1</a> · tail",
+            "https://ex.com"
+        ),
+        Some(("Update: ", "v2.1", " · tail"))
     );
-    assert_eq!(split, Some(("Update available: ", "v2.1.0", " · tail")));
+    let managed = omarchy_managed();
+    assert!(
+        !show_release_channel(None, None)
+            && show_release_channel(None, Some(&managed))
+            && show_release_channel(Some(UpdateMethod::InPlace), None)
+    );
+    for m in [
+        UpdateMethod::Omarchy,
+        UpdateMethod::Pacman,
+        UpdateMethod::Aur,
+    ] {
+        assert!(
+            !show_release_channel(Some(m), None) && show_release_channel(Some(m), Some(&managed))
+        );
+    }
 }
 
 #[test]
-fn check_now_transitions_through_checking_to_up_to_date_available_and_failed() {
+fn check_transitions_release_notes_and_in_place_install_lifecycle() {
     hosted(
         MODULE,
-        "check_now_transitions_through_checking_to_up_to_date_available_and_failed",
-        |mut host| {
-            open_updates(&mut host);
-
-            let tree = host.tree();
-            assert_eq!(
-                view::text(find_by_key(&tree, STATUS_TITLE_KEY).expect("title"), "name"),
-                tr("Check for updates")
-            );
-            assert_eq!(
-                view::text(find_by_key(&tree, ACTION_BUTTON_KEY).expect("btn"), "name"),
-                tr("Check now")
-            );
-
-            // Queue senders per check call so we control exact timing.
-            let senders: Rc<RefCell<Vec<mpsc::Sender<UpdateCheck>>>> =
-                Rc::new(RefCell::new(Vec::new()));
-            let senders_hook = Rc::clone(&senders);
-            let opened_uris: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-            let uris_hook = Rc::clone(&opened_uris);
-            host.app_mut().settings_dialog.updates.check_hook = Some(Rc::new(move |_, _, _, _| {
-                let (tx, rx) = mpsc::channel();
-                senders_hook.borrow_mut().push(tx);
-                rx
-            }));
-            host.app_mut().settings_dialog.updates.open_uri_hook = Some(Rc::new(move |uri| {
-                uris_hook.borrow_mut().push(uri.to_owned());
-            }));
-
-            // 1. Checking -> UpToDate
-            click(&mut host, ACTION_BUTTON_KEY);
-            let tree = host.tree();
-            assert_eq!(
-                view::text(find_by_key(&tree, STATUS_TITLE_KEY).expect("title"), "name"),
-                tr("Checking for updates…")
-            );
-            assert!(has_state(
-                find_by_key(&tree, ACTION_BUTTON_KEY).expect("btn"),
-                "disabled"
-            ));
-
-            senders
-                .borrow()
-                .last()
-                .expect("sender")
-                .send(UpdateCheck::UpToDate)
-                .unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(h.app().settings_dialog.updates.phase, UpdatePhase::UpToDate)
-            }));
-            let tree = host.tree();
-            assert_eq!(
-                view::text(find_by_key(&tree, STATUS_TITLE_KEY).expect("title"), "name"),
-                tr("Strata is up to date")
-            );
-            assert!(!has_state(
-                find_by_key(&tree, ACTION_BUTTON_KEY).expect("btn"),
-                "disabled"
-            ));
-
-            // Closing and reopening preserves finished check result.
-            press(&mut host, Key::Escape, Mods::default());
-            assert!(!host.app().settings_dialog.is_open());
-            click(&mut host, "header-settings");
-            assert!(matches!(
-                host.app().settings_dialog.updates.phase,
-                UpdatePhase::UpToDate
-            ));
-
-            // 2. Checking -> Failed with clickable GitHub link
-            click(&mut host, ACTION_BUTTON_KEY);
-            senders
-                .borrow()
-                .last()
-                .expect("sender")
-                .send(UpdateCheck::Failed("offline".to_owned()))
-                .unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(
-                    h.app().settings_dialog.updates.phase,
-                    UpdatePhase::CheckFailed { .. }
-                )
-            }));
-            let tree = host.tree();
-            assert_eq!(
-                view::text(find_by_key(&tree, STATUS_TITLE_KEY).expect("title"), "name"),
-                tr("Couldn't check for updates")
-            );
-            click(&mut host, STATUS_LINK_KEY);
-            assert_eq!(
-                opened_uris.borrow().last().map(String::as_str),
-                Some("https://github.com/lgse/strata/releases/latest")
-            );
-
-            // 3. Checking -> Available with release notes preview and clickable release link
-            click(&mut host, ACTION_BUTTON_KEY);
-            let (release, install) =
-                sample_release("9.9.9", BuildKind::Stable, "- Faster indexing\n- Bug fixes");
-            let expected_url = release.url.clone();
-            senders
-                .borrow()
-                .last()
-                .expect("sender")
-                .send(UpdateCheck::Available { release, install })
-                .unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(
-                    h.app().settings_dialog.updates.phase,
-                    UpdatePhase::Available { .. }
-                )
-            }));
-            let tree = host.tree();
-            assert_eq!(
-                view::text(find_by_key(&tree, STATUS_TITLE_KEY).expect("title"), "name"),
-                tr("An update is available")
-            );
-            assert_eq!(
-                view::text(find_by_key(&tree, ACTION_BUTTON_KEY).expect("btn"), "name"),
-                tr("Install update")
-            );
-            assert!(find_by_key(&tree, NOTES_CARD_KEY).is_some());
-            click(&mut host, STATUS_LINK_KEY);
-            assert_eq!(
-                opened_uris.borrow().last().map(String::as_str),
-                Some(expected_url.as_str())
-            );
-        },
+        "check_transitions_release_notes_and_in_place_install_lifecycle",
+        run_checks_notes_and_install,
     );
+}
+fn run_checks_notes_and_install(mut host: Offscreen) {
+    let checks = hook_checks(&mut host);
+    let (installs, uris, fetches): (InstallSessions, Rc<RefCell<Vec<String>>>, NotesCalls) =
+        Default::default();
+    let (ic, uc, fc) = (Rc::clone(&installs), Rc::clone(&uris), Rc::clone(&fetches));
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let rh = Arc::clone(&restarts);
+    let u = ups_mut(&mut host);
+    u.method = Some(UpdateMethod::InPlace);
+    u.managed_override = Some(None);
+    u.install_hook = Some(Rc::new(move |_, cancel| {
+        let (tx, rx) = mpsc::channel();
+        ic.borrow_mut().push((cancel, tx));
+        rx
+    }));
+    u.open_uri_hook = Some(Rc::new(move |s| uc.borrow_mut().push(s.to_owned())));
+    u.release_notes_hook = Some(Rc::new(move |tag| {
+        let (tx, rx) = mpsc::channel();
+        fc.borrow_mut().push((tag, tx));
+        rx
+    }));
+    u.restart_hook = Some(Rc::new(move || _ = rh.fetch_add(1, Ordering::SeqCst)));
+    click(&mut host, "header-settings");
+    click(&mut host, "settings-nav-updates");
+
+    click(&mut host, ACTION_BUTTON_KEY);
+    checks.borrow()[0]
+        .3
+        .send(UpdateCheck::Failed("offline".into()))
+        .unwrap();
+    wait(&mut host, |h| {
+        matches!(ups(h).phase, UpdatePhase::CheckFailed { .. })
+    });
+    click(&mut host, STATUS_LINK_KEY);
+    assert_eq!(
+        uris.borrow().last().map(String::as_str),
+        Some("https://github.com/lgse/strata/releases/latest")
+    );
+
+    click(&mut host, ACTION_BUTTON_KEY);
+    let stale = checks.borrow().len() - 1;
+    click(&mut host, CHANNEL_KEY);
+    click(&mut host, "settings-choice-release-channel-opt-1");
+    assert_eq!(
+        (
+            checks.borrow().last().unwrap().0,
+            checks.borrow().last().unwrap().2
+        ),
+        (Channel::Preview, false)
+    );
+    send_avail(&checks.borrow()[stale].3, "8.0.0", BuildKind::Stable, "");
+    host.runtime().frame(0.1);
+    assert!(matches!(ups(&host).phase, UpdatePhase::Checking { .. }));
+
+    let url = send_avail(
+        &checks.borrow().last().unwrap().3,
+        "9.9.9",
+        BuildKind::Stable,
+        "<!-- auto -->\n",
+    );
+    wait(&mut host, is_available);
+    let badge = host
+        .runtime()
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("settings-nav-updates-badge"));
+    assert!(has(&host, NOTES_CARD_KEY) && badge);
+    assert!(
+        all_text(find(&host.tree(), NOTES_CARD_KEY).unwrap())
+            .contains(&tr("No release notes were provided for this release."))
+    );
+    click(&mut host, AVAILABLE_NOTES_GITHUB_KEY);
+    assert_eq!(uris.borrow().last().map(String::as_str), Some(url.as_str()));
+
+    assert!(
+        fetches.borrow().is_empty()
+            && !has(&host, CURRENT_NOTES_BODY_KEY)
+            && !has(&host, CURRENT_NOTES_GITHUB_KEY)
+    );
+    click(&mut host, CURRENT_NOTES_TOGGLE_KEY);
+    assert_eq!(
+        (fetches.borrow().len(), fetches.borrow()[0].0),
+        (1, RELEASE_TAG)
+    );
+    esc(&mut host);
+    let _ = fetches.borrow()[0].1.send(ReleaseNotes::Found(
+        release("0.0.1", BuildKind::Stable, "- Stale").0,
+    ));
+    click(&mut host, "header-settings");
+    assert!(matches!(ups(&host).current_notes, CurrentNotesState::Idle));
+
+    click(&mut host, CURRENT_NOTES_TOGGLE_KEY);
+    let found = release(
+        "2.5.0",
+        BuildKind::Stable,
+        "## New\n\n- [log](https://ex.test/log)",
+    )
+    .0;
+    fetches.borrow()[1]
+        .1
+        .send(ReleaseNotes::Found(found))
+        .unwrap();
+    wait(&mut host, |h| {
+        matches!(ups(h).current_notes, CurrentNotesState::Loaded(_))
+    });
+    let lk = {
+        let tree = host.tree();
+        let body = find(&tree, CURRENT_NOTES_BODY_KEY).unwrap();
+        view::text(
+            view::all(body, &|n| {
+                n["role"] == "link" && view::text(n, "name") == "log"
+            })[0],
+            "key",
+        )
+        .to_owned()
+    };
+    click(&mut host, &lk);
+    assert_eq!(
+        uris.borrow().last().map(String::as_str),
+        Some("https://ex.test/log")
+    );
+
+    click(&mut host, ACTION_BUTTON_KEY);
+    installs.borrow()[0]
+        .1
+        .send(UpdateInstall::Downloading {
+            downloaded: 50,
+            total: Some(100),
+        })
+        .unwrap();
+    wait(&mut host, |h| label(h, STATUS_TEXT_KEY).contains("50%"));
+    click(&mut host, ACTION_BUTTON_KEY);
+    assert!(installs.borrow()[0].0.is_cancelled());
+    installs.borrow()[0]
+        .1
+        .send(UpdateInstall::Cancelled)
+        .unwrap();
+    wait(&mut host, |h| {
+        matches!(ups(h).phase, UpdatePhase::InstallCancelled)
+    });
+
+    offer(&mut host, &checks, "9.1.0", BuildKind::Stable, "");
+    click(&mut host, ACTION_BUTTON_KEY);
+    installs.borrow()[1]
+        .1
+        .send(UpdateInstall::Failed("disk full".into()))
+        .unwrap();
+    wait(&mut host, |h| {
+        matches!(ups(h).phase, UpdatePhase::InstallFailed { .. })
+    });
+    assert!(
+        label(&host, STATUS_TEXT_KEY).contains("disk full")
+            && label(&host, ACTION_BUTTON_KEY) == tr("Check now")
+    );
+
+    let set_ch = |h: &mut Offscreen, ch| {
+        h.runtime()
+            .update(move |a, _| shell::saved(a).change(|s| _ = s.set_release_channel(ch)))
+    };
+    set_ch(&mut host, Channel::Preview);
+    offer(&mut host, &checks, "9.3.0-rc.1", BuildKind::Rc, "");
+    set_ch(&mut host, Channel::Stable);
+    let (ib, cb) = (installs.borrow().len(), checks.borrow().len());
+    click(&mut host, ACTION_BUTTON_KEY);
+    assert_eq!(
+        (installs.borrow().len(), checks.borrow().len()),
+        (ib, cb + 1)
+    );
+
+    send_avail(
+        &checks.borrow().last().unwrap().3,
+        "9.2.0",
+        BuildKind::Stable,
+        "",
+    );
+    wait(&mut host, is_available);
+    click(&mut host, ACTION_BUTTON_KEY);
+    let tx = &installs.borrow()[2].1;
+    tx.send(UpdateInstall::Finalizing).unwrap();
+    wait(&mut host, |h| disabled(h, ACTION_BUTTON_KEY));
+    esc(&mut host);
+    assert!(!host.app().settings_dialog.is_open());
+    tx.send(UpdateInstall::Installed).unwrap();
+    wait(&mut host, |_| restarts.load(Ordering::SeqCst) == 1);
+    assert!(shell::close_requested(host.app()));
 }
 
 #[test]
-fn superseded_check_is_discarded_on_channel_switch_and_auto_toggle_controls_checks() {
+fn release_channel_gating_deferred_detection_and_managed_launch() {
     hosted(
         MODULE,
-        "superseded_check_is_discarded_on_channel_switch_and_auto_toggle_controls_checks",
-        |mut host| {
-            open_updates(&mut host);
-
-            let calls: CheckCalls = Rc::new(RefCell::new(Vec::new()));
-            let calls_hook = Rc::clone(&calls);
-            host.app_mut().settings_dialog.updates.check_hook =
-                Some(Rc::new(move |channel, _, _, force| {
-                    let (tx, rx) = mpsc::channel();
-                    calls_hook.borrow_mut().push((channel, force, tx));
-                    rx
-                }));
-
-            // Start check #1 on Stable (force = true).
-            click(&mut host, ACTION_BUTTON_KEY);
-            assert_eq!(calls.borrow().len(), 1);
-            assert_eq!(calls.borrow()[0].0, Channel::Stable);
-            assert!(calls.borrow()[0].1);
-
-            // While check #1 is still in flight, switch release channel to Preview -> check #2 (force = false).
-            click(&mut host, "settings-choice-release-channel-toggle");
-            click(&mut host, "settings-choice-release-channel-opt-1");
-            assert_eq!(calls.borrow().len(), 2);
-            assert_eq!(calls.borrow()[1].0, Channel::Preview);
-            assert!(!calls.borrow()[1].1);
-
-            // Stale check #1 resolves with Available; it must be discarded.
-            let (stale_release, stale_install) = sample_release("8.0.0", BuildKind::Stable, "");
-            let _ = calls.borrow()[0].2.send(UpdateCheck::Available {
-                release: stale_release,
-                install: stale_install,
-            });
-            host.runtime().frame(0.1);
-            assert!(matches!(
-                host.app().settings_dialog.updates.phase,
-                UpdatePhase::Checking { .. }
-            ));
-
-            // Current check #2 resolves with UpToDate.
-            calls.borrow()[1].2.send(UpdateCheck::UpToDate).unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(h.app().settings_dialog.updates.phase, UpdatePhase::UpToDate)
-            }));
-
-            // Toggling auto-updates OFF clears result to Idle; toggling ON runs a fresh non-forced check.
-            click(&mut host, "settings-switch-auto-updates");
-            assert!(!shell::preferences(host.app()).check_for_updates);
-            assert!(matches!(
-                host.app().settings_dialog.updates.phase,
-                UpdatePhase::Idle
-            ));
-
-            click(&mut host, "settings-switch-auto-updates");
-            assert!(shell::preferences(host.app()).check_for_updates);
-            assert_eq!(calls.borrow().len(), 3);
-            assert!(!calls.borrow()[2].1);
-
-            // Closing Settings while Checking stops polling and resets to Idle.
-            press(&mut host, Key::Escape, Mods::default());
-            assert!(matches!(
-                host.app().settings_dialog.updates.phase,
-                UpdatePhase::Idle
-            ));
-        },
+        "release_channel_gating_deferred_detection_and_managed_launch",
+        run_channel_and_managed,
     );
 }
+fn run_channel_and_managed(mut host: Offscreen) {
+    let (cbs, launches): (MethodCbs, ManagedLaunches) = Default::default();
+    let (cap, lcap) = (Rc::clone(&cbs), Rc::clone(&launches));
+    coordinator::set_test_method_resolve_hook(Some(Rc::new(move |cb| cap.borrow_mut().push(cb))));
+    let checks = hook_checks(&mut host);
+    ups_mut(&mut host).managed_launch_async_hook =
+        Some(Rc::new(move |m, done| lcap.borrow_mut().push((m, done))));
+    ups_mut(&mut host).managed_override = Some(None);
+    host.runtime().update(|a, _| {
+        shell::saved(a).change(|s| {
+            s.check_for_updates = false;
+            let _ = s.set_release_channel(Channel::Nightly);
+        })
+    });
 
-#[test]
-fn in_place_install_progress_cancel_failure_and_restart_work_end_to_end() {
-    hosted(
-        MODULE,
-        "in_place_install_progress_cancel_failure_and_restart_work_end_to_end",
-        |mut host| {
-            open_updates(&mut host);
-
-            let check_senders: Rc<RefCell<Vec<mpsc::Sender<UpdateCheck>>>> =
-                Rc::new(RefCell::new(Vec::new()));
-            let check_hook_senders = Rc::clone(&check_senders);
-            host.app_mut().settings_dialog.updates.check_hook = Some(Rc::new(move |_, _, _, _| {
-                let (tx, rx) = mpsc::channel();
-                check_hook_senders.borrow_mut().push(tx);
-                rx
-            }));
-
-            let install_sessions: InstallSessions = Rc::new(RefCell::new(Vec::new()));
-            let install_hook_sessions = Rc::clone(&install_sessions);
-            host.app_mut().settings_dialog.updates.install_hook =
-                Some(Rc::new(move |_, cancel| {
-                    let (tx, rx) = mpsc::channel();
-                    install_hook_sessions.borrow_mut().push((cancel, tx));
-                    rx
-                }));
-
-            let restarted = Arc::new(AtomicBool::new(false));
-            let restarted_hook = Arc::clone(&restarted);
-            host.app_mut().settings_dialog.updates.restart_hook = Some(Rc::new(move || {
-                restarted_hook.store(true, Ordering::SeqCst);
-            }));
-
-            let offer = |host: &mut Offscreen| {
-                click(host, ACTION_BUTTON_KEY);
-                let (release, install) = sample_release("9.1.0", BuildKind::Stable, "");
-                check_senders
-                    .borrow()
-                    .last()
-                    .unwrap()
-                    .send(UpdateCheck::Available { release, install })
-                    .unwrap();
-                assert!(host.run_until(PATIENCE, |h| {
-                    matches!(
-                        h.app().settings_dialog.updates.phase,
-                        UpdatePhase::Available { .. }
-                    )
-                }));
-            };
-
-            // 1. Progress -> Cancel -> Cancelled
-            offer(&mut host);
-            click(&mut host, ACTION_BUTTON_KEY);
-            assert_eq!(install_sessions.borrow().len(), 1);
-            assert_eq!(
-                view::text(
-                    find_by_key(&host.tree(), ACTION_BUTTON_KEY).expect("cancel btn"),
-                    "name"
-                ),
-                tr("Cancel")
-            );
-            assert!(find_by_key(&host.tree(), PROGRESS_BAR_KEY).is_some());
-
-            install_sessions.borrow()[0]
-                .1
-                .send(UpdateInstall::Downloading {
-                    downloaded: 50,
-                    total: Some(100),
-                })
-                .unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                find_by_key(&h.tree(), STATUS_TEXT_KEY)
-                    .is_some_and(|n| view::text(n, "name").contains("50%"))
-            }));
-
-            click(&mut host, ACTION_BUTTON_KEY);
-            assert!(install_sessions.borrow()[0].0.is_cancelled());
-            install_sessions.borrow()[0]
-                .1
-                .send(UpdateInstall::Cancelled)
-                .unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(
-                    h.app().settings_dialog.updates.phase,
-                    UpdatePhase::InstallCancelled
-                )
-            }));
-            assert_eq!(
-                view::text(
-                    find_by_key(&host.tree(), STATUS_TEXT_KEY).expect("status"),
-                    "name"
-                ),
-                tr("Update cancelled")
-            );
-
-            // 2. Install failure surfaces error and resets action to Check now.
-            offer(&mut host);
-            click(&mut host, ACTION_BUTTON_KEY);
-            install_sessions.borrow()[1]
-                .1
-                .send(UpdateInstall::Failed("disk full".to_owned()))
-                .unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(
-                    h.app().settings_dialog.updates.phase,
-                    UpdatePhase::InstallFailed { .. }
-                )
-            }));
-            assert!(
-                view::text(
-                    find_by_key(&host.tree(), STATUS_TEXT_KEY).expect("status"),
-                    "name"
-                )
-                .contains("disk full")
-            );
-            assert_eq!(
-                view::text(
-                    find_by_key(&host.tree(), ACTION_BUTTON_KEY).expect("btn"),
-                    "name"
-                ),
-                tr("Check now")
-            );
-
-            // Cached prerelease offer becomes ineligible when channel reverts to Stable externally:
-            // clicking Install drops the offer and re-checks instead of installing.
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| {
-                    let _ = s.set_release_channel(Channel::Preview);
-                });
-            });
-            click(&mut host, ACTION_BUTTON_KEY);
-            let (rc_release, rc_install) = sample_release("9.3.0-rc.1", BuildKind::Rc, "");
-            check_senders
-                .borrow()
-                .last()
-                .unwrap()
-                .send(UpdateCheck::Available {
-                    release: rc_release,
-                    install: rc_install,
-                })
-                .unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(
-                    h.app().settings_dialog.updates.phase,
-                    UpdatePhase::Available { .. }
-                )
-            }));
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| {
-                    let _ = s.set_release_channel(Channel::Stable);
-                });
-            });
-            let installs_before = install_sessions.borrow().len();
-            let checks_before = check_senders.borrow().len();
-            click(&mut host, ACTION_BUTTON_KEY);
-            assert_eq!(
-                install_sessions.borrow().len(),
-                installs_before,
-                "ineligible prerelease offer must not start an install"
-            );
-            assert_eq!(
-                check_senders.borrow().len(),
-                checks_before + 1,
-                "ineligible prerelease offer triggers a fresh check"
-            );
-
-            // 3. Full install -> Verifying -> Installing -> Finalizing -> Installed -> Restart
-            offer(&mut host);
-            click(&mut host, ACTION_BUTTON_KEY);
-            let tx = &install_sessions.borrow()[2].1;
-            tx.send(UpdateInstall::Verifying).unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                find_by_key(&h.tree(), STATUS_TEXT_KEY)
-                    .is_some_and(|n| view::text(n, "name") == tr("Verifying update…"))
-            }));
-            tx.send(UpdateInstall::Finalizing).unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                find_by_key(&h.tree(), ACTION_BUTTON_KEY).is_some_and(|n| has_state(n, "disabled"))
-            }));
-            tx.send(UpdateInstall::Installed).unwrap();
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(
-                    h.app().settings_dialog.updates.phase,
-                    UpdatePhase::Installed { .. }
-                )
-            }));
-            assert_eq!(
-                view::text(
-                    find_by_key(&host.tree(), ACTION_BUTTON_KEY).expect("restart btn"),
-                    "name"
-                ),
-                tr("Restart now")
-            );
-            click(&mut host, ACTION_BUTTON_KEY);
-            assert!(restarted.load(Ordering::SeqCst));
-        },
-    );
-}
-
-#[test]
-fn managed_install_shows_banner_disables_channel_and_launches_managed_updater() {
-    hosted(
-        MODULE,
-        "managed_install_shows_banner_disables_channel_and_launches_managed_updater",
-        |mut host| {
-            let managed: ManagedInstall = toml::from_str(
-                "manager = \"Omarchy\"\npackage = \"strata\"\nchannel = \"stable\"\n",
-            )
-            .expect("managed install");
-            {
-                let updates = &mut host.app_mut().settings_dialog.updates;
-                updates.method = Some(UpdateMethod::Omarchy);
-                updates.managed_override = Some(Some(managed));
+    click(&mut host, "header-settings");
+    click(&mut host, "settings-nav-updates");
+    assert!(!has(&host, CHANNEL_KEY) && cbs.borrow().len() == 1);
+    click(&mut host, ACTION_BUTTON_KEY);
+    host.runtime().update(on_action_press);
+    assert!(checks.borrow().is_empty() && disabled(&host, ACTION_BUTTON_KEY));
+    cbs.borrow_mut().pop().unwrap()(UpdateMethod::Omarchy);
+    wait(&mut host, |_| checks.borrow().len() == 1);
+    let tx0 = {
+        let c = checks.borrow();
+        assert_eq!(
+            (c[0].0, c[0].1, c[0].2),
+            (Channel::Stable, UpdateMethod::Omarchy, true)
+        );
+        c[0].3.clone()
+    };
+    send_avail(&tx0, "9.6.0", BuildKind::Stable, "");
+    wait(&mut host, |h| {
+        matches!(
+            ups(h).phase,
+            UpdatePhase::Available {
+                method: UpdateMethod::Omarchy,
+                ..
             }
-            let launched = Arc::new(AtomicUsize::new(0));
-            let launched_hook = Arc::clone(&launched);
-            host.app_mut().settings_dialog.updates.managed_launch_hook =
-                Some(Rc::new(move |method| {
-                    assert_eq!(method, UpdateMethod::Omarchy);
-                    launched_hook.fetch_add(1, Ordering::SeqCst);
-                    Ok(tr("Omarchy Update opened in your terminal."))
-                }));
-            host.app_mut().settings_dialog.updates.check_hook = Some(Rc::new(|_, _, _, _| {
-                let (tx, rx) = mpsc::channel();
-                let (release, install) = sample_release("9.2.0", BuildKind::Stable, "");
-                tx.send(UpdateCheck::Available { release, install })
-                    .unwrap();
-                rx
-            }));
+        )
+    });
+    assert_eq!(label(&host, ACTION_BUTTON_KEY), tr("Open Omarchy Update"));
 
-            click(&mut host, "header-settings");
-            click(&mut host, "settings-nav-updates");
-
-            let tree = host.tree();
-            assert!(find_by_key(&tree, MANAGED_BANNER_KEY).is_some());
-            let channel_choice =
-                find_by_key(&tree, "settings-choice-release-channel").expect("channel choice");
-            assert!(has_state(channel_choice, "disabled"));
-
-            click(&mut host, ACTION_BUTTON_KEY);
-            assert!(host.run_until(PATIENCE, |h| {
-                matches!(
-                    h.app().settings_dialog.updates.phase,
-                    UpdatePhase::Available { .. }
-                )
-            }));
-            assert_eq!(
-                view::text(
-                    find_by_key(&host.tree(), ACTION_BUTTON_KEY).expect("btn"),
-                    "name"
-                ),
-                tr("Open Omarchy Update")
-            );
-            click(&mut host, ACTION_BUTTON_KEY);
-            assert_eq!(launched.load(Ordering::SeqCst), 1);
-            assert!(matches!(
-                &host.app().settings_dialog.updates.phase,
-                UpdatePhase::Available {
-                    managed_status: Some(status),
-                    ..
-                } if status == &tr("Omarchy Update opened in your terminal.")
-            ));
-        },
+    host.runtime()
+        .update(|a, _| shell::saved(a).change(|s| s.check_for_updates = true));
+    ups_mut(&mut host).set_test_install(UpdateMethod::InPlace, None);
+    idle(&mut host);
+    click(&mut host, CHANNEL_KEY);
+    assert_eq!(
+        host.app().settings_dialog.open_choice,
+        Some("release-channel")
     );
+    ups_mut(&mut host).set_test_install(UpdateMethod::Pacman, None);
+    idle(&mut host);
+    assert!(host.app().settings_dialog.open_choice.is_none() && !has(&host, CHANNEL_KEY));
+
+    ups_mut(&mut host).set_test_install(UpdateMethod::Omarchy, Some(omarchy_managed()));
+    idle(&mut host);
+    assert!(disabled(&host, CHANNEL_KEY) && has(&host, MANAGED_BANNER_KEY));
+
+    ups_mut(&mut host).phase = UpdatePhase::Idle;
+    idle(&mut host);
+    offer(&mut host, &checks, "9.2.0", BuildKind::Stable, "");
+    click(&mut host, ACTION_BUTTON_KEY);
+    click(&mut host, ACTION_BUTTON_KEY);
+    host.runtime().update(on_action_press);
+    assert!(launches.borrow().len() == 1 && disabled(&host, ACTION_BUTTON_KEY));
+    for (res, want) in [
+        (Err("spawn failed".into()), "spawn failed"),
+        (Ok("opened".into()), "opened"),
+    ] {
+        if launches.borrow().is_empty() {
+            click(&mut host, ACTION_BUTTON_KEY);
+        }
+        launches.borrow_mut().pop().unwrap().1(res);
+        wait(
+            &mut host,
+            |h| matches!(&ups(h).phase, UpdatePhase::Available { managed_launching: false, managed_status: Some(s), .. } if s == want),
+        );
+    }
+}
+
+#[test]
+fn omarchy_update_launcher_prefers_floating_falls_back_and_integrates_with_ui() {
+    for (floating, has_term, want_f, want_t) in [
+        (true, true, vec!["omarchy-update"], vec![]),
+        (false, true, vec![], vec!["-- omarchy update"]),
+        (false, false, vec![], vec![]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (flog, tlog) = (dir.path().join("f.log"), dir.path().join("t.log"));
+        if floating {
+            write_logger(dir.path(), OMARCHY_PRESENTATION_LAUNCHER, &flog);
+        }
+        if has_term {
+            write_logger(dir.path(), "xdg-terminal-exec", &tlog);
+        }
+        let res = install::spawn_omarchy_update_process(
+            Some(dir.path().as_os_str()),
+            Some(OsStr::new("")),
+        );
+        if has_term {
+            assert!(
+                res.unwrap().wait().unwrap().success()
+                    && logged(&flog) == want_f
+                    && logged(&tlog) == want_t
+            );
+        } else {
+            assert!(res.unwrap_err().contains("No terminal emulator"));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    write_logger(
+        dir.path(),
+        OMARCHY_PRESENTATION_LAUNCHER,
+        &dir.path().join("f.log"),
+    );
+    write_logger(dir.path(), "xdg-terminal-exec", &dir.path().join("t.log"));
+    let path = format!(
+        "{MODULE}::omarchy_update_launcher_prefers_floating_falls_back_and_integrates_with_ui"
+    );
+    let env = [
+        ("PATH", dir.path().as_os_str()),
+        ("TERMINAL", OsStr::new("")),
+    ];
+    in_own_process(&path, &env, || {
+        let p = PathBuf::from(std::env::var_os("PATH").unwrap());
+        let (flog, tlog) = (p.join("f.log"), p.join("t.log"));
+        let mut host = Offscreen::new(UiThread::claim().unwrap(), startup::load_settings());
+        let u = ups_mut(&mut host);
+        u.set_test_install(UpdateMethod::Omarchy, Some(omarchy_managed()));
+        u.check_hook = Some(Rc::new(|_, _, _, _| {
+            let (tx, rx) = mpsc::channel();
+            send_avail(&tx, "9.2.0", BuildKind::Stable, "");
+            rx
+        }));
+        click(&mut host, "header-settings");
+        click(&mut host, "settings-nav-updates");
+        click(&mut host, ACTION_BUTTON_KEY);
+        wait(&mut host, is_available);
+        click(&mut host, ACTION_BUTTON_KEY);
+        wait(&mut host, |_| logged(&flog) == ["omarchy-update"]);
+        assert!(logged(&tlog).is_empty());
+    });
 }

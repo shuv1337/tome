@@ -7,14 +7,38 @@ use accesskit::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Ro
 use std::borrow::Cow;
 
 use super::tree::{LINK_BASE, Walk, element_id, icon_id, line_id, lines_box_id, link_id, round};
-use crate::el::TextSpec;
+use crate::el::{Extract, TextSpec};
 use crate::runtime::{RuntimeCore, caret_index, text_origin};
 use crate::text::TextFlow;
 
 mod long_field;
 mod runs;
+#[cfg(test)]
+mod tests;
 
 pub(super) use runs::{Line, byte_at, lines};
+
+/// Whether `spec` carries any replaced inline image with an accessible label (`InlineImage::label`).
+pub(super) fn has_replaced_labels(spec: &TextSpec) -> bool {
+    spec.labelled_images().next().is_some()
+}
+
+/// Authored text of `spec` as a reader says it: labelled replaced inline images
+/// (`InlineImage::label`) by their labels, and without its `El::uncopied` bytes (Markdown's
+/// code padding and bidi isolates). A borrow when it has neither.
+pub(super) fn spoken_text(spec: &TextSpec) -> Cow<'_, str> {
+    if !has_replaced_labels(spec) && spec.cold.uncopied.is_empty() {
+        return Cow::Borrowed(spec.source_text());
+    }
+    spoken_slice(spec, 0, spec.content.len() as u32)
+}
+
+/// Authored text of `spec.content[start..end]` as a reader says it (`spoken_text`).
+pub(super) fn spoken_slice(spec: &TextSpec, start: u32, end: u32) -> Cow<'_, str> {
+    let end = end.min(spec.content.len() as u32);
+    let start = start.min(end);
+    spec.extract_slice(start, end, Extract::SPOKEN).unwrap_or_default()
+}
 
 /// Text longer than this gets no per-character runs (a reader still gets its whole value). A field
 /// past it marks its selection on itself, publishes only its drawn visual lines under an
@@ -44,7 +68,7 @@ impl RuntimeCore {
             for (k, l) in lines.iter().enumerate() {
                 let id = line_id(n.id, k);
                 let mut run = AkNode::new(Role::TextRun);
-                run.set_value(content.get(l.range.clone()).unwrap_or_default());
+                run.set_value(l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default()));
                 run.set_text_direction(if l.rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
                 if l.continues_line && k > 0 {
                     run.set_previous_on_line(line_id(n.id, k - 1));
@@ -89,15 +113,13 @@ impl RuntimeCore {
                 default_button: false, labelled: true, keyed: true, has_text: true, image: false,
             }).unwrap_or(Role::Link);
             let mut link = AkNode::new(role);
-            let words = spec.source_slice(l.start, l.end).unwrap_or("");
-            link.set_label(l.label.as_deref().unwrap_or(words));
+            let words = spoken_slice(spec, l.start, l.end);
+            link.set_label(l.label.as_deref().unwrap_or(words.as_ref()));
             link.set_author_id(l.id.as_str());
-            if role == Role::Link {
-                if let Some(url) = crate::runtime::selection::link_menu::link_url(spec, l) {
-                    link.set_url(url);
-                } else if l.id.contains("://") {
-                    link.set_url(l.id.as_str());
-                }
+            if role == Role::Link
+                && let Some(url) = crate::runtime::selection::link_menu::link_url(spec, l)
+            {
+                link.set_url(url);
             }
             link.set_bounds(AkRect {
                 x0: round(r[0] + w.shift[0]), y0: round(r[1] + w.shift[1]),
@@ -124,6 +146,7 @@ impl RuntimeCore {
         // `<span role="img" aria-label>` is on a web page.
         for (k, r) in self.inline_icon_boxes(i, self.drawn_box(i)) {
             let Some(b) = spec.cold.pills.get(k).and_then(|p| p.bare.as_deref()) else { continue };
+            if b.replace.is_some() { continue; }
             let Some(label) = b.label.as_deref() else { continue };
             let mut icon = AkNode::new(Role::Image);
             icon.set_label(label);
@@ -240,6 +263,17 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let (spec, tl) = (n.text.as_deref()?, n.text_layout.as_ref()?);
         if n.elided.is_some() { return None; }
+        // A field the app lays out: its lines as the app says they are drawn.
+        if let Some(g) = n.input.as_deref().and_then(|inp| inp.geometry.as_deref()) {
+            let content = self.a11y_drawn_text(i)?;
+            let (r, z) = (self.paint.drawn[i], self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4));
+            let lines = runs::geometry_lines(g, &content, [r[0], r[1]], z);
+            // In order, end to end, from the start to the end: anything else isn't the text.
+            let covers = lines.first().is_some_and(|l| l.range.start == 0)
+                && lines.last().is_some_and(|l| l.range.end == content.len())
+                && lines.windows(2).all(|w| w[0].range.end == w[1].range.start);
+            return (covers && !lines.is_empty() && lines.len() <= LINK_BASE as usize - 2).then_some((content, lines));
+        }
         if !spec.by_line && matches!(tl, crate::text::TextLayout::Paragraphs(p) if p.waiting()) {
             return None;
         }
@@ -251,7 +285,7 @@ impl RuntimeCore {
             return None;
         }
         let (origin, px) = self.a11y_text_origin(i, spec, layout);
-        let lines = lines(layout, &content, px, origin);
+        let lines = lines(layout, &content, &spec.cold.pills, px, origin);
         // `line_id` holds up to `LINK_BASE - 2` (`32,766`) runs per node; if a block exceeds that
         // or its runs don't cover `content`, publish its whole value/label without `TextRun`s.
         if lines.len() > (LINK_BASE as usize - 2)
@@ -296,7 +330,12 @@ impl RuntimeCore {
     /// The value and state a text field adds to its node.
     pub(super) fn a11y_input(&self, i: usize, input: &crate::el::InputSpec, node: &mut AkNode) {
         if !input.placeholder.is_empty() { node.set_placeholder(input.placeholder.as_str()); }
-        if !self.tree.nodes[i].is_secure() { node.set_value(input.edit.text.as_str()); }
+        if !self.tree.nodes[i].is_secure() {
+            let spoken = self.tree.nodes[i].text.as_deref()
+                .filter(|t| input.edit.preedit().is_none() && has_replaced_labels(t))
+                .map(spoken_text);
+            node.set_value(spoken.as_deref().unwrap_or(input.edit.text.as_str()));
+        }
         if input.access.is_none() || self.is_node_read_only(i) { node.set_read_only(); }
     }
 }

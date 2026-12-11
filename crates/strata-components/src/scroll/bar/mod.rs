@@ -21,7 +21,7 @@ pub const HOLD: Duration = Duration::from_secs(1);
 const FADE: Spring = Spring::new(0.18, 0.0);
 
 /// The trough's change of strength under the pointer.
-const TINT: Spring = Spring::new(0.15, 0.0);
+pub(crate) const TINT: Spring = Spring::new(0.15, 0.0);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -146,14 +146,14 @@ impl BarLook {
     }
 
     /// Expanded trough thickness when hover expansion is active and wider than rest.
-    fn expanded_thickness(&self) -> f32 {
+    pub(crate) fn expanded_thickness(&self) -> f32 {
         self.hover_thickness
             .filter(|&w| w.is_finite() && w > self.thickness)
             .unwrap_or(self.thickness)
     }
 
     /// Effective `(thickness, thumb_width)` for rest vs. hovered/dragged state.
-    fn active_widths(&self, held: bool) -> (f32, f32) {
+    pub(crate) fn active_widths(&self, held: bool) -> (f32, f32) {
         if !held {
             return (self.thickness, self.thumb_width);
         }
@@ -253,6 +253,11 @@ impl Bar {
         self.0.follow(p);
     }
 
+    /// Tracks `p` without pulsing an overlay bar visible (for programmatic reveal/pin scrolls).
+    pub fn follow_quiet(&self, p: ScrollPos) {
+        self.0.follow_quiet(p);
+    }
+
     pub fn follow_across(&self, p: ScrollPos) {
         self.0.outer.set(Some(p));
         self.0.layout();
@@ -278,6 +283,11 @@ impl Bar {
         self.0.dragging.get()
     }
 
+    /// Whether another owner (such as a mounted element's handlers) shares this bar.
+    pub(crate) fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
+    }
+
     pub(crate) fn reveal(&self) {
         self.0.reveal();
     }
@@ -290,6 +300,11 @@ impl Bar {
     #[cfg(test)]
     pub(crate) fn offset(&self) -> [f32; 2] {
         self.0.pos.get().offset
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_handle(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
     }
 
     pub fn area(&self, listing: El) -> El {
@@ -516,6 +531,13 @@ impl Inner {
         } else if (prev.offset[a] - p.offset[a]).abs() >= 0.5 {
             self.reveal();
         }
+    }
+
+    fn follow_quiet(&self, mut p: ScrollPos) {
+        p.viewport = p.drawn;
+        self.pos.set(p);
+        self.layout();
+        self.settle();
     }
 
     fn reveal(&self) {

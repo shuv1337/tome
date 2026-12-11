@@ -3,11 +3,13 @@
 use super::*;
 #[cfg(test)]
 use bytemuck::Zeroable;
-use std::ops::Range;
 
+mod encode;
 mod plan;
 pub(super) use plan::is_scissor_clip;
-use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools};
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use plan::isolated_surfaces;
+use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools, hide_unclosed};
 
 // Linear premultiplied intermediates preserve HDR colours and avoid accumulating 8-bit
 // quantization through nested layers. The destination format is applied only at composition.
@@ -17,7 +19,7 @@ pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 /// What spare layer targets may hold (Layers::spare): a full-window layer at 2880x1800 or two menus' worth.
 const SPARE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
-const MAX_CACHE_DIM: u32 = 4096;
+pub(crate) const MAX_CACHE_DIM: u32 = 4096;
 
 #[cfg(test)]
 #[path = "layers/plan_frame_tests.rs"]
@@ -141,6 +143,10 @@ impl Layers {
     /// Test-only: the most live target bytes the last frame held at once.
     #[cfg(test)]
     pub(super) fn peak_bytes(&self) -> u64 { self.peak }
+
+    /// Test-only: the planned edges `[x0, y0, x1, y1]` of layer `index`.
+    #[cfg(test)]
+    pub(super) fn plan_edges(&self, index: usize) -> [f32; 4] { self.plan[index].edges }
 
     /// Makes every blurred layer write its blur uniforms again on its next prepare.
     pub(super) fn forget_blur_uniforms(&mut self) {
@@ -327,8 +333,10 @@ impl Renderer {
     /// Iris Xe), cache textures no layer drew last frame, GPU textures of image atlas pages that
     /// `ImageAtlas::rest` already freed, and the backdrop copies and blur pyramid when the last
     /// frame read none. With `all`, also the scratch targets of this screen's layers, every image
-    /// atlas texture (recreated from `ImageAtlas` on the next `upload_images`), and its backdrop
-    /// copies, which its next frame makes again (a few ms on an integrated GPU). It keeps the
+    /// atlas texture (recreated from `ImageAtlas` on the next `upload_images`), the retained
+    /// partial-damage frame texture, the glyph atlas rectangle scratch, and its backdrop copies,
+    /// which its next frame makes again (a
+    /// few ms on an integrated GPU). It keeps the
     /// textures of caches on screen, which the last frame's instances name instead of their
     /// contents, and takes the ones it drops out of `resident`, so their next frame paints them.
     /// What no submission still uses is freed here; the rest when the device next polls.
@@ -343,6 +351,8 @@ impl Renderer {
                 if slot.as_ref().is_some_and(|t| t.cache.is_none()) { *slot = None; }
             }
             self.clear_images();
+            self.release_damage_retained();
+            self.uploads.give_back_rect();
         } else {
             self.prune_images(images);
         }
@@ -485,7 +495,7 @@ impl Renderer {
                         hole: if cache.is_some() { [0.0; 4] } else { i.radii },
                     });
             } else if i.kind() == Some(Kind::LayerEnd) {
-                    let at = self.layers.stack.pop().expect("unbalanced layer end");
+                    let Some(at) = self.layers.stack.pop() else { continue }; // A stray end closes nothing.
                     let l = &mut self.layers.plan[at];
                     l.end = index as u32;
                     let grow = (3.0 * l.blur).ceil();
@@ -523,7 +533,7 @@ impl Renderer {
                 union(&mut self.layers.plan[at].edges, [x0, y0, x1, y1]);
             }
         }
-        assert!(self.layers.stack.is_empty(), "unclosed layer scope");
+        hide_unclosed(&mut self.layers.plan, &mut self.layers.stack, instances.len());
         let isolate = self.check_layer_features(device);
         while self.layers.targets.len() > self.layers.plan.len() {
             if let Some(t) = self.layers.targets.pop().flatten() { self.layers.park(t); }
@@ -542,7 +552,7 @@ impl Renderer {
             // the pools as they are: `commit` then carries the moves out and `paint_layers` draws them.
             let layers = &mut self.layers;
             let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare };
-            layers.planner.decide(&layers.plan, &pools, layers.cache_budget, isolate, max_dim);
+            layers.planner.decide(&layers.plan, &pools, layers.cache_budget, isolate, max_dim, self.max_texture_dim);
             self.commit(device);
             self.paint_layers(device, &staging);
         }
@@ -836,175 +846,6 @@ impl Renderer {
             // prepare_surfaces may precede prepare on the first frame.
             if bounds[2] > 0.0 && bounds[3] > 0.0 { s.target(queue, index, bounds); }
         }
-    }
-
-    /// Encode isolated scopes before opening a compositor render pass that calls `draw_range`.
-    /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so GPU
-    /// springs and newly latched native surfaces stay live; textures, not content, are pooled.
-    pub fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder) {
-        self.encode_layers_timed(encoder, None, &mut |_, _| {});
-    }
-
-    /// `encode_layers` that calls `hook` at each effect slot inside an isolated layer, in painter
-    /// order within that layer's pass. The layer's opacity, blur, dissolve and clip then apply to
-    /// whatever the hook drew when the layer composites. Slots outside any layer are reached by
-    /// `draw_range_with` or `draw_with`.
-    pub fn encode_layers_with(&self, encoder: &mut wgpu::CommandEncoder, hook: &mut EffectHook<'_>) {
-        self.encode_layers_timed(encoder, None, &mut |phase, site| {
-            if let EffectPhase::Draw(pass) = phase { hook(pass, site); }
-        });
-    }
-
-    /// `encode_layers_with` that also calls `hook(EffectPhase::Backdrop(encoder), site)` outside
-    /// the render pass at each backdrop slot (`El::effect_backdrop(true)`) inside an isolated
-    /// layer, right after copying the layer's target up to that slot into `EffectSite::backdrop`
-    /// and before re-opening the layer's pass for `EffectPhase::Draw(pass)`.
-    pub fn encode_layers_with_backdrop(&self, encoder: &mut wgpu::CommandEncoder, hook: &mut EffectBackdropHook<'_>) {
-        self.encode_layers_timed(encoder, None, hook);
-    }
-
-    /// Resolves which pass will draw effect slot at instance index `at`, returning `None` when an
-    /// enclosing layer is skipped or reuses a cached texture. Returns `(target, inline_clip)`,
-    /// where `target` is `Some(layer_idx)` for an isolated layer pass or `None` for the main frame
-    /// pass, and `inline_clip` is the intersection of any enclosing inline layer clips in window
-    /// device pixels.
-    pub(super) fn effect_target(&self, at: u32) -> Option<(Option<usize>, Option<[f32; 4]>)> {
-        let mut layer = self.layers.plan.iter().rposition(|l| at > l.begin && at < l.end);
-        let mut clip: Option<[f32; 4]> = None;
-        while let Some(index) = layer {
-            let l = self.layers.plan[index];
-            let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
-            match disposition {
-                Disposition::Skip | Disposition::Cached { .. } => return None,
-                Disposition::Render { .. } => {
-                    if self.layers.targets[index].is_some() {
-                        return Some((Some(index), clip));
-                    }
-                    return None;
-                }
-                Disposition::Inline => {
-                    if l.clip != NO_CLIP {
-                        clip = Some(match clip {
-                            Some(c) => [c[0].max(l.clip[0]), c[1].max(l.clip[1]), c[2].min(l.clip[2]), c[3].min(l.clip[3])],
-                            None => l.clip,
-                        });
-                    }
-                    layer = l.parent;
-                }
-            }
-        }
-        Some((None, clip))
-    }
-
-    /// Origin and size of a pass's target: a layer's bounds, or the frame viewport.
-    pub(super) fn target_frame(&self, target: Option<usize>) -> ([f32; 2], [u32; 2]) {
-        match target {
-            Some(index) => {
-                let b = self.layers.planner.dispositions.get(index).map_or([0.0; 4], |d| d.rect());
-                ([b[0], b[1]], [b[2] as u32, b[3] as u32])
-            }
-            None => ([0.0, 0.0], [self.layers.viewport.0, self.layers.viewport.1]),
-        }
-    }
-
-    pub(super) fn encode_layers_timed(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
-        self.flush_uploads(encoder);
-        let mut first = true;
-        for (index, l) in self.layers.plan.iter().enumerate().rev() {
-            let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
-            if !matches!(disposition, Disposition::Render { .. }) { continue; }
-            let Some(target) = &self.layers.targets[index] else { continue };
-            let rect = disposition.rect();
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("isolated group"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })], depth_stencil_attachment: None,
-                timestamp_writes: if first { timestamps.map(|t| wgpu::RenderPassTimestampWrites {
-                    query_set: t.query_set, beginning_of_pass_write_index: t.beginning_of_pass_write_index,
-                    end_of_pass_write_index: None,
-                }) } else { None },
-                occlusion_query_set: None, multiview_mask: None,
-            }).forget_lifetime();
-            first = false;
-            pass.set_viewport(0.0, 0.0, rect[2], rect[3], 0.0, 1.0);
-            let mut active = ActivePass::owned(pass, encoder, &target.view);
-            self.draw_layer_range(&mut active, FORMAT, l.begin + 1..l.end, Some(index), hook);
-            drop(active);
-            if let Some(blur) = &target.blur {
-                self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
-            }
-        }
-    }
-
-    pub(super) fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
-        let mut cursor = range.start;
-        for (index, l) in self.layers.plan.iter().enumerate() {
-            if l.begin < cursor || l.begin >= range.end { continue; }
-            assert!(l.end < range.end, "draw_range must not split a layer scope");
-            self.draw_plain(pass, format, cursor..l.begin, target, true, hook);
-            let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
-            if let (Disposition::Render { .. } | Disposition::Cached { .. }, Some(t)) = (disposition, &self.layers.targets[index]) {
-                let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
-                    &self.layers.additive.as_ref().expect("prepared dissolve").1
-                } else { &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1 };
-                pass.set_pipeline(pipeline);
-                if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
-                pass.set_bind_group(0, &t.composite, &[]);
-                pass.set_vertex_buffer(0, t.quad.slice(..));
-                pass.draw(0..4, 0..1);
-            } else if disposition == Disposition::Inline {
-                // An opaque group that needs no target, or any group while layers can't isolate
-                // (`breaker`).
-                if l.clip != NO_CLIP {
-                    let (origin, size) = self.target_frame(target);
-                    let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
-                    let (mut x0, mut y0) = (edge(l.clip[0].floor(), origin[0], size[0]), edge(l.clip[1].floor(), origin[1], size[1]));
-                    let (mut x1, mut y1) = (edge(l.clip[2].ceil(), origin[0], size[0]), edge(l.clip[3].ceil(), origin[1], size[1]));
-                    // Inside an enclosing inline clip: both apply.
-                    let outer = pass.scissor();
-                    if let Some([ox, oy, ow, oh]) = outer {
-                        (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
-                    }
-                    if x1 > x0 && y1 > y0 {
-                        pass.set_scissor(Some([x0, y0, x1 - x0, y1 - y0]), size);
-                        self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
-                        pass.set_scissor(outer, size);
-                    }
-                } else {
-                    self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
-                }
-            }
-            cursor = l.end + 1;
-        }
-        let include_end = range.end == self.count || self.layers.plan.iter().any(|l| l.end == range.end);
-        self.draw_plain(pass, format, cursor..range.end, target, include_end, hook);
-    }
-
-    pub(super) fn validate_layer_range(&self, range: &Range<u32>) {
-        for l in &self.layers.plan {
-            assert!(!(l.begin < range.start && range.start <= l.end)
-                && !(l.begin < range.end && range.end <= l.end), "draw_range must not split a layer scope");
-        }
-    }
-
-    fn draw_plain(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, include_end: bool, hook: &mut EffectBackdropHook<'_>) {
-        let mut cursor = range.start;
-        if let Some(s) = &self.surfaces {
-            for index in 0..s.len() {
-                let before = s.before_instance(index);
-                if before < range.start || before > range.end || (before == range.end && !include_end) { continue; }
-                self.draw_with_effects(pass, format, cursor..before, target, hook);
-                // Only the window's own pass can punch a video's place out for its layer.
-                match target {
-                    None => s.draw_main(pass, index, format, self.layer_blend(target)),
-                    Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
-                }
-                cursor = before;
-            }
-        }
-        self.draw_with_effects(pass, format, cursor..range.end, target, hook);
     }
 }
 

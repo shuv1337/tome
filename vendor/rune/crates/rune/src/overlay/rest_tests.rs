@@ -363,7 +363,7 @@ fn overlay_give_back_drops_freed_image_textures_at_rest_and_all_on_hide_then_wak
 
     // Frame 2: small removed, large stays. Shelf page 0 stays warm until rest.
     overlay.rt.state.show_small = false;
-    overlay.rt.invalidate();
+    overlay.rt.settle_all();
     overlay.rt.frame(0.0);
     let before_hide = render_read(&mut overlay);
     #[cfg(feature = "test-gpu-counters")]
@@ -380,8 +380,9 @@ fn overlay_give_back_drops_freed_image_textures_at_rest_and_all_on_hide_then_wak
     overlay.note_presented_with(t0, false);
     overlay.wake_due(t0 + REST_AFTER);
     assert_eq!(overlay.rest, Rest::Idle);
-    assert!(overlay.rt.images.pages[0].data.is_empty());
-    assert!(!overlay.rt.images.pages[1].data.is_empty());
+    assert!(!overlay.rt.images.pages[0].is_active());
+    assert!(overlay.rt.images.pages[1].is_active());
+    assert_eq!(overlay.rt.images.cpu_bytes(), 0);
     assert_eq!(overlay.core.renderer.as_ref().unwrap().image_texture_count(), 1, "visible page stays resident at rest");
     assert_eq!(overlay.core.renderer.as_ref().unwrap().image_texture_bytes(), page1_bytes);
     #[cfg(feature = "test-gpu-counters")]
@@ -393,9 +394,12 @@ fn overlay_give_back_drops_freed_image_textures_at_rest_and_all_on_hide_then_wak
         }
     }
 
-    // Hidden (GiveBackAll): every image GPU texture drops.
+    // Hidden (GiveBackAll): every image GPU texture, CPU atlas page and tree Pixels ref drops.
     overlay.hide();
     assert_eq!(overlay.rest, Rest::Rested);
+    assert!(overlay.rt.images.pages.is_empty(), "hide drops CPU image atlas pages");
+    assert_eq!(Arc::strong_count(&overlay.rt.state.large.source), 1, "hidden overlay tree no longer pins Pixels");
+    assert!(overlay.rt.stale(), "hide marks view dirty so wake rebuilds and re-uploads kept images");
     assert_eq!(overlay.core.renderer.as_ref().unwrap().image_texture_count(), 0, "hide drops all GPU image textures");
     assert_eq!(overlay.core.renderer.as_ref().unwrap().image_texture_bytes(), 0);
     #[cfg(feature = "test-gpu-counters")]
@@ -405,8 +409,9 @@ fn overlay_give_back_drops_freed_image_textures_at_rest_and_all_on_hide_then_wak
         assert_eq!(c.texture_memory.read(), base_mem, "hide reclaims all image HAL texture memory");
     }
 
-    // Wake: first drawn frame re-uploads and renders identically with no blank or stale frame.
+    // Wake: first drawn frame rebuilds (dirty from hide) and re-uploads identically with no blank or stale frame.
     overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.frame(0.0);
     let after_wake = render_read(&mut overlay);
     assert_eq!(after_wake, before_hide, "waking from hide draws the image identically on its first frame");
     assert!(overlay.core.renderer.as_ref().unwrap().has_images());
@@ -460,14 +465,19 @@ fn overlay_idle_rest_after_24_resizes_retires_metal_submissions_and_releases_spa
     let retired = Arc::new(AtomicBool::new(false));
     let done = retired.clone();
     gpu.queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
-    // Give the GPU plenty of time to finish the tiny offscreen pass without polling.
-    std::thread::sleep(Duration::from_millis(80));
 
-    let t0 = crate::time::now();
     overlay.dirty = false;
     overlay.idle = true;
-    overlay.note_presented_with(t0, false);
-    overlay.wake_due(t0 + REST_AFTER);
+    let deadline = crate::time::now() + Duration::from_secs(5);
+    loop {
+        let now = crate::time::now();
+        overlay.note_presented_with(now, false);
+        overlay.wake_due(now + REST_AFTER);
+        if cfg!(not(target_os = "macos")) || retired.load(Ordering::Acquire) || crate::time::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(overlay.rest, Rest::Idle);
     assert_eq!(overlay.core.renderer.as_ref().unwrap().spare_layers(), 0, "rest trims all spare layer targets");
     #[cfg(target_os = "macos")]

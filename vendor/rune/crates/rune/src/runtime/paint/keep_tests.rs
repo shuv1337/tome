@@ -510,6 +510,16 @@ fn inh_stays_compact_and_cold_handles_stay_consistent_across_keep_and_scroll() {
     plain.frame(0.0);
     assert_eq!(plain.core().paint.inh_cold.len(), 0, "plain unstyled nodes should not allocate InhCold entries");
 
+    // Filled leaf nodes have no children to inherit `snap_parent`, so they must not push InhCold entries either.
+    let mut filled_leaves = Runtime::new(
+        (),
+        |_: &(), _| col().size(200.0, 100.0).children((0..20).map(|i| el().key(format!("f{i}")).size(20.0, 20.0).fill(Color::WHITE))),
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    filled_leaves.frame(0.0);
+    assert_eq!(filled_leaves.core().paint.inh_cold.len(), 0, "filled leaf nodes should not allocate InhCold entries");
+
     // 1. Strict PaintKeep verification across steady frames, sibling commits, and scroll shifts.
     let mut rt = Runtime::new(0u32, view, (320.0, 200.0), Env::new(true, 1.0));
     rt.set_paint_keep_strict(true);
@@ -550,4 +560,153 @@ fn inh_stays_compact_and_cold_handles_stay_consistent_across_keep_and_scroll() {
             "step {step} scroll: shifted instances differ from fresh paint"
         );
     }
+}
+
+#[test]
+fn inner_clip_under_scroll_fade_and_children_of_hover_group_shift_copy_bit_exact() {
+    let view = |_: &(), _: &mut Cx<()>| {
+        col().size(240.0, 220.0).scroll(crate::ScrollSpec::default()).key("scroll")
+            .scroll_fade(crate::ScrollFade::strength(16.0).linear().full_at(0.01))
+            .child(
+                col().key("tall-row").w(220.0).hover_group().children((0..10).map(|i| {
+                    col().key(format!("b{i}")).w(200.0).h(40.0).clip_soft(0.0)
+                        .fill(Color::WHITE.alpha(0.2))
+                        .child(text(format!("Row {i} clipped inside scroll fade and hover group"))
+                            .key(format!("t{i}")).font(TextStyle::new(12.0, 400.0)).truncate())
+                })),
+            )
+    };
+    let mut strict = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, 30.0); false });
+        r.frame(1.0 / 60.0);
+    }
+    copy.paint.keep.force_copy = true;
+    for y in [42.0f32, 68.5, 96.0] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, y); false });
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert!(copy.paint.keep.last_kept >= 6, "y={y}: inner-clipped children inside hover_group + scroll_fade must shift-copy (kept={})", copy.paint.keep.last_kept);
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.instances),
+            "scroll_fade+hover_group y={y}: instances differ",
+        );
+        assert_eq!(copy.hit.hits, fresh.hit.hits, "scroll_fade+hover_group y={y}: hits differ");
+    }
+}
+
+#[test]
+fn paint_order_scratch_unresolved_anchor_and_scroll_paths_reuse_and_rest_cleanly() {
+    use crate::el::{Align, Side};
+    use crate::{GrowthSpec, ScrollSpec, TextEdit, text_input};
+
+    struct S {
+        large: bool,
+        tick: usize,
+        edit: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let count = if s.large { 200 } else { 4 };
+        col()
+            .key("root")
+            .size(300.0, 240.0)
+            .child(
+                text_input(&s.edit, TextStyle::new(13.0, 400.0))
+                    .single_line()
+                    .key("field")
+                    .size(80.0, 24.0)
+                    .on_edit(|s: &mut S| &mut s.edit),
+            )
+            .child(
+                el().key("orphan-tip")
+                    .size(40.0, 16.0)
+                    .fill(Color::WHITE)
+                    .anchored("missing-anchor", Side::Bottom, Align::Start, 4.0),
+            )
+            .child(
+                el().key("pop")
+                    .size(40.0, 16.0)
+                    .fill(Color::WHITE)
+                    .anchored("raised-btn", Side::Bottom, Align::Start, 4.0),
+            )
+            .children((0..count).map(|i| {
+                el().key(format!("item-{i}"))
+                    .size(60.0, 14.0)
+                    .paint_order((i % 3) as i16 - 1)
+                    .child(text(format!("{i}-{}", s.tick)))
+            }))
+            .child(el().key("raised-btn").size(40.0, 16.0).raise())
+            .child(
+                col()
+                    .key("vscroll")
+                    .size(200.0, 80.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col().key("vlist").growth(GrowthSpec::default()).virtual_rows(
+                            30,
+                            18.0,
+                            |_: &S, i| format!("vr-{i}").into(),
+                            |s: &S, i| el().key(format!("vr-{i}")).h(18.0).child(text(format!("{i}-{}", s.tick))),
+                        ),
+                    ),
+            )
+    }
+
+    let mut edit = TextEdit::new("wide-single-line-content-beyond-80pt");
+    edit.focused = true;
+    edit.focus = edit.text.len();
+    edit.anchor = edit.focus;
+    let mut rt = Runtime::new(S { large: true, tick: 0, edit }, view, (300.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Settle initial virtual-list overscan pass before recording steady-state scratch pointers.
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
+    let first_ptr = rt.paint.order_first.as_ptr();
+    let ranks_ptr = rt.paint.order_ranks.as_ptr();
+    assert!(rt.paint.order_first.capacity() > 200 && rt.paint.order_ranks.capacity() > 200);
+    let vscroll_ptr = rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr();
+
+    rt.update(|s, tx| {
+        s.tick += 1;
+        s.edit.insert("!");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
+    assert_eq!(rt.paint.order_first.as_ptr(), first_ptr);
+    assert_eq!(rt.paint.order_ranks.as_ptr(), ranks_ptr);
+    assert_eq!(rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr(), vscroll_ptr);
+    assert_eq!(rt.edit.input_scroll.len(), 1);
+
+    rt.update(|s, tx| {
+        s.large = false;
+        s.edit.focused = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.edit.input_scroll.is_empty());
+    rt.rest();
+    assert!(rt.paint.order_first.capacity() <= 32);
+    assert!(rt.paint.order_next.capacity() <= 32);
+    assert!(rt.paint.order_ranks.capacity() <= 32);
+    assert!(rt.paint.order_lifted.capacity() <= 16);
+    assert!(rt.paint.order_lifted_pos.capacity() <= 32);
+    assert!(rt.paint.order_base_rank.capacity() <= 32);
+    assert!(rt.paint.order_above.capacity() <= 16);
 }

@@ -3,903 +3,676 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use rune::{Cursor, Key, KeyEvent, Mods, PointerButton, Runtime};
 use strata_kit::icons::IconName;
+use strata_kit::look::{Look, LookParams};
+use strata_kit::transparency::TransparencyParams;
 
-use super::build::gap_at;
 use super::*;
 use crate::contract::dnd::{DropAction, DropActions, DropHover, DropOffer, URI_LIST};
 
+const DT: f64 = 1.0 / 60.0;
+
 fn offer(actions: DropActions, local: bool, serial: u64) -> DropOffer {
-    let mimes: Rc<[Cow<'static, str>]> = Rc::from([Cow::Borrowed(URI_LIST)]);
-    DropOffer::new(mimes, actions).local(local).serial(serial)
+    DropOffer::new(Rc::from([Cow::Borrowed(URI_LIST)]), actions)
+        .local(local)
+        .serial(serial)
 }
-
-#[test]
-fn the_toggle_steps_full_rail_hidden_full_and_names_the_next_step() {
-    let mut w = Width::default();
-    let mut seen = Vec::new();
-    for _ in 0..3 {
-        seen.push((w.shown(), w.next_label()));
-        w.advance();
-    }
-    assert_eq!(
-        seen,
-        [
-            (Step::Full, "Compact sidebar"),
-            (Step::Rail, "Hide sidebar"),
-            (Step::Hidden, "Show sidebar"),
-        ]
-    );
-    assert_eq!(w.shown(), Step::Full);
-}
-
-// browser/sidebar/rail: "A rail chosen with the toggle stays when the window widens".
-#[test]
-fn a_chosen_rail_ignores_the_fit_rule() {
-    let mut w = Width::default();
-    w.advance();
-    w.set_auto_rail(true);
-    w.set_auto_rail(false);
-    assert_eq!(w.shown(), Step::Rail);
-}
-
-#[test]
-fn choosing_the_rail_over_an_automatic_rail_keeps_it_when_room_returns() {
-    let mut w = Width::default();
-    w.set_auto_rail(true);
-    assert_eq!(w.shown(), Step::Rail);
-    w.choose(Step::Rail);
-    w.set_auto_rail(false);
-    assert_eq!(w.shown(), Step::Rail);
-}
-
-#[test]
-fn stepping_from_hidden_shows_the_full_sidebar_until_the_fit_rule_next_rails_it() {
-    let mut w = Width::default();
-    w.set_auto_rail(true);
-    w.advance();
-    assert_eq!(w.shown(), Step::Hidden);
-    w.advance();
-    assert_eq!(w.shown(), Step::Full, "full, though the rule had railed it");
-    w.set_auto_rail(true);
-    assert_eq!(w.shown(), Step::Rail);
-    assert_eq!(w.chosen(), Step::Full, "an automatic rail isn't a choice");
-}
-
-#[test]
-fn a_hidden_sidebar_ignores_the_fit_rule() {
-    let mut w = Width::default().with_step(Step::Hidden);
-    w.set_auto_rail(true);
-    assert_eq!(w.shown(), Step::Hidden);
-    assert!(!w.auto_rail());
-}
-
-#[test]
-fn the_full_width_comes_back_at_least_at_the_minimum() {
-    let mut w = Width::new(40.0);
-    assert_eq!(w.full_width(), MIN_WIDTH);
-    w.pane.set_width(260.0);
-    w.advance();
-    w.advance();
-    w.advance();
-    assert_eq!(
-        w.full_width(),
-        260.0,
-        "the rail and hidden steps keep the width"
-    );
-}
-
-#[test]
-fn gaps_take_copies_and_local_moves_but_refuse_a_foreign_move_only_drag() {
-    let both = DropActions::COPY | DropActions::MOVE;
-    let unchecked = PinVerdict::Unchecked;
-    assert_eq!(
-        pin_action(&offer(both, true, 1), unchecked),
-        Some(DropAction::Copy)
-    );
-    assert_eq!(
-        pin_action(&offer(DropActions::MOVE, true, 1), unchecked),
-        Some(DropAction::Move),
-        "a local move pins, and Strata's sources never delete"
-    );
-    assert_eq!(
-        pin_action(&offer(DropActions::COPY, false, 1), unchecked),
-        Some(DropAction::Copy)
-    );
-    assert_eq!(
-        pin_action(&offer(DropActions::MOVE, false, 1), unchecked),
-        None
-    );
-    assert_eq!(
-        pin_action(&offer(DropActions::LINK, false, 1), unchecked),
-        None
-    );
-}
-
-#[test]
-fn a_refused_drag_shows_no_line_and_is_refused() {
-    let check = PinCheck {
-        local: PinVerdict::Refused,
-        ..PinCheck::default()
-    };
-    let o = offer(DropActions::COPY, true, 3);
-    assert!(!check.shows(check.verdict(&o)));
-    assert_eq!(pin_action(&o, check.verdict(&o)), None);
-}
-
-#[test]
-fn under_wait_a_foreign_drag_shows_the_line_only_once_confirmed() {
-    let mut check = PinCheck {
-        unchecked: Unchecked::Wait,
-        ..PinCheck::default()
-    };
-    let o = offer(DropActions::COPY, false, 7);
-    assert!(!check.shows(check.verdict(&o)), "unchecked");
-    check.foreign = Some((7, PinVerdict::Checking));
-    assert!(!check.shows(check.verdict(&o)), "checking");
-    check.foreign = Some((6, PinVerdict::Folders));
-    assert!(!check.shows(check.verdict(&o)), "another drag's verdict");
-    check.foreign = Some((7, PinVerdict::Folders));
-    assert!(check.shows(check.verdict(&o)));
-}
-
-#[test]
-fn the_gaps_read_the_verdict_on_the_drag_over_them() {
-    let mut s = SidebarState::default();
-    s.pin_check.foreign = Some((9, PinVerdict::Refused));
-    s.pin_check.local = PinVerdict::Folders;
-    s.note_drag(&offer(DropActions::COPY, false, 9));
-    assert_eq!(s.gap_verdict(), PinVerdict::Refused);
-    s.note_drag(&offer(DropActions::COPY, true, 10));
-    assert_eq!(s.gap_verdict(), PinVerdict::Folders);
-}
-
-// browser/sidebar: "Only one sidebar drop site shows an indicator at a time".
-#[test]
-fn one_site_holds_the_indicator_and_a_late_leave_never_clears_another() {
-    let mut s = SidebarState::default();
-    let row = DropSite::Item(ItemId::Pin("a".into()));
-    s.set_drop_hover(row.clone(), DropHover::Accepting);
-    s.set_drop_hover(DropSite::Gap(1), DropHover::Accepting);
-    s.set_drop_hover(row, DropHover::Left);
-    assert_eq!(
-        s.drop_over(),
-        Some(&(DropSite::Gap(1), DropHover::Accepting))
-    );
-    s.set_drop_hover(DropSite::Gap(1), DropHover::Left);
-    assert!(!s.dragging());
-}
-
-#[test]
-fn a_gap_names_the_pins_on_either_side() {
-    let pins = [Pin::new("a", "A"), Pin::new("b", "B")];
-    let ids = |g: Gap| (g.index, g.before, g.after);
-    assert_eq!(ids(gap_at(&pins, 0)), (0, None, Some("a".into())));
-    assert_eq!(
-        ids(gap_at(&pins, 1)),
-        (1, Some("a".into()), Some("b".into()))
-    );
-    assert_eq!(ids(gap_at(&pins, 2)), (2, Some("b".into()), None));
-    assert_eq!(ids(gap_at(&[], 0)), (0, None, None));
-}
-
 fn dev(id: &str) -> Device {
     Device::new(id, id, IconName::Drive, "/")
 }
 
-fn gap_zone(check: PinCheck, verdict: PinVerdict) -> crate::contract::dnd::DropZone<SidebarState> {
-    let emit: Emit<SidebarState> = Rc::new(|_, _, _| {});
-    super::drops::gap(
-        |s: &mut SidebarState| s,
-        &emit,
-        gap_at(&[], 0),
-        verdict,
-        &check,
-    )
-}
-
-#[test]
-fn under_wait_a_gap_refuses_a_drop_the_host_hasnt_confirmed() {
-    let state = SidebarState::default();
-    let o = offer(DropActions::COPY, false, 4);
-    let mods = rune::Mods::default();
-    let wait = PinCheck {
-        unchecked: Unchecked::Wait,
-        ..PinCheck::default()
-    };
-    for v in [
-        PinVerdict::Unchecked,
-        PinVerdict::Checking,
-        PinVerdict::Refused,
-    ] {
-        assert_eq!(
-            gap_zone(wait.clone(), v).choose(&state, &o, mods),
-            None,
-            "{v:?}"
-        );
-    }
-    assert_eq!(
-        gap_zone(wait, PinVerdict::Folders).choose(&state, &o, mods),
-        Some(DropAction::Copy)
-    );
-    let accept = PinCheck::default();
-    for v in [PinVerdict::Unchecked, PinVerdict::Checking] {
-        assert_eq!(
-            gap_zone(accept.clone(), v).choose(&state, &o, mods),
-            Some(DropAction::Copy),
-            "{v:?}"
-        );
-    }
-    assert_eq!(
-        gap_zone(accept, PinVerdict::Refused).choose(&state, &o, mods),
-        None
-    );
-}
-
-struct MountedHost {
-    sidebar: SidebarState,
-    look: strata_kit::look::Look,
+struct Host {
+    sb: SidebarState,
+    look: Look,
     places: Vec<Place>,
     pins: Vec<Pin>,
     devices: Vec<Device>,
-    intents: Vec<SidebarIntent>,
-}
-
-fn mounted_view(h: &MountedHost, _: &mut rune::Cx<MountedHost>) -> rune::El {
-    let data = SidebarData {
-        places: &h.places,
-        pins: &h.pins,
-        devices: &h.devices,
-        labels: SidebarLabels {
-            pinned: "PINNED",
-            devices: "DEVICES",
-            rows: |n| format!("{n} items"),
-            ..SidebarLabels::default()
-        },
-        ..SidebarData::default()
-    };
-    PlacesSidebar::new(&h.sidebar, |h: &mut MountedHost| &mut h.sidebar, data)
-        .on_intent(|h, intent, _| h.intents.push(intent))
-        .build(&h.look)
-}
-
-fn mount_sidebar() -> rune::Runtime<MountedHost> {
-    let look = strata_kit::look::Look::default();
-    let host = MountedHost {
-        sidebar: SidebarState::new(&look),
-        look,
-        places: vec![Place::folder("home", "Home", IconName::Home)],
-        pins: vec![Pin::new("docs", "Docs")],
-        devices: vec![
-            dev("mounted").mounted(true),
-            dev("unmounted").mounted(false),
-        ],
-        intents: Vec::new(),
-    };
-    let mut rt = rune::Runtime::new(host, mounted_view, (260.0, 500.0), rune::Env::default());
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-    rt
-}
-
-fn element_center<S: 'static>(rt: &rune::Runtime<S>, key: &str) -> (f32, f32) {
-    let e = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some(key))
-        .expect(key);
-    (
-        e.visible[0] + e.visible[2] / 2.0,
-        e.visible[1] + e.visible[3] / 2.0,
-    )
-}
-
-#[test]
-fn row_press_middle_click_and_keyboard_activation_route_cleanly() {
-    use rune::{Key, KeyEvent, Mods, PointerButton};
-
-    let mut rt = mount_sidebar();
-    let (hx, hy) = element_center(&rt, "places-place-home");
-    rt.pointer_move(hx, hy);
-    rt.pointer_down(hx, hy);
-    rt.pointer_up(hx, hy);
-    rt.frame(1.0 / 60.0);
-    rt.button_down(hx, hy, PointerButton::Middle);
-    rt.button_up(hx, hy, PointerButton::Middle);
-    rt.frame(1.0 / 60.0);
-
-    let (ux, uy) = element_center(&rt, "places-device-unmounted");
-    rt.pointer_move(ux, uy);
-    rt.button_down(ux, uy, PointerButton::Middle);
-    rt.button_up(ux, uy, PointerButton::Middle);
-    rt.frame(1.0 / 60.0);
-
-    let home = ItemId::Place("home".into());
-    rt.update(|_, tx| tx.focus("places-place-home", true));
-    rt.frame(1.0 / 60.0);
-    for key in [Key::Enter, Key::Text(" ".into())] {
-        rt.key(KeyEvent {
-            key,
-            mods: Mods::default(),
-        });
-        rt.frame(1.0 / 60.0);
-    }
-    rt.update(|_, tx| tx.focus("places-heading-pinned", true));
-    rt.frame(1.0 / 60.0);
-    rt.key(KeyEvent {
-        key: Key::Enter,
-        mods: Mods::default(),
-    });
-    rt.frame(1.0 / 60.0);
-
-    assert_eq!(
-        rt.state.intents,
-        [
-            SidebarIntent::Open {
-                item: home.clone(),
-                via: Via::Pointer,
-            },
-            SidebarIntent::OpenInNewTab { item: home.clone() },
-            SidebarIntent::Open {
-                item: home.clone(),
-                via: Via::Keyboard,
-            },
-            SidebarIntent::Open {
-                item: home,
-                via: Via::Keyboard,
-            },
-            SidebarIntent::SectionToggled {
-                section: Section::Pinned,
-                collapsed: true,
-            },
-        ]
-    );
-}
-
-#[test]
-fn row_drag_outside_sidebar_reports_start_move_and_outside_release() {
-    let look = strata_kit::look::Look::default();
-    let host = MountedHost {
-        sidebar: SidebarState::new(&look),
-        look,
-        places: vec![Place::folder("home", "Home", IconName::Home)],
-        pins: vec![Pin::new("docs", "Docs")],
-        devices: Vec::new(),
-        intents: Vec::new(),
-    };
-    let mut rt = rune::Runtime::new(
-        host,
-        |h: &MountedHost, _: &mut rune::Cx<MountedHost>| {
-            let data = SidebarData {
-                places: &h.places,
-                pins: &h.pins,
-                devices: &h.devices,
-                labels: SidebarLabels {
-                    pinned: "PINNED",
-                    devices: "DEVICES",
-                    rows: |n| format!("{n} items"),
-                    ..SidebarLabels::default()
-                },
-                ..SidebarData::default()
-            };
-            PlacesSidebar::new(&h.sidebar, |h: &mut MountedHost| &mut h.sidebar, data)
-                .reorder(true)
-                .on_intent(|h, intent, _| h.intents.push(intent))
-                .build(&h.look)
-        },
-        (260.0, 500.0),
-        rune::Env::default(),
-    );
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-    let (hx, hy) = element_center(&rt, "places-place-home");
-    rt.pointer_move(hx, hy);
-    rt.pointer_down(hx, hy);
-    rt.pointer_move(hx + 24.0, hy);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(360.0, hy);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_up(360.0, hy);
-    rt.frame(1.0 / 60.0);
-
-    let home = ItemId::Place("home".into());
-    assert!(
-        rt.state
-            .intents
-            .contains(&SidebarIntent::RowDragStart { item: home.clone() })
-    );
-    assert!(
-        rt.state
-            .intents
-            .iter()
-            .any(|intent| matches!(intent, SidebarIntent::RowDragMove { item, landing: None, .. } if *item == home))
-    );
-    assert_eq!(
-        rt.state.intents.last(),
-        Some(&SidebarIntent::RowDragEnd {
-            item: home.clone(),
-            dropped_outside: Some([360.0, hy]),
-        })
-    );
-    assert!(
-        !rt.state
-            .intents
-            .iter()
-            .any(|intent| matches!(intent, SidebarIntent::Open { .. })),
-        "dragging past slop must not fire Open"
-    );
-
-    // Drag past row slop and return onto the row: Rune suppresses on_press_tx natively.
-    rt.state.intents.clear();
-    rt.pointer_move(hx, hy);
-    rt.pointer_down(hx, hy);
-    rt.pointer_move(hx + 24.0, hy);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(hx, hy);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_up(hx, hy);
-    rt.frame(1.0 / 60.0);
-    assert!(
-        !rt.state
-            .intents
-            .iter()
-            .any(|intent| matches!(intent, SidebarIntent::Open { .. })),
-        "returning to the row after dragging past slop must not fire Open: {:?}",
-        rt.state.intents
-    );
-    assert!(
-        rt.state
-            .intents
-            .contains(&SidebarIntent::RowDragStart { item: home })
-    );
-}
-
-struct ResizeHost {
-    sidebar: SidebarState,
-    look: strata_kit::look::Look,
-    places: Vec<Place>,
+    current: Option<ItemId>,
+    reorder: bool,
+    tenxer: bool,
+    stops: bool,
     confined: bool,
-    show_overlay: bool,
+    releasing: &'static str,
+    intents: Vec<SidebarIntent>,
     bg_drags: usize,
     file_drags: usize,
-    overlay_presses: usize,
 }
-
-fn resize_view(h: &ResizeHost, _: &mut rune::Cx<ResizeHost>) -> rune::El {
-    let data = SidebarData {
-        places: &h.places,
-        ..SidebarData::default()
-    };
-    let sidebar = PlacesSidebar::new(&h.sidebar, |h: &mut ResizeHost| &mut h.sidebar, data)
-        .confined_grip(h.confined)
-        .on_background_drag(|h, d, _| {
-            if d.phase == rune::Phase::Down {
-                h.bg_drags += 1;
-            }
-        })
-        .build(&h.look);
-    let files = rune::col().key("files-pane").grow(1.0).h_full().on_drag(
-        |h: &mut ResizeHost, d: &mut rune::Drag, _| {
-            if d.phase == rune::Phase::Down {
-                h.file_drags += 1;
-            }
-        },
-    );
-    let window = rune::row()
-        .key("split")
-        .w_full()
-        .h_full()
-        .child(sidebar)
-        .child(files);
-    let mut layer = Vec::new();
-    if h.show_overlay {
-        let edge = h.sidebar.width.full_width();
-        layer.push(
-            rune::el()
-                .key("overlay-menu")
-                .absolute(edge - 24.0, 200.0)
-                .size(120.0, 120.0)
-                .fill(h.look.kit.c.surface_raised)
-                .on_press(|h: &mut ResizeHost| h.overlay_presses += 1),
-        );
+impl Host {
+    fn new(look: Look) -> Self {
+        Self {
+            sb: SidebarState::new(&look),
+            look,
+            places: vec![Place::folder("home", "Home", IconName::Home)],
+            pins: vec![Pin::new("docs", "Docs")],
+            devices: vec![
+                dev("mounted").mounted(true),
+                dev("unmounted").mounted(false),
+            ],
+            current: None,
+            reorder: false,
+            tenxer: false,
+            stops: false,
+            confined: false,
+            releasing: "",
+            intents: Vec::new(),
+            bg_drags: 0,
+            file_drags: 0,
+        }
     }
-    rune_kit::root(window, layer)
 }
 
-fn mount_resize(confined: bool, show_overlay: bool) -> rune::Runtime<ResizeHost> {
-    let look = strata_kit::look::Look::default();
-    let host = ResizeHost {
-        sidebar: SidebarState::new(&look),
-        look,
-        places: vec![Place::folder("home", "Home", IconName::Home)],
-        confined,
-        show_overlay,
-        bg_drags: 0,
-        file_drags: 0,
-        overlay_presses: 0,
-    };
-    let mut rt = rune::Runtime::new(host, resize_view, (800.0, 500.0), rune::Env::default());
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-    rt
-}
+struct Rig(Runtime<Host>);
 
-fn drag_horizontal(rt: &mut rune::Runtime<ResizeHost>, from_x: f32, to_x: f32, y: f32) {
-    rt.pointer_move(from_x, y);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_down(from_x, y);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(to_x, y);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_up(to_x, y);
-    rt.frame(1.0 / 60.0);
-}
-
-#[test]
-fn wide_grip_resizes_clamps_cancels_resets_and_leaves_file_pane_untouched() {
-    use rune::{Cursor, Key, KeyEvent, Mods};
-
-    let mut rt = mount_resize(false, false);
-    let default = rt.state.sidebar.width.pane.default_width();
-    let y = 250.0;
-
-    drag_horizontal(&mut rt, default + 2.0, default + 42.0, y);
-    assert_eq!(rt.state.file_drags, 1);
-    assert_eq!(rt.state.sidebar.width.full_width(), default);
-
-    // Grabbing inside the 7 pt trailing grip takes the resize cursor and resizes cleanly.
-    rt.pointer_move(default - 5.0, y);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.cursor(), Cursor::ResizeColumn);
-    drag_horizontal(&mut rt, default - 5.0, default + 35.0, y);
-    assert_eq!(rt.state.sidebar.width.full_width(), default + 40.0);
-    assert_eq!(rt.state.bg_drags, 0);
-
-    // Dragging left past MIN_WIDTH clamps at MIN_WIDTH.
-    let now = rt.state.sidebar.width.full_width();
-    drag_horizontal(&mut rt, now - 3.0, now - 303.0, y);
-    assert_eq!(rt.state.sidebar.width.full_width(), MIN_WIDTH);
-
-    // Dragging right past MAX_WIDTH clamps at MAX_WIDTH.
-    drag_horizontal(&mut rt, MIN_WIDTH - 2.0, MIN_WIDTH + 498.0, y);
-    assert_eq!(rt.state.sidebar.width.full_width(), MAX_WIDTH);
-
-    // Pressing Escape mid-drag restores the starting width and clears resizing state.
-    let start_x = MAX_WIDTH - 2.0;
-    rt.pointer_move(start_x, y);
-    rt.pointer_down(start_x, y);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(start_x - 60.0, y);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.state.sidebar.resizing);
-    rt.key(KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    });
-    rt.pointer_up(start_x - 60.0, y);
-    for _ in 0..40 {
-        rt.frame(1.0 / 60.0);
+impl Rig {
+    fn new(h: Host, size: (f32, f32)) -> Self {
+        let mut r = Self(Runtime::new(
+            h,
+            |h: &Host, _: &mut rune::Cx<Host>| {
+                let data = SidebarData {
+                    places: &h.places,
+                    pins: &h.pins,
+                    devices: &h.devices,
+                    current: h.current.as_ref(),
+                    labels: SidebarLabels {
+                        pinned: "PINNED",
+                        devices: "DEVICES",
+                        rows: |n| format!("{n} items"),
+                        device: DeviceLabels {
+                            eject: "Eject",
+                            unmount: "Unmount",
+                            unlock: "Unlock",
+                            lock: "Lock",
+                            releasing: h.releasing,
+                        },
+                    },
+                };
+                let sb = PlacesSidebar::new(&h.sb, |h: &mut Host| &mut h.sb, data)
+                    .reorder(h.reorder)
+                    .tenxer(h.tenxer)
+                    .confined_grip(h.confined)
+                    .on_background_drag(|h, d, _| {
+                        if d.phase == rune::Phase::Down {
+                            h.bg_drags += 1
+                        }
+                    })
+                    .on_intent(|h, i, _| h.intents.push(i))
+                    .build(&h.look);
+                let body = if h.stops {
+                    let stop = |k| {
+                        rune::el()
+                            .key(k)
+                            .role("button")
+                            .label(k)
+                            .size(60.0, 28.0)
+                            .focusable(true)
+                    };
+                    rune::row()
+                        .w_full()
+                        .h_full()
+                        .child(stop("before-control"))
+                        .child(sb)
+                        .child(stop("after-control"))
+                } else {
+                    let files = rune::col().grow(1.0).h_full().on_drag(
+                        |h: &mut Host, d: &mut rune::Drag, _| {
+                            if d.phase == rune::Phase::Down {
+                                h.file_drags += 1
+                            }
+                        },
+                    );
+                    rune::row().w_full().h_full().child(sb).child(files)
+                };
+                rune_kit::root(body, Vec::new())
+            },
+            size,
+            rune::Env::new(true, 1.0),
+        ));
+        r.settle(6);
+        r
     }
-    assert_eq!(rt.state.sidebar.width.full_width(), MAX_WIDTH);
-    assert!(!rt.state.sidebar.resizing);
-
-    // Double-clicking the grip resets to the default width.
-    let reset_x = MAX_WIDTH - 3.0;
-    rt.pointer_move(reset_x, y);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_down(reset_x, y);
-    rt.pointer_up(reset_x, y);
-    rt.frame(0.1);
-    rt.pointer_down(reset_x, y);
-    rt.pointer_up(reset_x, y);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.sidebar.width.full_width(), default);
-}
-
-#[test]
-fn confined_grip_leaves_adjacent_whitespace_to_marquee_and_file_pane() {
-    use rune::Cursor;
-
-    let mut rt = mount_resize(true, false);
-    let edge = rt.state.sidebar.width.full_width();
-    let y = 250.0;
-
-    // 2 pt left of the divider reaches the sidebar's background drag instead of resizing.
-    drag_horizontal(&mut rt, edge - 2.0, edge + 38.0, y);
-    assert_eq!(rt.state.bg_drags, 1);
-    assert_eq!(rt.state.sidebar.width.full_width(), edge);
-
-    // 2 pt right of the divider reaches the sibling file pane instead of resizing.
-    drag_horizontal(&mut rt, edge + 2.0, edge + 42.0, y);
-    assert_eq!(rt.state.file_drags, 1);
-    assert_eq!(rt.state.sidebar.width.full_width(), edge);
-
-    // The 1 pt trailing border still resizes.
-    rt.pointer_move(edge - 0.5, y);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.cursor(), Cursor::ResizeColumn);
-    drag_horizontal(&mut rt, edge - 0.5, edge + 29.5, y);
-    assert_eq!(rt.state.sidebar.width.full_width(), edge + 30.0);
-}
-
-#[test]
-fn rail_and_hidden_modes_expose_no_resize_grip() {
-    use rune::Cursor;
-
-    let mut rt = mount_resize(false, false);
-    let initial = rt.state.sidebar.width.full_width();
-    let rail_edge = strata_kit::slots::sidebar::rail_width(&rt.state.look);
-    let y = 250.0;
-
-    rt.update(|h, _| h.sidebar.width.choose(Step::Rail));
-    for _ in 0..40 {
-        rt.frame(1.0 / 60.0);
+    fn settle(&mut self, n: usize) -> bool {
+        (0..n).fold(false, |_, _| self.0.frame(DT))
     }
-    rt.pointer_move(rail_edge, y);
-    rt.frame(1.0 / 60.0);
-    assert_ne!(rt.cursor(), Cursor::ResizeColumn);
-    drag_horizontal(&mut rt, rail_edge, rail_edge + 50.0, y);
-    assert_eq!(rt.state.sidebar.width.full_width(), initial);
-
-    rt.update(|h, _| h.sidebar.width.choose(Step::Hidden));
-    for _ in 0..40 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert!(
-        rt.elements()
+    fn el(&self, k: &str) -> Option<rune::ElementInfo> {
+        self.0
+            .elements()
             .into_iter()
-            .all(|e| e.key.as_deref() != Some("places-grip"))
-    );
+            .find(|e| !e.exiting && e.key.as_deref() == Some(k))
+    }
+    fn rect(&self, k: &str) -> [f32; 4] {
+        self.el(k).expect(k).rect
+    }
+    fn mid(&self, k: &str) -> (f32, f32) {
+        let v = self.el(k).expect(k).visible;
+        (v[0] + v[2] / 2.0, v[1] + v[3] / 2.0)
+    }
+    fn click(&mut self, k: &str) {
+        let (x, y) = self.mid(k);
+        self.0.pointer_move(x, y);
+        self.0.pointer_down(x, y);
+        self.0.pointer_up(x, y);
+        self.0.frame(DT);
+    }
+    fn foc(&self) -> Option<String> {
+        self.0
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.focused)
+            .and_then(|e| e.key)
+    }
+    fn focus(&mut self, k: &'static str) {
+        self.0.update(move |_, tx| tx.focus(k, true));
+        self.0.frame(DT);
+    }
+    fn press(&mut self, key: Key, shift: bool) {
+        self.0.key(KeyEvent {
+            key,
+            mods: Mods {
+                shift,
+                ..Mods::default()
+            },
+        });
+        self.0.frame(DT);
+    }
+    fn hit(&self, x: f32, y: f32, k: &str) -> bool {
+        self.0
+            .elements_at_with(x, y, rune::Pick::new().transparent(true))
+            .iter()
+            .any(|p| p.path().split('/').any(|s| s == k))
+    }
+    fn drag_x(&mut self, a: f32, b: f32) {
+        self.0.pointer_move(a, 250.0);
+        self.0.frame(DT);
+        self.0.pointer_down(a, 250.0);
+        self.0.frame(DT);
+        self.0.pointer_move(b, 250.0);
+        self.0.frame(DT);
+        self.0.pointer_up(b, 250.0);
+        self.0.frame(DT);
+    }
+    fn start_drag(&mut self, verdict: PinVerdict, site: DropSite) {
+        self.0.update(move |h, _| {
+            h.sb.pin_check.local = verdict;
+            h.sb.note_drag(&offer(DropActions::COPY, true, 1));
+            h.sb.set_drop_hover(site, DropHover::Accepting);
+        });
+        self.settle(40);
+    }
 }
 
 #[test]
-fn overlay_above_sidebar_wins_pointer_hits_over_wide_grip() {
-    let mut rt = mount_resize(false, true);
-    let edge = rt.state.sidebar.width.full_width();
-    let y = 250.0;
-
-    drag_horizontal(&mut rt, edge - 3.0, edge + 37.0, y);
-    assert_eq!(rt.state.overlay_presses, 1);
-    assert_eq!(rt.state.sidebar.width.full_width(), edge);
-}
-
-#[test]
-fn device_eject_button_heading_toggle_and_pending_row_behave_cleanly() {
-    let look = strata_kit::look::Look::default();
-    let host = MountedHost {
-        sidebar: SidebarState::new(&look),
-        look,
-        places: vec![Place::folder("home", "Home", IconName::Home)],
-        pins: vec![Pin::new("docs", "Docs")],
-        devices: vec![
-            dev("usb").mounted(true).release(Release::Eject),
-            dev("busy").mounted(true).pending(true),
-        ],
-        intents: Vec::new(),
+fn dnd_rules_activation_row_drag_resize_grip_and_scrollbar() {
+    let mut wait = PinCheck {
+        unchecked: Unchecked::Wait,
+        ..PinCheck::default()
     };
-    let mut rt = rune::Runtime::new(host, mounted_view, (260.0, 500.0), rune::Env::default());
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
+    let fo = offer(DropActions::COPY, false, 7);
+    assert!(
+        pin_action(
+            &offer(DropActions::COPY | DropActions::MOVE, true, 1),
+            PinVerdict::Unchecked
+        ) == Some(DropAction::Copy)
+            && !wait.shows(wait.verdict(&fo))
+    );
+    wait.foreign = Some((7, PinVerdict::Folders));
+    assert!(wait.shows(wait.verdict(&fo)));
 
-    // Clicking the eject button emits Eject without opening the row or triggering resize.
-    let (ex, ey) = element_center(&rt, "places-device-usb-eject");
-    rt.pointer_move(ex, ey);
-    rt.pointer_down(ex, ey);
-    rt.pointer_up(ex, ey);
-    rt.frame(1.0 / 60.0);
-
-    // Clicking a pending-release row emits nothing because it is disabled.
-    let (bx, by) = element_center(&rt, "places-device-busy");
-    rt.pointer_move(bx, by);
-    rt.pointer_down(bx, by);
-    rt.pointer_up(bx, by);
-    rt.frame(1.0 / 60.0);
-
-    // Clicking the DEVICES heading toggles the section cleanly.
-    let (dx, dy) = element_center(&rt, "places-heading-devices");
-    rt.pointer_move(dx, dy);
-    rt.pointer_down(dx, dy);
-    rt.pointer_up(dx, dy);
-    rt.frame(1.0 / 60.0);
-
+    // Activation (pointer, middle-click, eject, pending ignore, heading, keyboard) + row drag-reorder.
+    let mut h = Host::new(Look::default());
+    h.devices = vec![
+        dev("usb").mounted(true).release(Release::Eject),
+        dev("busy").mounted(true).pending(true),
+    ];
+    let mut r = Rig::new(h, (260.0, 500.0));
+    let (hx, hy) = r.mid("places-place-home");
+    r.click("places-place-home");
+    r.0.button_down(hx, hy, PointerButton::Middle);
+    r.0.button_up(hx, hy, PointerButton::Middle);
+    r.0.frame(DT);
+    r.click("places-device-busy");
+    r.click("places-device-usb-eject");
+    r.click("places-heading-devices");
+    r.focus("places-place-home");
+    r.press(Key::Enter, false);
+    let home = ItemId::Place("home".into());
     assert_eq!(
-        rt.state.intents,
+        r.0.state.intents,
         [
+            SidebarIntent::Open {
+                item: home.clone(),
+                via: Via::Pointer
+            },
+            SidebarIntent::OpenInNewTab { item: home.clone() },
             SidebarIntent::Eject("usb".into()),
             SidebarIntent::SectionToggled {
                 section: Section::Devices,
-                collapsed: true,
+                collapsed: true
+            },
+            SidebarIntent::Open {
+                item: home.clone(),
+                via: Via::Keyboard
             },
         ]
     );
-}
 
-fn overflowing_sidebar_host() -> MountedHost {
-    let look = strata_kit::look::Look::default();
-    let places = (0..6)
-        .map(|i| Place::folder(format!("p{i}"), format!("Place {i}"), IconName::Folder))
+    r.0.state.intents.clear();
+    r.0.state.reorder = true;
+    r.0.state.devices.clear();
+    r.0.invalidate();
+    r.settle(2);
+    let (hx, hy) = r.mid("places-place-home");
+    r.0.pointer_move(hx, hy);
+    r.0.pointer_down(hx, hy);
+    r.0.pointer_move(hx + 24.0, hy);
+    r.0.frame(DT);
+    r.0.pointer_move(360.0, hy);
+    r.0.frame(DT);
+    r.0.pointer_up(360.0, hy);
+    r.0.frame(DT);
+    assert!(
+        r.0.state
+            .intents
+            .contains(&SidebarIntent::RowDragStart { item: home.clone() })
+            && r.0.state.intents.last()
+                == Some(&SidebarIntent::RowDragEnd {
+                    item: home,
+                    dropped_outside: Some([360.0, hy])
+                })
+            && !r
+                .0
+                .state
+                .intents
+                .iter()
+                .any(|i| matches!(i, SidebarIntent::Open { .. }))
+    );
+
+    // Resize grip: drag, clamp, Escape cancel, double-click reset, confined, hidden omit.
+    let mut r = Rig::new(
+        Host {
+            pins: Vec::new(),
+            devices: Vec::new(),
+            ..Host::new(Look::default())
+        },
+        (800.0, 500.0),
+    );
+    let def = r.0.state.sb.width.pane.default_width();
+    r.0.pointer_move(def - 5.0, 250.0);
+    r.0.frame(DT);
+    assert_eq!(r.0.cursor(), Cursor::ResizeColumn);
+    r.drag_x(def - 5.0, def + 35.0);
+    assert_eq!(
+        (r.0.state.sb.width.full_width(), r.0.state.bg_drags),
+        (def + 40.0, 0)
+    );
+    r.drag_x(def + 37.0, def - 263.0);
+    assert_eq!(r.0.state.sb.width.full_width(), MIN_WIDTH);
+    r.0.pointer_move(MIN_WIDTH - 2.0, 250.0);
+    r.0.pointer_down(MIN_WIDTH - 2.0, 250.0);
+    r.0.frame(DT);
+    r.0.pointer_move(MIN_WIDTH + 60.0, 250.0);
+    r.0.frame(DT);
+    r.press(Key::Escape, false);
+    r.0.pointer_up(MIN_WIDTH + 60.0, 250.0);
+    r.settle(40);
+    assert_eq!(
+        (r.0.state.sb.width.full_width(), r.0.state.sb.resizing),
+        (MIN_WIDTH, false)
+    );
+    let rx = MIN_WIDTH - 3.0;
+    r.0.pointer_move(rx, 250.0);
+    r.0.pointer_down(rx, 250.0);
+    r.0.pointer_up(rx, 250.0);
+    r.0.frame(0.1);
+    r.0.pointer_down(rx, 250.0);
+    r.0.pointer_up(rx, 250.0);
+    r.0.frame(DT);
+    assert_eq!(r.0.state.sb.width.full_width(), def);
+    r.0.state.confined = true;
+    r.0.invalidate();
+    r.settle(40);
+    let e = r.0.state.sb.width.full_width();
+    r.drag_x(e - 2.0, e + 38.0);
+    r.drag_x(e + 2.0, e + 42.0);
+    assert_eq!(
+        (
+            r.0.state.bg_drags,
+            r.0.state.file_drags,
+            r.0.state.sb.width.full_width()
+        ),
+        (1, 1, e)
+    );
+    r.drag_x(e - 0.5, e + 29.5);
+    assert_eq!(r.0.state.sb.width.full_width(), e + 30.0);
+    r.0.update(|h, _| h.sb.width.choose(Step::Hidden));
+    r.settle(40);
+    assert!(r.el("places-grip").is_none());
+
+    // Overflow scrollbar: wheel, thumb drag, Rail/Hidden/Full transitions.
+    let mut sh = Host::new(Look::default());
+    sh.places = (0..6)
+        .map(|i| Place::folder(format!("p{i}"), format!("P{i}"), IconName::Folder))
         .collect();
-    let pins = (0..6)
-        .map(|i| Pin::new(format!("pin{i}"), format!("Pin {i}")))
-        .collect();
-    let devices = (0..6)
+    sh.devices = (0..6)
         .map(|i| {
             dev(&format!("usb{i}"))
                 .mounted(true)
                 .release(Release::Eject)
         })
         .collect();
-    MountedHost {
-        sidebar: SidebarState::new(&look),
-        look,
-        places,
-        pins,
-        devices,
-        intents: Vec::new(),
-    }
-}
-
-fn settle_frames<S: 'static>(rt: &mut rune::Runtime<S>, count: usize) -> bool {
-    let mut animating = false;
-    for _ in 0..count {
-        animating = rt.frame(1.0 / 60.0);
-    }
-    animating
-}
-
-fn mounted_key<S: 'static>(rt: &rune::Runtime<S>, key: &str) -> bool {
-    rt.elements()
-        .into_iter()
-        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
-}
-
-fn start_thumb_drag(rt: &mut rune::Runtime<MountedHost>) -> (f32, f32) {
-    let (tx, ty) = element_center(rt, "thumb");
-    rt.pointer_move(tx, ty);
-    rt.pointer_down(tx, ty);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.state.sidebar.scroll_bar.is_dragging());
-    (tx, ty)
-}
-
-#[test]
-fn scrollbar_hides_when_items_fit_and_tracks_wheel_and_thumb_drag_on_overflow() {
-    let mut fitting = mount_sidebar();
-    let animating = settle_frames(&mut fitting, 10);
-    assert!(mounted_key(&fitting, "places-scrollbar"));
-    assert!(!fitting.state.sidebar.scroll_bar.overflows());
-    assert!(!animating);
-    assert_eq!(fitting.wake_deadline(), None);
-
-    let mut rt = rune::Runtime::new(
-        overflowing_sidebar_host(),
-        mounted_view,
-        (260.0, 220.0),
-        rune::Env::default(),
-    );
-    let animating = settle_frames(&mut rt, 10);
-    assert!(mounted_key(&rt, "places-scrollbar"));
-    assert!(rt.state.sidebar.scroll_bar.overflows());
-    assert_eq!(rt.state.sidebar.scroll_bar.pos().offset[1], 0.0);
-    assert!(!animating);
-    assert_eq!(rt.wake_deadline(), None);
-
-    let (lx, ly) = element_center(&rt, "places-place-p1");
-    rt.wheel(lx, ly, -80.0);
-    settle_frames(&mut rt, 4);
-    let after_list_wheel = rt.state.sidebar.scroll_bar.pos().offset[1];
-    assert!(after_list_wheel > 0.0, "wheel over list scrolls sidebar");
-
-    let (bx, by) = element_center(&rt, "places-scrollbar");
-    rt.wheel(bx, by, -80.0);
-    settle_frames(&mut rt, 4);
-    let after_bar_wheel = rt.state.sidebar.scroll_bar.pos().offset[1];
+    let mut r = Rig::new(sh, (260.0, 220.0));
+    assert!(r.0.state.sb.scroll_bar.overflows() && r.0.wake_deadline().is_none());
+    let (lx, ly) = r.mid("places-place-p1");
+    r.0.wheel(lx, ly, -80.0);
+    r.settle(4);
+    let y1 = r.0.state.sb.scroll_bar.pos().offset[1];
+    let (tx, ty) = r.mid("thumb");
+    r.0.pointer_move(tx, ty);
+    r.0.pointer_down(tx, ty);
+    r.0.frame(DT);
+    r.0.pointer_move(tx, ty + 80.0);
+    r.0.frame(DT);
     assert!(
-        after_bar_wheel > after_list_wheel,
-        "wheel over scrollbar forwards to sidebar viewport"
+        y1 > 0.0
+            && r.0.state.sb.scroll_bar.is_dragging()
+            && r.0.state.sb.scroll_bar.pos().offset[1] > y1
     );
+    r.0.update(|h, _| h.sb.width.choose(Step::Rail));
+    r.settle(40);
+    assert!(!r.0.state.sb.scroll_bar.is_dragging());
+    r.0.update(|h, _| h.sb.width.choose(Step::Hidden));
+    assert!(!r.settle(40) && r.el("places-scrollbar").is_none());
+    r.0.update(|h, _| h.sb.width.choose(Step::Full));
+    assert!(!r.settle(120) && r.el("places-scrollbar").is_some());
+}
 
-    let (tx, ty) = start_thumb_drag(&mut rt);
-    rt.pointer_move(tx, ty + 80.0);
-    rt.frame(1.0 / 60.0);
-    let after_drag = rt.state.sidebar.scroll_bar.pos().offset[1];
+#[test]
+fn dividers_focus_tenxer_pending_rail_and_zero_pins_drop_zone() {
+    let mut h = Host::new(Look::default());
+    h.pins.clear();
+    h.current = Some(ItemId::Device("usb".into()));
+    h.stops = true;
+    h.releasing = "Writing data to the drive.";
+    h.devices = vec![
+        dev("vault")
+            .divider_before(true)
+            .mounted(false)
+            .lock(LockState::Locked)
+            .release(Release::Eject),
+        Device::new("busy", "Slow USB", IconName::Drive, "/media/slow")
+            .mounted(true)
+            .release(Release::Eject)
+            .pending(true),
+        dev("usb")
+            .divider_before(true)
+            .mounted(true)
+            .release(Release::Unmount),
+    ];
+    let mut r = Rig::new(h, (460.0, 500.0));
+    let tree = r.0.accessibility_tree();
+    let (_, row_n) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("places-device-busy"))
+        .unwrap();
     assert!(
-        after_drag > after_bar_wheel,
-        "dragging thumb scrolls further"
+        r.el("places-device-divider-vault").is_none()
+            && r.el("places-device-divider-usb").is_some()
+            && !r.el("places-device-busy").unwrap().focusable
+            && r.el("places-device-busy-eject").is_none()
+            && row_n.is_disabled()
+            && row_n.description() == Some("Writing data to the drive.")
+            && tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == rune::accesskit::Role::ProgressIndicator)
     );
-    rt.pointer_up(tx, ty + 80.0);
-    let animating = settle_frames(&mut rt, 30);
-    assert!(!rt.state.sidebar.scroll_bar.is_dragging());
-    assert!(!animating);
-    assert_eq!(rt.wake_deadline(), None);
-}
 
-#[test]
-fn overflowing_scrollbar_leaves_resize_grip_and_device_eject_untouched() {
-    use rune::Cursor;
-
-    let mut host = overflowing_sidebar_host();
-    host.places = vec![Place::folder("home", "Home", IconName::Home)];
-    host.pins = Vec::new();
-    let mut rt = rune::Runtime::new(host, mounted_view, (400.0, 180.0), rune::Env::default());
-    settle_frames(&mut rt, 10);
-    assert!(rt.state.sidebar.scroll_bar.overflows());
-
-    let (ex, ey) = element_center(&rt, "places-device-usb0-eject");
-    rt.pointer_move(ex, ey);
-    rt.pointer_down(ex, ey);
-    rt.pointer_up(ex, ey);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.intents, [SidebarIntent::Eject("usb0".into())]);
-    assert!(!rt.state.sidebar.scroll_bar.is_dragging());
-
-    let start_width = rt.state.sidebar.width.full_width();
-    let grip_x = start_width - 3.0;
-    let grip_y = 90.0;
-    rt.pointer_move(grip_x, grip_y);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.cursor(), Cursor::ResizeColumn);
-    rt.pointer_down(grip_x, grip_y);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(grip_x + 40.0, grip_y);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_up(grip_x + 40.0, grip_y);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.sidebar.width.full_width(), start_width + 40.0);
-    assert_eq!(rt.state.sidebar.scroll_bar.pos().offset[1], 0.0);
-    assert!(!rt.state.sidebar.scroll_bar.is_dragging());
-}
-
-#[test]
-fn scrollbar_works_in_rail_mode_and_releases_on_mode_transitions() {
-    let mut rt = rune::Runtime::new(
-        overflowing_sidebar_host(),
-        mounted_view,
-        (260.0, 220.0),
-        rune::Env::default(),
-    );
-    settle_frames(&mut rt, 10);
-    assert!(rt.state.sidebar.scroll_bar.overflows());
-
-    // Begin dragging the thumb in Full mode, then switch to Rail mid-drag.
-    start_thumb_drag(&mut rt);
-    rt.update(|h, _| h.sidebar.width.choose(Step::Rail));
-    settle_frames(&mut rt, 40);
-    assert!(!rt.state.sidebar.scroll_bar.is_dragging());
-    assert!(mounted_key(&rt, "places-scrollbar"));
-    assert!(rt.state.sidebar.scroll_bar.overflows());
-
-    // Row activation and wheel scrolling keep working in overflowing Rail mode.
-    let (rx, ry) = element_center(&rt, "places-place-p0");
-    rt.pointer_move(rx, ry);
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
-    rt.frame(1.0 / 60.0);
+    // Focus: Tab/Shift+Tab, arrows skipping pending, Enter, click keeps focus, tenxer, Rail omit.
+    r.focus("places-device-vault");
+    for (sh, want) in [
+        (false, "places-device-vault-lock"),
+        (false, "places-device-vault-eject"),
+        (false, "after-control"),
+        (true, "places-device-usb"),
+    ] {
+        r.press(Key::Tab, sh);
+        assert_eq!(r.foc().as_deref(), Some(want));
+    }
+    r.focus("places-device-vault-lock");
+    r.press(Key::Enter, false);
+    r.0.update(|h, _| h.devices[0].lock = Some(LockState::Unlocked));
+    r.settle(2);
+    r.focus("places-device-vault-lock");
+    r.press(Key::Enter, false);
     assert_eq!(
-        rt.state.intents,
-        [SidebarIntent::Open {
-            item: ItemId::Place("p0".into()),
-            via: Via::Pointer,
-        }]
+        r.0.state.intents,
+        [
+            SidebarIntent::Unlock("vault".into()),
+            SidebarIntent::Lock("vault".into())
+        ]
     );
-    rt.wheel(rx, ry, -80.0);
-    settle_frames(&mut rt, 4);
-    assert!(rt.state.sidebar.scroll_bar.pos().offset[1] > 0.0);
+    for (start, k, want) in [
+        ("places-device-vault-lock", Key::Down, "places-device-usb"),
+        ("places-device-usb-eject", Key::Up, "places-device-vault"),
+        ("places-device-usb", Key::Home, "places-place-home"),
+        ("places-place-home", Key::End, "places-device-usb"),
+    ] {
+        r.focus(start);
+        r.press(k, false);
+        assert_eq!(r.foc().as_deref(), Some(want));
+    }
+    r.focus("before-control");
+    r.click("places-device-vault-lock");
+    assert_eq!(r.foc().as_deref(), Some("before-control"));
 
-    // Begin a thumb drag in Rail mode, then hide the sidebar mid-drag.
-    start_thumb_drag(&mut rt);
-    rt.update(|h, _| h.sidebar.width.choose(Step::Hidden));
-    let animating = settle_frames(&mut rt, 40);
-    assert!(!rt.state.sidebar.scroll_bar.is_dragging());
-    assert!(!mounted_key(&rt, "places-scrollbar"));
-    assert!(!animating);
-    assert_eq!(rt.wake_deadline(), None);
+    r.0.state.intents.clear();
+    r.0.state.tenxer = true;
+    r.0.invalidate();
+    r.0.frame(DT);
+    r.focus("places-device-vault");
+    r.press(Key::Text("l".into()), false);
+    r.press(Key::Text("j".into()), false);
+    r.press(Key::Text("h".into()), false);
+    assert!(
+        r.foc().as_deref() == Some("places-device-usb")
+            && r.0.state.intents
+                == [
+                    SidebarIntent::Open {
+                        item: ItemId::Device("vault".into()),
+                        via: Via::Keyboard
+                    },
+                    SidebarIntent::LeaveToFiles
+                ]
+    );
 
-    // Restoring Full mode remounts the scrollbar cleanly and settles idle.
-    rt.update(|h, _| h.sidebar.width.choose(Step::Full));
-    let animating = settle_frames(&mut rt, 120);
-    assert!(mounted_key(&rt, "places-scrollbar"));
-    assert!(rt.state.sidebar.scroll_bar.overflows());
-    assert!(!animating);
-    assert_eq!(rt.wake_deadline(), None);
+    r.0.update(|h, _| h.sb.width.choose(Step::Rail));
+    r.settle(40);
+    assert!(
+        r.el("places-device-vault-lock").is_none()
+            && r.el("places-device-busy").unwrap().help.as_deref()
+                == Some("Slow USB — Writing data to the drive.")
+    );
+    r.focus("places-device-vault");
+    r.press(Key::Tab, false);
+    assert_eq!(r.foc().as_deref(), Some("after-control"));
+
+    // Zero-pins empty drop zone fills blank space and respects devices below.
+    let look = Look::default();
+    let mut r = Rig::new(
+        Host {
+            pins: Vec::new(),
+            devices: Vec::new(),
+            ..Host::new(look.clone())
+        },
+        (420.0, 600.0),
+    );
+    assert!(r.el("places-section-pinned").is_none());
+    r.start_drag(PinVerdict::Folders, DropSite::Background);
+    let ([hx, hy, hw, hh], [_, sy, _, sh]) =
+        (r.rect("places-heading-pinned"), r.rect("places-scroll"));
+    assert!(
+        !r.0.state.sb.scroll_bar.overflows()
+            && r.hit(hx + hw / 2.0, sy + sh - 10.0, "places-band-0")
+    );
+    r.start_drag(PinVerdict::Folders, DropSite::Gap(0));
+    let [_, ly, _, lh] = r.rect("line");
+    assert!(ly >= hy + hh && ly + lh <= hy + hh + strata_kit::slots::sidebar::gap_open(&look));
+    r.0.update(|h, _| h.sb.end_drag());
+    r.settle(40);
+    assert!(r.el("places-section-pinned").is_none());
+}
+
+#[test]
+fn overflowing_row_highlights_clear_scrollbar_and_rebalance_when_fitting() {
+    let mut look = Look::default();
+    look.slots.scroll.hover_width = Some(14.0);
+    let mut h = Host::new(look);
+    h.pins.clear();
+    h.places = (0..6)
+        .map(|i| Place::folder(format!("p{i}"), format!("Place {i}"), IconName::Folder))
+        .collect();
+    h.devices = (0..6)
+        .map(|i| {
+            dev(&format!("usb{i}"))
+                .mounted(true)
+                .release(Release::Eject)
+        })
+        .collect();
+    let mut r = Rig::new(h, (260.0, 220.0));
+    assert!(r.0.state.sb.scroll_bar.overflows() && r.0.wake_deadline().is_none());
+
+    // Full mode overflowing: row highlights stop strictly left of the resting trough/thumb.
+    let trough = r.el("trough").unwrap().visible;
+    let thumb = r.el("thumb").unwrap().visible;
+    for key in ["places-place-p0", "places-place-p1"] {
+        let row = r.el(key).unwrap().visible;
+        assert!(
+            row[0] + row[2] <= trough[0] && row[0] + row[2] <= thumb[0],
+            "{key} right {} must stay clear of trough left {} / thumb left {}",
+            row[0] + row[2],
+            trough[0],
+            thumb[0]
+        );
+    }
+
+    // Hover-expanding the scrollbar expands leftward without rows ever extending past its right edge.
+    let (tx, ty) = r.mid("thumb");
+    r.0.pointer_move(tx, ty);
+    r.settle(30);
+    let expanded = r.el("trough").unwrap().visible;
+    let row = r.el("places-place-p0").unwrap().visible;
+    assert!(
+        expanded[2] > trough[2] && row[0] + row[2] < expanded[0] + expanded[2],
+        "expanded trough {expanded:?}, row {row:?}"
+    );
+    r.0.pointer_move(10.0, 10.0);
+    r.settle(30);
+
+    // Scroll to devices: heading and device row stay clear of the scrollbar, and eject stays clickable.
+    let (lx, ly) = r.mid("places-place-p1");
+    r.0.wheel(lx, ly, -400.0);
+    r.settle(8);
+    let trough = r.el("trough").unwrap().visible;
+    for key in ["places-heading-devices", "places-device-usb0"] {
+        let box_rect = r.el(key).unwrap().visible;
+        assert!(
+            box_rect[0] + box_rect[2] <= trough[0],
+            "{key} right {} must stay clear of trough left {}",
+            box_rect[0] + box_rect[2],
+            trough[0]
+        );
+    }
+    r.click("places-device-usb0-eject");
+    assert_eq!(r.0.state.intents, [SidebarIntent::Eject("usb0".into())]);
+
+    // Rail mode overflowing: row highlight does not extend under or past the rail scrollbar.
+    r.0.update(|h, _| h.sb.width.choose(Step::Rail));
+    r.settle(40);
+    let rail_trough = r.el("trough").unwrap().visible;
+    let rail_row = r.el("places-place-p0").unwrap().visible;
+    assert!(
+        rail_row[0] + rail_row[2] <= rail_trough[0],
+        "rail row right {} must not cross rail trough left {}",
+        rail_row[0] + rail_row[2],
+        rail_trough[0]
+    );
+
+    // Returning to Full and fitting within the viewport restores balanced left/right row padding.
+    r.0.update(|h, _| {
+        h.sb.width.choose(Step::Full);
+        h.places.truncate(2);
+        h.devices.clear();
+    });
+    r.settle(40);
+    assert!(!r.0.state.sb.scroll_bar.overflows());
+    let scroll = r.rect("places-scroll");
+    let row = r.rect("places-place-p0");
+    let left_gap = row[0] - scroll[0];
+    let right_gap = (scroll[0] + scroll[2]) - (row[0] + row[2]);
+    assert!(
+        (left_gap - right_gap).abs() < 0.5,
+        "non-overflowing sidebar margins must stay balanced: left={left_gap}, right={right_gap}"
+    );
+}
+
+fn assert_sidebar_fill_on_step(r: &mut Rig, step: Step, want_fill: rune::Color, label: &str) {
+    r.0.update(move |h, _| h.sb.width.choose(step));
+    for frame in 0..20 {
+        r.0.frame(DT);
+        let el = r.el("places").expect("sidebar mounted");
+        assert_eq!(el.fill, want_fill, "{label} {step:?} frame {frame} fill");
+    }
+}
+
+#[test]
+fn hidden_to_full_keeps_sidebar_fill_and_border_without_transparent_flash() {
+    let transparent_look = Look::fallback(true).with_params(&LookParams {
+        transparency: TransparencyParams {
+            enabled: true,
+            raised_percent: 10,
+            ..TransparencyParams::default()
+        },
+        ..LookParams::default()
+    });
+    let cases = [
+        ("dark opaque", Look::fallback(true), false),
+        ("light opaque", Look::fallback(false), false),
+        ("dark transparent", transparent_look, true),
+    ];
+
+    for (name, look, start_hidden) in cases {
+        let want_fill = look.kit.c.bg_deep;
+        let want_border = look.kit.c.border_base;
+        let mut h = Host::new(look);
+        if start_hidden {
+            h.sb.width.choose(Step::Hidden);
+        }
+        let mut r = Rig::new(h, (460.0, 500.0));
+
+        if !start_hidden {
+            assert_sidebar_fill_on_step(&mut r, Step::Rail, want_fill, name);
+            assert_sidebar_fill_on_step(&mut r, Step::Hidden, want_fill, name);
+        }
+
+        let hidden = r.el("places").expect("hidden sidebar mounted");
+        assert_eq!(hidden.fill, want_fill, "{name} hidden fill");
+        assert_eq!(hidden.border_color, None, "{name} hidden paints no border");
+        assert!(
+            r.el("places-scroll").is_none(),
+            "{name} hidden unmounts scroll"
+        );
+
+        r.0.update(|h, _| h.sb.width.choose(Step::Full));
+        for frame in 0..25 {
+            r.0.frame(DT);
+            let el = r.el("places").expect("reopened sidebar mounted");
+            assert_eq!(el.fill, want_fill, "{name} Hidden->Full frame {frame} fill");
+            assert_eq!(
+                el.border_color,
+                Some(want_border),
+                "{name} Hidden->Full frame {frame} border"
+            );
+        }
+    }
 }

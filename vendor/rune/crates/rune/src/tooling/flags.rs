@@ -191,6 +191,11 @@ define_flags! {
         value: FlagValue::Required("MODE"),
         description: "scroll bar mode: when-scrolling, always, or automatic",
     },
+    FontSmoothing => {
+        name: "--font-smoothing",
+        value: FlagValue::Required("MODE"),
+        description: "font smoothing mode: on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write, or clear-type",
+    },
     Script => {
         name: "--script",
         value: FlagValue::Required("FILE.json"),
@@ -271,6 +276,11 @@ define_flags! {
         name: "--tree",
         value: FlagValue::Required("OUT.json"),
         description: "write the element tree with animated values as JSON",
+    },
+    TreeAt => {
+        name: "--tree-at",
+        value: FlagValue::Required("T1,T2,..."),
+        description: "also write the element tree at each comma-separated time to <tree>.<i>.json",
     },
     Html => {
         name: "--html",

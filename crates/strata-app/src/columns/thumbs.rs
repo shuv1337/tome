@@ -9,11 +9,9 @@ use strata_components::{
     thumbnails::{Step, ThumbnailStore, ViewerId, Viewport, icon_slot},
 };
 use strata_core::model::Location;
-use strata_kit::look::Look;
+use strata_kit::{look::Look, slots::collection::row_icon_box};
 
 use crate::{App, fills::ScrollSettle, listing::Column, shell, slots::Later, thumbnails::Viewer};
-
-const ROW_THUMBNAIL: f32 = 17.0;
 
 #[derive(Default, Clone)]
 pub(crate) struct Synced {
@@ -150,8 +148,16 @@ impl Thumbs {
         }
     }
 
-    fn step(&self, look: &Look) -> Step {
-        Step::for_tile(look, ROW_THUMBNAIL, self.scale.get())
+    /// GTK's 1.307692 rem file icon: 17 points at 13 point text.
+    pub(super) fn icon_points(look: &Look) -> f32 {
+        (look.kit.ty.ui.size * 17.0 / 13.0)
+            .round()
+            .max(row_icon_box(look, look.row.columns))
+            .min(look.row.columns)
+    }
+
+    pub(super) fn step(&self, look: &Look) -> Step {
+        Step::for_tile(look, Self::icon_points(look), self.scale.get())
     }
 
     /// Whether column `depth` is currently deferring thumbnail handles mid-thumb-drag.
@@ -162,7 +168,7 @@ impl Thumbs {
     }
 
     pub(super) fn icon(&self, look: &Look, depth: usize) -> Slot<App> {
-        icon_slot(shell::thumbnails, self.step(look), ROW_THUMBNAIL)
+        icon_slot(shell::thumbnails, self.step(look), Self::icon_points(look))
             .dim_files()
             .dragging(move |app: &App| {
                 let dragging = app
@@ -179,6 +185,10 @@ impl Thumbs {
             .into()
     }
 
+    pub(super) fn cancel(&mut self, tickets: &[strata_components::thumbnails::Ticket]) {
+        self.viewer.cancel(tickets);
+    }
+
     #[cfg(test)]
     pub(super) fn viewers(&self) -> usize {
         (0..)
@@ -188,7 +198,7 @@ impl Thumbs {
 }
 
 /// Where entry `id` is: the open column that lists it, and its position there.
-fn locate(app: &App, id: EntryId) -> Option<(usize, usize)> {
+pub(crate) fn locate(app: &App, id: EntryId) -> Option<(usize, usize)> {
     let columns = &app.columns.listings.columns;
     columns
         .iter()

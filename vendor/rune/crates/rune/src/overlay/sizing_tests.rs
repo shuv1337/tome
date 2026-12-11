@@ -281,7 +281,7 @@ fn headless_overlay_host_seam_proves_zero_flash_first_show_live_resize_prewarm_a
         s.rows = 5;
         s.label = "Longer candidate entry".into();
     });
-    let updates = std::mem::take(&mut *overlay.shared.updates.lock().unwrap());
+    let updates = overlay.shared.updates.lock().unwrap().take();
     overlay.apply_wake(false, updates);
     overlay.fit_for_show();
     let show_size = overlay.core.at.size;
@@ -425,6 +425,7 @@ fn cpu_layered_engine_atomically_resizes_and_shrinks_fitted_overlay_dib() {
 
 #[test]
 fn pre_show_measure_sets_planned_renderer_kind_and_fixed_width_change_remeasures_wrapped_height() {
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn branching_view(text_str: &String, cx: &mut Cx<String>) -> El {
         let extra = if cx.renderer_kind().is_cpu() { 30.0 } else { 0.0 };
         col().padding(8.0).child(text(text_str.clone()).wrap()).child(el().size(10.0, 20.0 + extra))

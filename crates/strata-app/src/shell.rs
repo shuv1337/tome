@@ -1,78 +1,71 @@
 // SPDX-License-Identifier: MIT
 
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
 
-use rune::{Cx, El, Tx, WindowBackdrop, WindowHandle, col, row};
+use rune::{Cx, Tx, WindowBackdrop, WindowHandle};
 use strata_components::contract::EntryId;
-use strata_components::header::{
-    self, Header, HeaderLabels, Shown, WindowAction, WindowButtons, WindowChrome,
-};
+use strata_components::header::WindowChrome;
 use strata_components::thumbnails::{Settings, ThumbnailStore};
-use strata_core::{i18n::tr, model::Location};
-use strata_desktop::{
-    keys::{
-        Keys,
-        bindings::{SEARCH, TAB_NEW},
-    },
-    settings::{TrashedCustomizations, sort_preferences, trashed::TrashedValues},
-};
+use strata_core::model::Location;
+use strata_desktop::settings::{TrashedCustomizations, sort_preferences, trashed::TrashedValues};
 use strata_fs::{
-    adapters::{LocalFileSource, LocalOperationProvider},
+    adapters::{LocalFileSource, LocalOperationProvider, RecentRemovalState},
     app::{Browser, BrowserEvent, FreshnessInput},
+    services::ItemIdentity,
 };
-use strata_kit::icons::IconName;
 
 use crate::{
-    App, Built, PARTS, buttons,
-    commands::{self, Holds, Live, On},
-    events, folder_views, launch,
-    location::{self, labels::with_keys},
-    pane,
+    App, Built, PARTS,
+    commands::{self, Holds, Live},
+    events, folder_views, launch, pane,
     settings::Saved,
-    slots::{
-        Entry, Frame, Heard, Ids, Inbox, Later, Registry, Setup, ShownView, Slot, TabKey, View,
-        Worn,
-    },
+    slots::{Entry, Heard, Ids, Inbox, Later, Registry, Setup, ShownView, TabKey, View, Worn},
     startup::UiThread,
 };
 
+mod activity;
+mod chrome;
 pub(crate) mod close_guard;
 mod held;
 mod ids_prune;
 mod preferences;
 mod presence;
 mod siblings;
+pub(crate) mod tab_location;
 pub(crate) mod tabs;
 mod thumbnail_budget;
 
+use activity::activity_label;
+pub(crate) use activity::{begin_activity, begin_activity_later};
+#[cfg(test)]
+pub(crate) use chrome::ACTIVITY_KEY;
+pub(crate) use chrome::{
+    Face, close_window, files_boundary, header_last, restart_application_async, view,
+};
+use chrome::{Labels, close_window_for_restart};
+#[cfg(test)]
+pub(crate) use chrome::{header_commands, restart_application};
 pub(crate) use held::{held_modifiers, modifiers};
+#[cfg(any(test, feature = "qa", feature = "rune-tooling"))]
+pub(crate) use preferences::set_system_dark;
 use preferences::{PowerMonitorGuard, WindowServices, sync_browser_freshness};
 pub(crate) use preferences::{
-    follow_another_window, follow_look, follow_look_tx, interface_renderer_restart_required,
-    language_restart_required, reload_omarchy, sync_default_preferences, sync_folder_sorts,
-    sync_freshness, sync_live_preferences, themes,
+    adopt_custom_themes, adopt_omarchy, adopt_overrides, follow_another_window, follow_look,
+    follow_look_tx, language_restart_required, reload_custom_themes, resync_column_sorts,
+    sync_default_preferences, sync_folder_sorts, sync_freshness, sync_live_preferences,
+    sync_preserve_fill_on_removal, themes,
 };
+#[cfg(test)]
+pub(crate) use preferences::{reload_omarchy, reload_overrides};
 pub(crate) use presence::window_shown;
-pub(crate) use siblings::{share_settings, window_id, window_later};
+pub(crate) use siblings::{
+    all_browsers, live_update_preferences, register_formatting, share_settings, window_id,
+    window_later,
+};
 use tabs::{Here, Tabs};
-
-struct Labels {
-    window: HeaderLabels,
-}
-
-impl Labels {
-    fn translated() -> Self {
-        Self {
-            window: HeaderLabels {
-                minimize: tr("Minimize window"),
-                maximize: tr("Maximize window"),
-                restore: tr("Restore window"),
-                maximize_or_restore: tr("Maximize or restore window"),
-                close: tr("Close window"),
-            },
-        }
-    }
-}
 
 /// What the window keeps for itself, beside the parts' state.
 pub(crate) struct Window {
@@ -86,6 +79,12 @@ pub(crate) struct Window {
     tabs: Tabs,
     /// Which view the shown tab shows, as a part the window keeps one of reads it later.
     shown: ShownView,
+    /// `(view_kind, mounted_at_commit)` last built by `chrome::Placed::build`, so a view swap
+    /// lands its entering subtree whole across every measure pass of that commit.
+    rendered_view: Cell<Option<(std::any::TypeId, u64)>>,
+    /// `(tab_key, mounted_at_commit)` last built by `chrome::view`, so a tab switch lands its
+    /// entering subtree whole across every measure pass of that commit.
+    rendered_tab: Cell<Option<(TabKey, u64)>>,
     /// The table that names an entry for the components: every part holds the same one.
     ids: Ids,
     /// The saved item colours and icons, indexed by [`EntryId`].
@@ -107,6 +106,12 @@ pub(crate) struct Window {
     window_handle: Option<WindowHandle>,
     #[cfg(test)]
     close_requested: bool,
+    #[cfg(test)]
+    file_source: Option<Rc<dyn strata_fs::services::FileSource>>,
+    #[cfg(test)]
+    open_argument_probe: Option<Rc<dyn crate::application::argument::ProbeOps>>,
+    #[cfg(test)]
+    open_argument_connecting_delay: Option<std::time::Duration>,
     /// Whether the window has keyboard focus.
     active: bool,
     /// Whether the window is on screen ([`presence`]).
@@ -122,17 +127,33 @@ pub(crate) struct Window {
     image_cache: Option<std::sync::Arc<rune::ImageCache>>,
     /// The store's place in the process's budget ([`thumbnail_budget`]).
     _thumbnail_share: thumbnail_budget::Share,
+    /// Requeues thumbnails stopped by a file operation once its fence lifts.
+    _thumbnail_operations: strata_core::file_activity::Subscription,
     /// The per-folder views, one store for the process ([`crate::folder_views`]).
     folder_views: folder_views::Kept,
     /// Theme library, Omarchy state, and system appearance monitor (`crate::theme`).
     themes: crate::theme::ThemeEngine,
     /// Whether the host allows motion (`Offscreen::without_animations` clears it).
     animations_allowed: bool,
+    /// Active desktop reduced-motion preference synced from `Cx::system_reduced_motion()`.
+    system_reduced_motion: bool,
+    /// Latest `Cx::system_reduced_motion()` observed during `shell::view`.
+    seen_system_reduced_motion: Cell<bool>,
+    /// Active desktop text-scaling factor baked into `App::look` and `ResponsiveLayout`.
+    text_scale: f32,
+    /// Latest sanitized `Cx::system_text_scale()` observed during `shell::view`.
+    seen_text_scale: Cell<f32>,
     /// System power-saver state (`gio::PowerProfileMonitor`).
     power_saver: bool,
     _power_monitor: Option<PowerMonitorGuard>,
+    /// In-flight deduplication state for `recent:///` registry removals.
+    recent_removal: RecentRemovalState,
     /// Whether a modal layer was open at the last poll ([`grab`]).
     grab: grab::Grab,
+    /// In-flight background activities shown in the header bar ([`activity`]).
+    activity: activity::ActivityState,
+    /// Closing shield lifecycle for animated top-level dialogs built in `Slot::Dialogs`.
+    dialog_shield: strata_components::dialog::ClosingShield,
     size: (f32, f32),
 }
 
@@ -140,18 +161,38 @@ pub(crate) struct Window {
 /// immediately, and larger tails avoid repeated O(k) virtual-list key scans (Rune #203).
 const RUNE_TAIL_PUBLISH_CHUNK: usize = 131_072;
 
-fn browser_for(saved: &strata_desktop::settings::Preferences) -> Rc<Browser> {
-    let browser = Browser::with_preferences(Rc::new(LocalFileSource), sort_preferences(saved));
+fn browser_with_source(
+    source: Rc<dyn strata_fs::services::FileSource>,
+    saved: &strata_desktop::settings::Preferences,
+) -> Rc<Browser> {
+    let browser = Browser::with_preferences(source, sort_preferences(saved));
     browser.set_publication_chunks(RUNE_TAIL_PUBLISH_CHUNK, RUNE_TAIL_PUBLISH_CHUNK);
     browser.set_operation_provider(Rc::new(LocalOperationProvider));
+    browser.set_preserve_fill_on_removal(saved.tenxer_mode);
     browser
+}
+
+fn browser_for(saved: &strata_desktop::settings::Preferences) -> Rc<Browser> {
+    browser_with_source(Rc::new(LocalFileSource), saved)
+}
+
+#[cfg(test)]
+fn browser_for_window(
+    window: &Window,
+    saved: &strata_desktop::settings::Preferences,
+) -> Rc<Browser> {
+    match &window.file_source {
+        Some(source) => browser_with_source(Rc::clone(source), saved),
+        None => browser_for(saved),
+    }
 }
 
 pub(super) struct TabAttach<'a> {
     pub(super) events: &'a Inbox<App>,
     pub(super) folder_views: &'a folder_views::Kept,
+    pub(super) freshness_hold: &'a Rc<Cell<bool>>,
     pub(super) power_saver: bool,
-    /// The window's presence, which the new tab's browser starts with ([`presence`]).
+    /// The presence the new tab's browser starts with ([`presence`]).
     pub(super) presence: strata_fs::app::Presence,
 }
 
@@ -176,8 +217,16 @@ fn attach(
         });
     });
     let queue = ctx.events.later();
-    browser.observe(move |event| follow_item_customizations(event, &queue));
+    let observed = Rc::downgrade(browser);
+    browser.observe(move |event| follow_item_lifecycle(event, key, &observed, &queue));
+    let queue = ctx.events.later();
+    browser.observe_navigation(move || {
+        queue.then(move |app: &mut App, tx: &mut Tx| tabs::refresh_location(app, key, tx));
+    });
+    crate::transfer::observe_tab_operations(browser, key, ctx.events.later());
     ctx.folder_views.follow_sorts(browser, setup.settings);
+    let hold = Rc::clone(ctx.freshness_hold);
+    browser.set_freshness_hold(move || hold.get());
     sync_browser_freshness(
         browser,
         parts.shown(),
@@ -188,66 +237,130 @@ fn attach(
     grouped
 }
 
-fn follow_item_customizations(event: &BrowserEvent, queue: &Later<App>) {
+fn follow_item_lifecycle(
+    event: &BrowserEvent,
+    key: TabKey,
+    browser: &Weak<Browser>,
+    queue: &Later<App>,
+) {
     match event {
         BrowserEvent::ItemRelocated { from, to, merged } => {
-            let Some(from) = from.native_path().map(Path::to_path_buf) else {
-                return;
-            };
-            let (to, merged) = (to.native_path().map(Path::to_path_buf), *merged);
-            queue.then(move |app: &mut App, _: &mut Tx| {
-                app.window.customizations_dirty |= app.window.settings.mutate(|preferences| {
-                    preferences.relocate_item_customizations(&from, to.as_deref(), merged)
-                });
-                false
-            });
+            on_item_relocated(from, to, *merged, queue);
         }
         BrowserEvent::ItemRemoved {
             location,
             trash_identity,
         } => {
-            let Some(path) = location.native_path().map(Path::to_path_buf) else {
-                return;
-            };
-            let trash_identity = *trash_identity;
-            queue.then(move |app: &mut App, _: &mut Tx| {
-                let Window {
-                    settings,
-                    trashed_customizations,
-                    customizations_dirty,
-                    ..
-                } = &mut app.window;
-                *customizations_dirty |= settings.mutate(|preferences| {
-                    preferences.forget_item_customizations(
-                        &path,
-                        trash_identity,
-                        trashed_customizations,
-                    )
-                });
-                false
-            });
+            on_item_removed(location, *trash_identity, queue);
         }
         BrowserEvent::ItemRestored { location, identity } => {
-            let (Some(path), Some(identity)) =
-                (location.native_path().map(Path::to_path_buf), *identity)
-            else {
-                return;
-            };
-            queue.then(move |app: &mut App, _: &mut Tx| {
-                let Window {
-                    settings,
-                    trashed_customizations,
-                    customizations_dirty,
-                    ..
-                } = &mut app.window;
-                *customizations_dirty |= settings.mutate(|preferences| {
-                    preferences.restore_item_customizations(&path, identity, trashed_customizations)
-                });
-                false
-            });
+            on_item_restored(location, *identity, queue);
+        }
+        BrowserEvent::LoadFailed { depth, .. } => {
+            on_load_failed(*depth, browser, queue);
+        }
+        BrowserEvent::LocationNavigationRejected { error, .. } => {
+            on_location_navigation_rejected(key, error, browser, queue);
         }
         _ => {}
     }
+}
+
+fn on_location_navigation_rejected(
+    key: TabKey,
+    error: &strata_fs::services::LocationValidationError,
+    browser: &Weak<Browser>,
+    queue: &Later<App>,
+) {
+    if matches!(
+        error,
+        strata_fs::services::LocationValidationError::NotMounted(_)
+            | strata_fs::services::LocationValidationError::Mountable(_)
+    ) {
+        return;
+    }
+    let Some(generation) = browser
+        .upgrade()
+        .map(|browser| browser.navigation_generation())
+    else {
+        return;
+    };
+    queue.then(move |app: &mut App, tx: &mut Tx| {
+        tabs::clear_awaited_for_generation(app, key, generation, tx)
+    });
+}
+
+fn on_item_relocated(from: &Location, to: &Location, merged: bool, queue: &Later<App>) {
+    if from.native_path().is_none() {
+        return;
+    }
+    let (from, to) = (from.clone(), to.clone());
+    queue.then(move |app: &mut App, tx: &mut Tx| {
+        if let Some(from_path) = from.native_path() {
+            app.window.customizations_dirty |= app.window.settings.mutate(|preferences| {
+                preferences.relocate_item_customizations(from_path, to.native_path(), merged)
+            });
+        }
+        folder_views::relocate(app, &from, &to, merged, tx)
+    });
+}
+
+fn on_item_removed(location: &Location, trash_identity: Option<ItemIdentity>, queue: &Later<App>) {
+    if location.native_path().is_none() {
+        return;
+    }
+    let location = location.clone();
+    queue.then(move |app: &mut App, tx: &mut Tx| {
+        if let Some(path) = location.native_path() {
+            let Window {
+                settings,
+                trashed_customizations,
+                customizations_dirty,
+                ..
+            } = &mut app.window;
+            *customizations_dirty |= settings.mutate(|preferences| {
+                preferences.forget_item_customizations(path, trash_identity, trashed_customizations)
+            });
+        }
+        folder_views::forget_within(app, &location, trash_identity, tx)
+    });
+}
+
+fn on_item_restored(location: &Location, identity: Option<ItemIdentity>, queue: &Later<App>) {
+    if location.native_path().is_none() || identity.is_none() {
+        return;
+    }
+    let location = location.clone();
+    queue.then(move |app: &mut App, tx: &mut Tx| {
+        if let (Some(path), Some(identity)) = (location.native_path(), identity) {
+            let Window {
+                settings,
+                trashed_customizations,
+                customizations_dirty,
+                ..
+            } = &mut app.window;
+            *customizations_dirty |= settings.mutate(|preferences| {
+                preferences.restore_item_customizations(path, identity, trashed_customizations)
+            });
+        }
+        folder_views::restore(app, &location, identity, tx)
+    });
+}
+
+fn on_load_failed(depth: usize, browser: &Weak<Browser>, queue: &Later<App>) {
+    let Some(location) = browser
+        .upgrade()
+        .and_then(|browser| browser.location_at(depth))
+    else {
+        return;
+    };
+    if location.native_path().is_none() {
+        return;
+    }
+    queue.then(move |app: &mut App, _: &mut Tx| {
+        folder_views::forget_missing_folder(app, &location);
+        false
+    });
 }
 
 fn hear(event: &BrowserEvent, _: &Browser, heard: &mut Heard<'_, App>) {
@@ -314,6 +427,7 @@ impl App {
         let browser = Browser::with_preferences(source.clone(), sort_preferences(saved));
         browser.set_chooser_mode(true);
         browser.set_operation_provider(Rc::new(LocalOperationProvider));
+        browser.set_preserve_fill_on_removal(saved.tenxer_mode);
         let title = request.title.clone();
         let mut app = Self::over_browser(PARTS, settings, (browser, title));
         let _ = ui;
@@ -326,13 +440,29 @@ impl App {
         Self::over_browser(parts, settings, (browser, title_for(None)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_source(
+        source: Rc<dyn strata_fs::services::FileSource>,
+        _ui: &UiThread,
+        settings: Saved,
+    ) -> Self {
+        let browser = browser_with_source(Rc::clone(&source), settings.preferences());
+        let mut app = Self::over_browser(PARTS, settings, (browser, title_for(None)));
+        app.window.file_source = Some(source);
+        app
+    }
+
     fn over_browser(
         parts: &'static [Entry<App>],
         mut settings: Saved,
         (browser, title): (Rc<Browser>, String),
     ) -> Self {
         let events = Inbox::new();
-        let services = WindowServices::load(&mut settings, &events.later());
+        let is_chooser = browser.is_chooser_mode();
+        if !is_chooser {
+            crate::settings_dialog::register_updates_window(events.later());
+        }
+        let services = WindowServices::load(&mut settings, &events.later(), is_chooser);
         let saved = settings.preferences();
         strata_core::util::set_date_format(strata_core::util::DateFormat::parse(
             &saved.date_format,
@@ -340,7 +470,11 @@ impl App {
         let (built, mut window, look) =
             Window::build(parts, settings, (events, &browser, services));
         window.title = title;
-        Self::assemble(look, browser, window, built)
+        let app = Self::assemble(look, browser, window, built);
+        siblings::register_tab_activity(app.window.id, app.transfer.preparing_count());
+        siblings::register_tab_activity(app.window.id, app.undo.checking_count());
+        siblings::register_tab_activity(app.window.id, app.trash.emptying_count());
+        app
     }
 
     /// The window's size in whole points, once it has been laid out.
@@ -356,6 +490,14 @@ impl App {
     }
 
     pub(crate) fn start(&mut self, initial: launch::Initial) {
+        // Rune starts in the bundled families; the saved font needs a transaction.
+        self.window.events.later().then(|app, tx| {
+            let Some(font) = &app.look.font else {
+                return false;
+            };
+            tx.set_font_families(font.ui.clone(), font.mono.clone());
+            true
+        });
         match initial {
             launch::Initial::Explicit(location) => self.open(location),
             launch::Initial::Plain(restored) => tabs::session::queue_plain_start(self, restored),
@@ -364,11 +506,18 @@ impl App {
                 crate::application::open_argument(self, location)
             }
             launch::Initial::Reveal(request) => crate::application::open_reveal(self, request),
+            launch::Initial::Unlock(target) => {
+                tabs::session::queue_clean_start(self);
+                crate::sidebar::unlock_argument::begin(self, target);
+            }
         }
+        crate::settings_dialog::schedule_startup_update_check(self);
     }
 
-    pub(super) fn retitle(&mut self, tx: &mut Tx) -> bool {
-        let location = tabs::located(self, self.window.here.key);
+    pub(crate) fn retitle(&mut self, tx: &mut Tx) -> bool {
+        let key = self.window.here.key;
+        tabs::refresh_tab_location(self, key);
+        let location = tabs::located(self, key);
         if location == self.window.location {
             return false;
         }
@@ -399,7 +548,10 @@ impl App {
     pub(crate) fn title(&self) -> &str {
         &self.window.title
     }
+}
 
+#[cfg(any(test, feature = "qa", feature = "rune-tooling"))]
+impl App {
     /// Whether the browser has sent something `poll` has not applied.
     pub(crate) fn has_queued_changes(&self) -> bool {
         !self.window.events.is_empty()
@@ -439,11 +591,25 @@ pub(crate) fn saved(app: &mut App) -> &mut Saved {
     &mut app.window.settings
 }
 
+#[cfg(test)]
+pub(crate) fn saved_previewing(app: &App) -> bool {
+    app.window.settings.is_theme_previewing()
+}
+
 /// Turns off motion for the host (`Offscreen::without_animations`), overriding `reduce_motion`.
 #[cfg(feature = "qa")]
 pub(crate) fn disable_animations(app: &mut App) {
     app.window.animations_allowed = false;
     app.look.animations = false;
+}
+
+/// Sets whether the host allows motion and re-resolves the active look, overriding
+/// `saved.reduce_motion` without mutating saved preferences.
+#[cfg(any(test, feature = "qa"))]
+pub(crate) fn set_animations_allowed(app: &mut App, allowed: bool) {
+    app.window.animations_allowed = allowed;
+    app.window.themes.override_animations(Some(allowed));
+    follow_look(app);
 }
 
 /// The saved settings as they are now, for a build or a reader that does not change them.
@@ -454,6 +620,11 @@ pub(crate) fn preferences(app: &App) -> &strata_desktop::settings::Preferences {
 /// The saved surface transparency and frosted glass settings.
 pub(crate) fn transparency(app: &App) -> strata_desktop::settings::TransparencyPreferences {
     app.window.settings.transparency()
+}
+
+/// The active desktop text-scaling factor applied to this window's [`Look`].
+pub(crate) fn text_scale(app: &App) -> f32 {
+    app.window.text_scale
 }
 
 /// The window's saved item colours and icons, indexed by [`EntryId`].
@@ -499,6 +670,10 @@ pub(crate) fn bind_window_handle(app: &mut App, window: WindowHandle) {
     app.window.window_handle = Some(window);
 }
 
+pub(crate) fn window_handle(app: &App) -> Option<&WindowHandle> {
+    app.window.window_handle.as_ref()
+}
+
 pub(crate) fn backdrop_blur_supported(app: &App) -> bool {
     app.window.backdrop_blur_supported.get()
 }
@@ -511,6 +686,34 @@ pub(crate) fn requested_window_backdrop(app: &App) -> WindowBackdrop {
 #[cfg(test)]
 pub(crate) fn close_requested(app: &App) -> bool {
     app.window.close_requested
+}
+
+#[cfg(test)]
+pub(crate) fn open_argument_probe(
+    app: &App,
+) -> Option<Rc<dyn crate::application::argument::ProbeOps>> {
+    app.window.open_argument_probe.clone()
+}
+
+#[cfg(test)]
+pub(crate) fn set_open_argument_probe(
+    app: &mut App,
+    probe: Option<Rc<dyn crate::application::argument::ProbeOps>>,
+) {
+    app.window.open_argument_probe = probe;
+}
+
+#[cfg(test)]
+pub(crate) fn open_argument_connecting_delay(app: &App) -> Option<std::time::Duration> {
+    app.window.open_argument_connecting_delay
+}
+
+#[cfg(test)]
+pub(crate) fn set_open_argument_connecting_delay(
+    app: &mut App,
+    delay: Option<std::time::Duration>,
+) {
+    app.window.open_argument_connecting_delay = delay;
 }
 
 fn sync_backdrop_from_cx(app: &App, cx: &Cx<App>) {
@@ -532,8 +735,36 @@ fn sync_backdrop_from_cx(app: &App, cx: &Cx<App>) {
     }
 }
 
+fn sync_text_scale_from_cx(app: &App, cx: &Cx<App>) {
+    let scale = crate::theme::sanitize_text_scale(cx.system_text_scale());
+    if app.window.seen_text_scale.get().to_bits() == scale.to_bits() {
+        return;
+    }
+    app.window.seen_text_scale.set(scale);
+    app.window
+        .events
+        .later()
+        .then(move |app: &mut App, tx: &mut Tx| preferences::set_text_scale_tx(app, scale, tx));
+    crate::host::queues::wake_pending();
+}
+
+fn sync_reduced_motion_from_cx(app: &App, cx: &Cx<App>) {
+    let reduced = cx.system_reduced_motion();
+    if app.window.seen_system_reduced_motion.get() == reduced {
+        return;
+    }
+    app.window.seen_system_reduced_motion.set(reduced);
+    app.window
+        .events
+        .later()
+        .then(move |app: &mut App, tx: &mut Tx| {
+            preferences::set_system_reduced_motion_tx(app, reduced, tx)
+        });
+    crate::host::queues::wake_pending();
+}
+
 fn thumbnail_store(saved: &strata_desktop::settings::Preferences) -> ThumbnailStore {
-    strata_preview::sandbox::browser::set_worker_limit(saved.thumbnail_workers);
+    crate::thumbnails::set_worker_limit(saved.thumbnail_workers);
     let mut store = ThumbnailStore::new(Settings::default().budget(thumbnail_budget::share()));
     let _ = store.set_enabled(saved.show_thumbnails);
     store
@@ -582,6 +813,7 @@ impl FirstTab {
             TabAttach {
                 events,
                 folder_views: &folder_views,
+                freshness_hold: &here.freshness_hold,
                 power_saver,
                 // A window starts with the keyboard, as `Window::build` says it does.
                 presence: strata_fs::app::Presence::Focused,
@@ -613,22 +845,32 @@ impl Window {
         let first = FirstTab::build(parts, saved, &events, (browser, services.power_saver));
         let keys = Live::registered(saved, first_window_reports().as_deref());
         let thumbnail_share = thumbnail_budget::Share::join(&events.later());
+        let thumbnail_operations = crate::thumbnails::watch_operations(&events.later());
         let thumbnails = thumbnail_store(saved);
+        let preview = settings.theme_preview();
+        let text_scale = crate::theme::initial_text_scale();
         let look = services.themes.build_look(
             saved,
             crate::theme::LookContext {
                 transparency: settings.transparency(),
                 animations_allowed: true,
+                system_reduced_motion: false,
                 window_active: true,
+                text_scale,
+                preview: preview.as_ref(),
             },
         );
+        let id = siblings::next_id();
+        siblings::register(id, &events.later(), browser);
         let window = Self {
-            id: siblings::next_id(),
+            id,
             settings,
             events,
             here: first.here,
             tabs: first.tabs,
             shown: first.shown,
+            rendered_view: Cell::new(None),
+            rendered_tab: Cell::new(None),
             ids: first.ids,
             worn: first.worn,
             trashed_customizations: TrashedValues::default(),
@@ -641,6 +883,12 @@ impl Window {
             window_handle: None,
             #[cfg(test)]
             close_requested: false,
+            #[cfg(test)]
+            file_source: None,
+            #[cfg(test)]
+            open_argument_probe: None,
+            #[cfg(test)]
+            open_argument_connecting_delay: None,
             active: true,
             on_screen: true,
             held: rune::Mods::default(),
@@ -650,12 +898,20 @@ impl Window {
             thumbnails,
             image_cache: None,
             _thumbnail_share: thumbnail_share,
+            _thumbnail_operations: thumbnail_operations,
             folder_views: first.folder_views,
             themes: services.themes,
             animations_allowed: true,
+            system_reduced_motion: false,
+            seen_system_reduced_motion: Cell::new(false),
+            text_scale,
+            seen_text_scale: Cell::new(text_scale),
             power_saver: services.power_saver,
             _power_monitor: services.power_monitor,
+            recent_removal: RecentRemovalState::new(),
             grab: grab::Grab::default(),
+            activity: activity::ActivityState::default(),
+            dialog_shield: strata_components::dialog::ClosingShield::default(),
             size: (0.0, 0.0),
         };
         (first.built, window, look)
@@ -689,6 +945,12 @@ impl Window {
     }
 }
 
+impl Drop for Window {
+    fn drop(&mut self) {
+        siblings::unregister(self.id);
+    }
+}
+
 /// Uploads straight-alpha RGBA8 pixels into `pixels`, generating mipmaps via `cache` when available.
 pub(crate) fn upload_rgba(
     cache: Option<&rune::ImageCache>,
@@ -713,6 +975,11 @@ pub(crate) fn thumbnails(app: &App) -> &ThumbnailStore {
     &app.window.thumbnails
 }
 
+/// The window's in-flight state for removing entries from `recent:///`.
+pub(crate) fn recent_removal(app: &App) -> &RecentRemovalState {
+    &app.window.recent_removal
+}
+
 pub(crate) fn shown_view(app: &App) -> Option<&'static View<App>> {
     app.window.here.parts.shown()
 }
@@ -725,12 +992,23 @@ pub(crate) fn show_view(app: &mut App, mode: &str, tx: &mut Tx) -> bool {
     let Some(view) = parts.shown() else {
         return false;
     };
+    let leaving_columns = app
+        .window
+        .here
+        .parts
+        .shown()
+        .is_some_and(|leaving| leaving.returns.is_some());
+    app.columns.clear_location_hold();
+    tabs::release_any_pressed_location_hold(app, tx);
     publish(app);
     app.browser.leave_visual();
+    let returning_mirrors = view.returns.map(|mirrors| mirrors(app));
+    if leaving_columns && returning_mirrors.is_none() {
+        app.browser.leave_columns();
+    }
     // Heard by the view that leaves: the view that comes reads what it left.
-    let child = view
-        .returns
-        .and_then(|_| app.browser.follow_selection_on_return());
+    let child =
+        returning_mirrors.and_then(|mirrors| app.browser.follow_selection_on_return(mirrors));
     app.window.here.parts = parts;
     app.window.here.shown.follow(parts);
     app.window.shown.follow(parts);
@@ -738,8 +1016,7 @@ pub(crate) fn show_view(app: &mut App, mode: &str, tx: &mut Tx) -> bool {
     app.window.here.restore.set_replaying(true);
     rebuild(app, view, tx);
     app.window.here.restore.set_replaying(false);
-    let opens = view.returns.is_some_and(|mirrors| mirrors(app));
-    if let Some((depth, location)) = child.filter(|_| opens) {
+    if let Some((depth, location)) = child {
         app.browser.show_child(depth, location);
     }
     settle(app, tx);
@@ -794,12 +1071,16 @@ pub(crate) fn id_of(app: &App, location: &Location) -> EntryId {
 }
 
 /// The id the entry at `location` has been given, if any, without issuing one.
-#[cfg(feature = "qa")]
 pub(crate) fn known_id(app: &App, location: &Location) -> Option<EntryId> {
     app.window.ids.known(location)
 }
 
-pub(crate) fn leave_view_at_start(app: &App, tx: &mut Tx) -> bool {
+pub(crate) fn arrows_scoped(app: &App) -> bool {
+    let saved = preferences(app);
+    saved.tenxer_mode || saved.arrow_navigation_scoped
+}
+
+pub(crate) fn focus_sidebar(app: &mut App, tx: &mut Tx) -> bool {
     let Some(key) = app
         .window
         .here
@@ -809,8 +1090,16 @@ pub(crate) fn leave_view_at_start(app: &App, tx: &mut Tx) -> bool {
     else {
         return false;
     };
+    app.sidebar.clear_previous_focus();
     tx.focus(key, true);
     true
+}
+
+pub(crate) fn leave_view_at_start(app: &mut App, tx: &mut Tx) -> bool {
+    if arrows_scoped(app) {
+        return false;
+    }
+    focus_sidebar(app, tx)
 }
 
 pub(crate) fn sidebar_held_back(app: &App) -> f32 {
@@ -833,412 +1122,20 @@ pub(crate) fn listing_viewports(app: &App) -> Vec<String> {
     }
 }
 
-fn on_window_action(app: &mut App, action: WindowAction, tx: &mut Tx) {
-    match action {
-        WindowAction::Minimize => tx.minimize(),
-        WindowAction::ToggleMaximize => tx.toggle_maximized(),
-        WindowAction::Close => return close_window(app, tx),
+pub(crate) fn sync_freshness_hold(app: &App) {
+    let held = app.rename.holds_freshness() || app.new_item.is_pending();
+    app.window.here.freshness_hold.set(held);
+}
+
+#[cfg(any(test, feature = "qa"))]
+pub(crate) fn disarm_closing_dialog_shield(app: &App) {
+    if app.window.dialog_shield.is_closing() {
+        app.window.dialog_shield.disarm();
     }
-    tracing::debug!(?action, "window button");
-}
-
-pub(crate) fn close_window(app: &mut App, tx: &mut Tx) {
-    let last = crate::host::windowed::is_last_window(window_id(app));
-    if let Some(refusal) = close_guard::refusal(app, last) {
-        close_guard::tell(app, refusal);
-        return;
-    }
-    #[cfg(test)]
-    {
-        app.window.close_requested = true;
-    }
-    tx.close_window();
-    tracing::debug!("window closed");
-}
-
-struct Button {
-    key: &'static str,
-    icon: fn(&App) -> IconName,
-    face: fn(&App) -> Face,
-    pressed_when_checked: bool,
-    command: &'static str,
-}
-
-pub(crate) struct Face {
-    pub(crate) name: String,
-    /// The tooltip, which is also the description, where it is not the name.
-    pub(crate) tooltip: Option<String>,
-    /// Whether a toggle button is on; None for a plain button.
-    pub(crate) checked: Option<bool>,
-}
-
-impl Face {
-    fn named(name: String) -> Self {
-        Self {
-            name,
-            tooltip: None,
-            checked: None,
-        }
-    }
-}
-
-/// Before the location bar.
-const LEADING: Button = Button {
-    key: "sidebar-toggle",
-    icon: |_| IconName::Sidebar,
-    face: crate::sidebar::toggle_face,
-    pressed_when_checked: false,
-    command: "toggle-sidebar",
-};
-
-/// The key of the header's New tab, which the strip holds while it shows.
-const NEW_TAB: &str = "new-tab";
-
-/// After the location bar, in the header's order.
-const TRAILING: [Button; 4] = [
-    Button {
-        key: NEW_TAB,
-        icon: |_| IconName::Plus,
-        face: |_| Face {
-            tooltip: Some(with_keys(
-                "New tab (%{keys})",
-                Some("New tab"),
-                Keys::One(TAB_NEW.shown()),
-            )),
-            ..Face::named(tr("New tab"))
-        },
-        pressed_when_checked: false,
-        command: "tab-new",
-    },
-    Button {
-        key: "search",
-        icon: |_| IconName::Search,
-        face: |_| {
-            Face::named(with_keys(
-                "Search (%{keys})",
-                Some("Search"),
-                Keys::One(SEARCH.shown()),
-            ))
-        },
-        pressed_when_checked: false,
-        command: "search",
-    },
-    Button {
-        key: "appearance",
-        icon: crate::appearance::button_icon,
-        face: crate::appearance::face,
-        pressed_when_checked: true,
-        command: "appearance",
-    },
-    Button {
-        key: "settings",
-        icon: |_| IconName::Settings,
-        face: |_| Face::named(tr("Settings")),
-        pressed_when_checked: false,
-        command: "settings",
-    },
-];
-
-/// The window buttons enabled by the user's preferences (or the desktop session's default).
-fn configured_window_buttons(app: &App) -> WindowButtons {
-    let prefs = preferences(app);
-    WindowButtons {
-        minimize: prefs.window_show_minimize,
-        maximize: prefs.window_show_maximize,
-        close: prefs.window_show_close,
-    }
-}
-
-fn window_buttons(app: &App) -> WindowButtons {
-    let buttons = configured_window_buttons(app);
-    WindowButtons {
-        close: buttons.close && !strip_shows(app),
-        ..buttons
-    }
-}
-
-fn strip_shows(app: &App) -> bool {
-    let strip = app.window.here.parts.strip();
-    strip.is_some_and(|strip| (strip.shows)(app))
-}
-
-/// The window's Close for the strip while it shows, named as the header names it.
-fn strip_close(app: &App, chrome: &WindowChrome) -> Option<El> {
-    let shown = Shown::new(configured_window_buttons(app), chrome);
-    if !(shown.close && strip_shows(app)) {
-        return None;
-    }
-    let look = &app.look;
-    let close = header::action(look, IconName::Close, &app.window.labels.window.close)
-        .on_press_tx(|app: &mut App, tx: &mut Tx| {
-            on_window_action(app, WindowAction::Close, tx);
-        })
-        .build(&look.accent_icon_kit());
-    Some(buttons::on_return("window-close".to_owned(), close))
-}
-
-pub(crate) fn header_last(app: &App) -> String {
-    if app.browser.is_chooser_mode() {
-        return "header-chooser-close".to_owned();
-    }
-    let shown = Shown::new(window_buttons(app), &app.chrome());
-    let buttons = [
-        (shown.close, "close"),
-        (shown.maximize, "maximize"),
-        (shown.minimize, "minimize"),
-    ];
-    let button = buttons
-        .into_iter()
-        .find_map(|(shown, key)| shown.then_some(key));
-    let last = button.unwrap_or(TRAILING[TRAILING.len() - 1].key);
-    format!("header-{last}")
-}
-
-/// The commands the header's buttons run, in the header's order.
-#[cfg(test)]
-pub(crate) fn header_commands() -> impl Iterator<Item = &'static str> {
-    let buttons = std::iter::once(&LEADING).chain(&TRAILING);
-    buttons.map(|button| button.command)
-}
-
-fn build_header_action(app: &App, button: &Button) -> El {
-    let look = &app.look;
-    let command = button.command;
-    let icon = (button.icon)(app);
-    let face = (button.face)(app);
-    let action = match &face.tooltip {
-        Some(tooltip) => header::action(look, icon, tooltip).label(face.name),
-        None => header::action(look, icon, &face.name),
-    };
-    let action = action
-        .on_press_tx(move |app: &mut App, tx: &mut Tx| {
-            commands::run(app, command, On::Focus, tx);
-        })
-        .build(&look.accent_icon_kit());
-    let action = match face.checked {
-        Some(true) if button.pressed_when_checked => action.checked(true).fill(look.kit.c.pressed),
-        Some(on) => action.checked(on),
-        None => action,
-    };
-    buttons::on_return(format!("header-{}", button.key), action)
-}
-
-fn chooser_bar(app: &App, location: Option<El>) -> El {
-    let look = &app.look;
-    let mut header = Header::new("header", look);
-    if !app.chooser.is_confined() {
-        header = header.leading(build_header_action(app, &LEADING));
-    }
-    if let Some(location) = location {
-        header = header.center(location);
-    }
-    let appearance = TRAILING
-        .iter()
-        .find(|button| button.key == "appearance")
-        .expect("appearance action");
-    let cancel_label = with_keys(
-        "Cancel file selection (%{keys})",
-        Some("Cancel file selection"),
-        Keys::One(strata_desktop::keys::bindings::ESCAPE.shown()),
-    );
-    let close = buttons::on_return(
-        "header-chooser-close".to_owned(),
-        header::action(look, IconName::Close, &cancel_label)
-            .on_press_tx(|app: &mut App, tx: &mut Tx| {
-                crate::chooser::cancel(app, tx);
-            })
-            .build(&look.accent_icon_kit()),
-    );
-    header
-        .action(build_header_action(app, appearance))
-        .action(close)
-        .build()
-}
-
-/// The header, with the location slot's element in its middle.
-fn bar(app: &App, chrome: &WindowChrome, location: Option<El>) -> El {
-    if app.browser.is_chooser_mode() {
-        return chooser_bar(app, location);
-    }
-    let look = &app.look;
-    let labels = &app.window.labels;
-    let header = Header::new("header", look).leading(build_header_action(app, &LEADING));
-    let header = match location {
-        Some(location) => header.center(location),
-        None => header,
-    };
-    // While the strip shows it holds New tab; otherwise the strip may build it as a drop target.
-    let strip_new_tab = app
-        .window
-        .here
-        .parts
-        .strip()
-        .and_then(|strip| strip.new_tab);
-    let in_strip = strip_shows(app).then_some(NEW_TAB);
-    let tenxer = preferences(app).tenxer_mode;
-    let trailing = TRAILING
-        .iter()
-        .filter(|button| Some(button.key) != in_strip)
-        .filter(|button| !(tenxer && button.key == "search"));
-    let header = trailing.fold(header, |header, button| {
-        let built = (button.key == NEW_TAB)
-            .then(|| strip_new_tab.map(|new_tab| new_tab(app, "header-new-tab")))
-            .flatten()
-            .unwrap_or_else(|| build_header_action(app, button));
-        header.action(built)
-    });
-    header
-        .window_buttons(
-            window_buttons(app),
-            chrome,
-            &labels.window,
-            on_window_action,
-        )
-        .build()
-}
-
-/// What the registered parts built for one run of the view, slot by slot.
-struct Placed {
-    tabs: Option<El>,
-    location: Option<El>,
-    sidebar: Option<El>,
-    /// The shown view, inside the drawer's split when there is a drawer.
-    files: Option<El>,
-    footer: Vec<El>,
-    /// What the overlays and the dialogs leave in the tree, their surfaces being in the layer.
-    anchors: Vec<El>,
-}
-
-/// What the parts of `slot` build, in the order they are registered.
-fn built(app: &App, slot: Slot, frame: &mut Frame<'_, App>) -> Vec<El> {
-    let builds = app.window.here.parts.of(slot);
-    let builds = builds.filter_map(|part| part.place.build());
-    builds.filter_map(|build| build(app, frame)).collect()
-}
-
-impl Placed {
-    fn build(app: &App, chrome: &WindowChrome, frame: &mut Frame<'_, App>) -> Self {
-        let close = strip_close(app, chrome);
-        let strip = app.window.here.parts.strip();
-        let tabs = strip.and_then(|strip| (strip.build)(app, close, frame));
-        let location = built(app, Slot::Location, frame).pop();
-        let sidebar = built(app, Slot::Sidebar, frame).pop();
-        let mut files = built(app, Slot::View, frame).pop();
-        if let Some(wrap) = app.window.here.parts.drawer() {
-            files = files.map(|files| wrap(app, files, frame));
-        }
-        let footer = built(app, Slot::Footer, frame);
-        let mut anchors = built(app, Slot::Overlays, frame);
-        anchors.extend(built(app, Slot::Dialogs, frame));
-        if let Some(field_menu) = crate::menus::build_field_menu(app, frame) {
-            anchors.push(field_menu);
-        }
-        Self {
-            tabs,
-            location,
-            sidebar,
-            files,
-            footer,
-            anchors,
-        }
-    }
-}
-
-/// Under the header: the sidebar, then the files.
-fn body(app: &App, sidebar: Option<El>, files: Option<El>) -> El {
-    let body = col()
-        .key("body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .on_pointer_move_local(|app: &mut App, pointer, tx: &mut Tx| {
-            if let Some(pointer_at) = shown_view(app).and_then(|view| view.pointer_at) {
-                pointer_at(app, (pointer.window_x, pointer.window_y));
-            }
-            tx.live_only();
-        });
-    let mut files_col = col()
-        .key("body-files")
-        .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0);
-    if files.is_none() {
-        files_col = files_col.fill(app.look.kit.c.bg_base);
-    }
-    let files = files_col.children(files);
-    let beside = row()
-        .key("body-beside")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .children(sidebar)
-        .child(files);
-    body.child(beside)
-}
-
-pub(crate) fn view(app: &App, cx: &mut Cx<App>) -> El {
-    // A label drawn in this run reads the map and type-to-search as they are now.
-    live_keys(app);
-    let look = &app.look;
-    let mut layer = Vec::new();
-    let frame = &mut Frame {
-        cx,
-        layer: &mut layer,
-    };
-    let reduced = !look.animations || frame.cx.system_reduced_motion();
-    frame.cx.reduced_motion(reduced);
-    frame.cx.help_look(look.help_look());
-    let chrome = WindowChrome::from_cx(frame.cx, app.window.active);
-    app.window.chrome.set(chrome);
-    sync_backdrop_from_cx(app, frame.cx);
-    let placed = Placed::build(app, &chrome, frame);
-    let bar = bar(app, &chrome, placed.location);
-    let tab = col()
-        .key(format!("tab-{}", app.window.here.key.0))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(bar)
-        .child(body(app, placed.sidebar, placed.files))
-        .children(placed.footer)
-        .children(placed.anchors);
-    let content = col()
-        .w_full()
-        .h_full()
-        .children(placed.tabs)
-        .children(crate::dnd::keep_alive(app))
-        .child(tab);
-    let window = header::resize_bands(
-        header::frame("window-frame", content, look, &chrome),
-        true,
-        &chrome,
-    );
-    rune_kit::root(window, layer)
-        .on_key(commands::from_element)
-        .on_layout(record_window_size)
-        // The window's zoom wheel, bubbling up from any scroll view (`appearance::wheel`).
-        .on_wheel(crate::appearance::wheel::heard)
-        .on_window_focus(|app: &mut App, focused, tx: &mut Tx| {
-            let focus_changed = app.window.active != focused;
-            app.window.active = focused;
-            presence::follow(app);
-            if focus_changed && transparency(app).varies_with_focus() {
-                follow_look_tx(app, tx);
-            }
-            if !focused && app.window.held != rune::Mods::default() {
-                modifiers(app, rune::Mods::default(), tx);
-            }
-            location::window_focused(app, focused, tx);
-        })
-}
-
-fn record_window_size(app: &mut App, [_, _, width, height]: [f32; 4]) {
-    app.window.size = (width, height);
 }
 
 pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
-    let mut ran = app.window.themes.sync_font_tx(&app.look, tx) | settle(app, tx);
+    let mut ran = settle(app, tx);
     folder_views::poll(app, clock, tx);
     let parts = app.window.here.parts;
     for part in parts.active() {
@@ -1247,8 +1144,57 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if !app.window.events.is_empty() {
         ran |= settle(app, tx);
     }
-    grab::follow(app);
+    ran |= app.window.dialog_shield.poll::<App>(clock, tx);
+    ran |= sync_listing_focus(app, tx);
+    ran |= grab::follow(app, tx);
+    sync_freshness_hold(app);
     ran
+}
+
+fn sync_collection_focus(
+    collection: &mut strata_components::collection::element::CollectionState,
+    focused: bool,
+) -> bool {
+    if collection.focused() == focused {
+        return false;
+    }
+    collection.set_focused(focused);
+    true
+}
+
+fn sync_listing_focus(app: &mut App, tx: &Tx) -> bool {
+    let preview_owns = crate::preview::owns_focus(app);
+    let focused = tx.focused();
+    let shows_hits = app.filter.pane.shows();
+
+    let columns_focused = focused == Some(crate::columns::VIEW) && !preview_owns;
+    let mut changed = app.columns.sync_focus(columns_focused);
+    let context_depth = (app.menu.state.is_open()
+        && app.menu.state.target().is_some_and(|t| {
+            matches!(
+                t,
+                strata_components::context_menu::MenuTarget::Entry(_)
+                    | strata_components::context_menu::MenuTarget::Background
+            )
+        }))
+    .then_some(app.menu.depth());
+    changed |= app.columns.sync_context_selection(context_depth);
+
+    let list_active = focused == Some(crate::list::VIEW) && !preview_owns;
+    let icons_active = focused == Some(crate::icons::VIEW) && !preview_owns;
+    changed |= sync_collection_focus(
+        app.list.single.pane.parts_mut().1,
+        list_active && !shows_hits,
+    );
+    changed |= sync_collection_focus(
+        app.icons.single.pane.parts_mut().1,
+        icons_active && !shows_hits,
+    );
+    changed |= sync_collection_focus(
+        app.filter.pane.parts_mut().1,
+        (list_active || icons_active) && shows_hits,
+    );
+    changed
 }
 
 pub(crate) fn publish(app: &mut App) {
@@ -1262,6 +1208,7 @@ pub(crate) fn settle(app: &mut App, tx: &mut Tx) -> bool {
     publish(app);
     let changed = apply_queued(app, tx);
     publish(app);
+    sync_freshness_hold(app);
     changed
 }
 
@@ -1310,6 +1257,16 @@ pub(crate) fn modal_open(app: &App) -> bool {
         .any(|part| matches!((part.keyboard)(app), Some(Holds::Modal { .. })))
 }
 
+/// Whether this window currently has keyboard focus.
+pub(crate) fn window_active(app: &App) -> bool {
+    app.window.active
+}
+
+/// Whether this window is currently on screen.
+pub(crate) fn window_on_screen(app: &App) -> bool {
+    app.window.on_screen
+}
+
 fn first_window_reports() -> Option<std::path::PathBuf> {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let first = !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed);
@@ -1319,6 +1276,8 @@ fn first_window_reports() -> Option<std::path::PathBuf> {
 pub(crate) fn live_keys(app: &App) -> &Live {
     let live = &app.window.keys;
     live.follow(app.window.settings.preferences());
+    // A window built later, a chooser among them, took the catalog's source and may be gone.
+    Live::activate(live);
     live
 }
 

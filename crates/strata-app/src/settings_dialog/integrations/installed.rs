@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::settings_dialog::fonts;
 use std::rc::Rc;
 
 use rune::{Color, Cursor, El, Pixels, Tx, col, el, icon, row, text};
@@ -9,13 +10,17 @@ use strata_desktop::services::integration_catalog::{Category, Entry, Status};
 use strata_kit::{icons::IconName, look::Look};
 
 use super::{
-    CatalogRow, IntegrationsState, ManualRow, PendingConfirm, accept_confirm, cancel_confirm,
-    request_remove, request_update, set_enabled,
+    CatalogRow, IntegrationsState, ManualRow, PendingConfirm, RemoveRequest, UpdateRequest,
+    accept_confirm, cancel_confirm, cancel_key, confirm_key, enabled_key, remove_key,
+    request_remove, request_update, set_enabled, update_key,
     view::{counted_heading, logo_tile, note_text},
 };
 use crate::{
     App, buttons,
-    settings_dialog::controls::{PickHandler, group_card, panel_border},
+    settings_dialog::controls::{
+        PickHandler, accent_button, action_states, cancel_surface, confirm_surface, danger_states,
+        form_button, group_card, panel_border, row_pad,
+    },
 };
 
 struct InstalledRowData<'a> {
@@ -29,17 +34,35 @@ struct InstalledRowData<'a> {
     remove_question: Option<&'static str>,
 }
 
-pub(super) fn section(app: &App, state: &IntegrationsState, compact: bool) -> Option<El> {
+pub(super) fn ordered_ids(state: &IntegrationsState) -> Vec<String> {
+    let mut rows: Vec<(String, &str)> = state
+        .rows
+        .iter()
+        .filter(|row| row.status != Status::NotInstalled)
+        .map(|row| (tr(&row.entry.name).to_lowercase(), row.entry.id.as_str()))
+        .collect();
+    rows.extend(state.manual.iter().map(|row| {
+        (
+            row.installation.name.to_lowercase(),
+            row.installation.id.as_str(),
+        )
+    }));
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, id)| id.to_owned()).collect()
+}
+
+pub(super) fn section(app: &App, state: &IntegrationsState) -> Option<El> {
     let mut rows = collect_installed_rows(state);
     if rows.is_empty() {
         return None;
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let look = &app.look;
+    let pad = row_pad(app);
     let count = rows.len();
     let built: Vec<Option<El>> = rows
         .into_iter()
-        .map(|(_, data)| Some(build_installed_row(look, state, data, compact)))
+        .map(|(_, data)| Some(build_installed_row(look, state, data, pad)))
         .collect();
     let card = group_card(look, built)?;
     Some(
@@ -119,7 +142,7 @@ fn build_installed_row(
     look: &Look,
     state: &IntegrationsState,
     data: InstalledRowData<'_>,
-    compact: bool,
+    pad: f32,
 ) -> El {
     let kit = &look.kit;
     let c = &kit.c;
@@ -132,25 +155,24 @@ fn build_installed_row(
         .gap(2.0)
         .child(
             text(data.name.clone())
-                .font(kit.ty.ui_medium)
+                .font(fonts::title(look))
                 .color(c.text_base)
                 .wrap(),
         )
         .child(
             text(tr(data.origin))
                 .key(format!("integration-{id}-origin"))
-                .font(kit.ty.small)
+                .font(fonts::description(look))
                 .color(c.text_muted),
         );
     let actions = row_actions(look, &data, locked);
     let logo = logo_tile(look, data.logo, data.category);
-    let heading = installed_row_heading(look, (logo, copy, actions), compact);
+    let heading = installed_row_heading(logo, copy, actions);
     let mut container = col()
         .key(format!("integration-{id}"))
         .w_full()
         .min_w(0.0)
-        .px(18.0)
-        .py(16.0)
+        .padding(pad)
         .gap(6.0)
         .child(heading);
     if let Some(message) = state.row_messages.get(id) {
@@ -163,23 +185,7 @@ fn build_installed_row(
     container
 }
 
-fn installed_row_heading(look: &Look, (logo, copy, actions): (El, El, El), compact: bool) -> El {
-    if compact {
-        return col()
-            .w_full()
-            .min_w(0.0)
-            .gap(look.space.sm)
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(12.0)
-                    .items_center()
-                    .child(logo)
-                    .child(copy),
-            )
-            .child(row().w_full().min_w(0.0).justify_end().child(actions));
-    }
+fn installed_row_heading(logo: El, copy: El, actions: El) -> El {
     row()
         .w_full()
         .min_w(0.0)
@@ -190,42 +196,53 @@ fn installed_row_heading(look: &Look, (logo, copy, actions): (El, El, El), compa
         .child(actions)
 }
 
-fn row_actions(look: &Look, data: &InstalledRowData<'_>, locked: bool) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
+fn enabled_toggle(look: &Look, data: &InstalledRowData<'_>, locked: bool) -> El {
     let id = data.id.to_owned();
     let enabled = data.enabled;
-    let state_label = tr(if enabled { "Enabled" } else { "Disabled" });
+    let state_label = text(tr(if enabled { "Enabled" } else { "Disabled" }))
+        .font(fonts::description(look))
+        .color(look.kit.c.text_muted);
     let switch = Switch::new(enabled)
         .label(rust_i18n::t!("Enable %{name}", name = data.name).into_owned())
         .disabled(locked)
-        .on_toggle_tx(move |app: &mut App, _| set_enabled(app, id.clone(), !enabled))
+        .on_toggle_tx(move |app: &mut App, tx: &mut Tx| set_enabled(app, id.clone(), !enabled, tx))
         .build(look)
-        .key(format!("integration-{}-enabled", data.id));
-    let toggle_group = row()
+        .key(enabled_key(data.id));
+    row()
         .gap(8.0)
         .items_center()
-        .child(text(state_label).font(kit.ty.small).color(c.text_muted))
-        .child(switch);
+        .child(state_label)
+        .child(switch)
+}
+
+fn row_actions(look: &Look, data: &InstalledRowData<'_>, locked: bool) -> El {
     let separator = el().w(1.0).h(20.0).mx(2.0).fill(panel_border(look));
     let mut bar = row()
         .gap(6.0)
         .items_center()
-        .child(toggle_group)
+        .child(enabled_toggle(look, data, locked))
         .child(separator);
     if let Some((entry, modified)) = data.update_entry.clone() {
         let name = data.name.clone();
         bar = bar.child(borderless_icon_button(
             look,
             IconActionSpec {
-                key: format!("integration-{}-update", data.id),
+                key: update_key(data.id),
                 icon: IconName::Refresh,
                 tooltip: tr("Update"),
                 accessible: rust_i18n::t!("Update %{name}", name = data.name).into_owned(),
                 danger: false,
                 disabled: locked,
-                on_press: Rc::new(move |app, _| {
-                    request_update(app, entry.clone(), name.clone(), modified);
+                on_press: Rc::new(move |app, tx| {
+                    request_update(
+                        app,
+                        UpdateRequest {
+                            entry: entry.clone(),
+                            name: name.clone(),
+                            modified,
+                        },
+                        tx,
+                    );
                 }),
             },
         ));
@@ -236,14 +253,22 @@ fn row_actions(look: &Look, data: &InstalledRowData<'_>, locked: bool) -> El {
     bar = bar.child(borderless_icon_button(
         look,
         IconActionSpec {
-            key: format!("integration-{}-remove", data.id),
+            key: remove_key(data.id),
             icon: IconName::Trash,
             tooltip: tr("Remove"),
             accessible: rust_i18n::t!("Remove %{name}", name = data.name).into_owned(),
             danger: true,
             disabled: locked,
-            on_press: Rc::new(move |app, _| {
-                request_remove(app, remove_id.clone(), remove_name.clone(), question);
+            on_press: Rc::new(move |app, tx| {
+                request_remove(
+                    app,
+                    RemoveRequest {
+                        id: remove_id.clone(),
+                        name: remove_name.clone(),
+                        question,
+                    },
+                    tx,
+                );
             }),
         },
     ));
@@ -263,20 +288,10 @@ struct IconActionSpec {
 fn borderless_icon_button(look: &Look, spec: IconActionSpec) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let (ink, hover, press, ring) = if spec.danger {
-        (
-            c.danger.icon,
-            kit.alpha(c.danger.fg, 0.14),
-            kit.alpha(c.danger.fg, 0.22),
-            c.danger.fg,
-        )
+    let (ink, ring) = if spec.danger {
+        (c.danger.icon, c.danger.fg)
     } else {
-        (
-            c.icon_base,
-            kit.alpha(c.bg_accent, 0.15),
-            kit.alpha(c.bg_accent, 0.22),
-            kit.alpha(c.border_focus, 0.50),
-        )
+        (c.icon_base, kit.alpha(c.border_focus, 0.50))
     };
     let mut btn = row()
         .role("button")
@@ -288,15 +303,25 @@ fn borderless_icon_button(look: &Look, spec: IconActionSpec) -> El {
         .fill(Color::TRANSPARENT)
         .focusable(!spec.disabled)
         .disabled(spec.disabled)
-        .child(icon(look.icon(spec.icon), 16.0).color(ink).a11y_hidden());
+        .child(
+            icon(look.icon(spec.icon), fonts::icon_size(look, 16.0))
+                .color(ink)
+                .a11y_hidden(),
+        );
     if spec.disabled {
         return btn.key(spec.key).layer_opacity(0.45);
     }
     let on_press = spec.on_press;
-    btn = btn
+    let states = if spec.danger {
+        danger_states
+    } else {
+        action_states
+    };
+    // GTK keeps these buttons' border clear in every state.
+    btn = states(look, btn)
+        .hover_border(Color::TRANSPARENT)
+        .press_border(Color::TRANSPARENT)
         .cursor(Cursor::Pointer)
-        .hover(hover)
-        .press(press)
         .focus_ring(2.0, 1.0, ring)
         .on_press_tx(move |app: &mut App, tx: &mut Tx| on_press(app, tx));
     buttons::on_return(spec.key, btn)
@@ -308,21 +333,21 @@ fn confirmation_bar(look: &Look, id: &str, pending: &PendingConfirm) -> El {
     let cancel = confirm_button(
         look,
         ConfirmButtonSpec {
-            key: format!("integration-{id}-cancel"),
+            key: cancel_key(id),
             label: tr("Cancel"),
             accessible: tr("Cancel"),
             primary: false,
-            on_press: Rc::new(move |app, _| cancel_confirm(app, &cancel_id)),
+            on_press: Rc::new(move |app, tx| cancel_confirm(app, &cancel_id, tx)),
         },
     );
     let proceed = confirm_button(
         look,
         ConfirmButtonSpec {
-            key: format!("integration-{id}-confirm"),
+            key: confirm_key(id),
             label: tr(pending.accept_label),
             accessible: pending.accessible.clone(),
             primary: true,
-            on_press: Rc::new(move |app, _| accept_confirm(app, confirm_id.clone())),
+            on_press: Rc::new(move |app, tx| accept_confirm(app, confirm_id.clone(), tx)),
         },
     );
     col()
@@ -351,44 +376,20 @@ struct ConfirmButtonSpec {
 }
 
 fn confirm_button(look: &Look, spec: ConfirmButtonSpec) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let (fill, border, ink, hover, press, ring) = if spec.primary {
-        (
-            c.danger.bg,
-            kit.alpha(c.danger.fg, 0.55),
-            c.danger.fg,
-            kit.alpha(c.danger.fg, 0.18),
-            kit.alpha(c.danger.fg, 0.28),
-            c.danger.fg,
-        )
-    } else {
-        (
-            Color::TRANSPARENT,
-            kit.alpha(c.std_border, c.std_border.a * 0.54),
-            c.text_base,
-            c.hover,
-            c.pressed,
-            kit.alpha(c.border_focus, 0.50),
-        )
-    };
     let on_press = spec.on_press;
-    let btn = row()
-        .role("button")
-        .label(spec.accessible)
-        .min_h(28.0)
-        .px(12.0)
-        .py(4.0)
-        .center()
-        .radius(look.round(5.0))
-        .fill(fill)
-        .border(1.0, border)
-        .hover(hover)
-        .press(press)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, ring)
-        .cursor(Cursor::Pointer)
-        .child(text(spec.label).font(kit.ty.ui).color(ink).a11y_hidden())
-        .on_press_tx(move |app: &mut App, tx: &mut Tx| on_press(app, tx));
-    buttons::on_return(spec.key, btn)
+    let button = if spec.primary {
+        accent_button(look, spec.label)
+    } else {
+        form_button(spec.label)
+    };
+    let built = button
+        .on_press_tx(move |app: &mut App, tx: &mut Tx| on_press(app, tx))
+        .build(&look.kit)
+        .label(spec.accessible);
+    let surface = if spec.primary {
+        confirm_surface(look, built)
+    } else {
+        cancel_surface(look, built)
+    };
+    buttons::on_return(spec.key, surface)
 }

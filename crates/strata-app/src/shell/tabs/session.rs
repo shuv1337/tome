@@ -12,10 +12,25 @@ use strata_fs::{
 };
 
 use super::{
-    App, Here, close, give_back_the_keyboard, located, open, preferences, publish, set_awaited,
-    settle, show, shown_tab, tab_browser, tabs,
+    App, Here, close, give_back_the_keyboard, located, mark_restored_remote, open, preferences,
+    publish, set_awaited, settle, show, shown_tab, tab_browser, tabs,
 };
 use crate::slots::TabKey;
+
+pub(crate) fn queue_clean_start(app: &mut App) {
+    app.window.tabs.persist = false;
+    let later = app.window.events.later();
+    later.then(start_clean);
+    // Wakes the windowed host's embedded GLib loop so `pump` runs without waiting on input.
+    glib::idle_add_local_once(|| {});
+}
+
+fn start_clean(app: &mut App, tx: &mut Tx) -> bool {
+    app.window.tabs.persist = false;
+    start_shown_tab(app, tx);
+    open_default_folder(app, shown_tab(app), tx);
+    true
+}
 
 pub(crate) fn queue_plain_start(app: &mut App, restored: Option<RestoredSession>) {
     app.window.tabs.persist = true;
@@ -45,8 +60,11 @@ pub(crate) fn start_plain(app: &mut App, restored: Option<RestoredSession>, tx: 
     if preferences(app).restore_tabs
         && let Some(session) = restored.filter(|session| !session.tabs.is_empty())
     {
-        restore_session(app, session, tx);
-        return true;
+        if restore_session(app, session, tx) {
+            return true;
+        }
+        // Restoring was skipped because a modal was already open; do not overwrite the saved session.
+        app.window.tabs.persist = false;
     }
     persist_session(app);
     start_shown_tab(app, tx);
@@ -59,53 +77,87 @@ fn start_shown_tab(app: &mut App, tx: &mut Tx) {
     for part in parts.active() {
         (part.tab_shown)(app, tx);
     }
-    give_back_the_keyboard(app, tx);
+    if !super::super::modal_open(app) {
+        give_back_the_keyboard(app, tx);
+    }
 }
 
-pub(crate) fn restore_session(app: &mut App, session: RestoredSession, tx: &mut Tx) {
+pub(crate) fn restore_session(app: &mut App, session: RestoredSession, tx: &mut Tx) -> bool {
     if session.tabs.is_empty() || super::super::modal_open(app) {
-        return;
+        return false;
     }
     app.window.tabs.restoring = true;
     let active = session.active.min(session.tabs.len() - 1);
+    let mut chosen = shown_tab(app);
     for (index, location) in session.tabs.into_iter().enumerate() {
         let key = if index == 0 {
             shown_tab(app)
         } else {
             open(app, None, tabs(app).len(), tx)
         };
+        if index == active {
+            chosen = key;
+        }
         reopen_tab(app, key, location, tx);
     }
-    let chosen = tabs(app)[active];
-    if chosen != shown_tab(app) {
+    if chosen != shown_tab(app) && tabs(app).contains(&chosen) {
         show(app, chosen, tx);
     } else {
         super::super::retitle_now(app, tx);
         start_shown_tab(app, tx);
     }
     app.window.tabs.restoring = false;
+    true
+}
+
+pub(crate) fn fallback_restored_tab(app: &mut App, key: TabKey, tx: &mut Tx) {
+    set_awaited(app, key, None);
+    if tabs(app).len() > 1 && !super::super::modal_open(app) {
+        close(app, key, tx);
+    } else {
+        if key == shown_tab(app) {
+            super::super::retitle_now(app, tx);
+        }
+        open_default_folder(app, key, tx);
+    }
 }
 
 fn reopen_tab(app: &mut App, key: TabKey, location: Location, tx: &mut Tx) {
     if location.native_path().is_none() {
-        navigate_tab(app, key, location, tx);
+        reopen_remote_tab(app, key, location, tx);
         return;
     }
-    set_awaited(app, key, Some(location.clone()));
+    open_checked(
+        app,
+        CheckedTab {
+            key,
+            location: location.clone(),
+        },
+        tx,
+        fallback_restored_tab,
+    );
+    set_awaited(app, key, Some(location));
     if key == shown_tab(app) {
         app.retitle(tx);
     }
-    open_checked(app, CheckedTab { key, location }, tx, |app, key, tx| {
-        set_awaited(app, key, None);
-        if tabs(app).len() > 1 && !super::super::modal_open(app) {
-            close(app, key, tx);
-        } else {
-            if key == shown_tab(app) {
-                super::super::retitle_now(app, tx);
-            }
-            open_default_folder(app, key, tx);
-        }
-    });
+}
+
+fn reopen_remote_tab(app: &mut App, key: TabKey, location: Location, tx: &mut Tx) {
+    if key == shown_tab(app) {
+        publish(app);
+    }
+    let Some(browser) = tab_browser(app, key).cloned() else {
+        return;
+    };
+    browser.navigate_location(location.clone(), true);
+    if browser.active_location().is_none() {
+        set_awaited(app, key, Some(location));
+        mark_restored_remote(app, key);
+    }
+    settle(app, tx);
+    if key == shown_tab(app) {
+        app.retitle(tx);
+    }
 }
 
 pub(crate) fn open_default_folder(app: &mut App, key: TabKey, tx: &mut Tx) {
@@ -203,11 +255,17 @@ pub(crate) fn observe_locations(app: &mut App) {
 }
 
 fn observe_tab(here: &mut Here, browser: &Browser) -> bool {
-    let current = browser.active_location();
-    if current.is_some() {
-        here.awaited = None;
+    here.prune_stale_awaited(browser);
+    if browser.navigation_update_in_progress() {
+        return false;
     }
-    if browser.navigation_update_in_progress() || here.observed == current {
+    here.tab_location.refresh(
+        browser,
+        super::awaited_location(here.awaited.as_ref(), browser),
+    );
+    // Exclude `awaited` placeholders here so session restoration persists once the browser actually arrives.
+    let current = here.tab_location.current(browser, None);
+    if here.observed == current {
         return false;
     }
     here.observed = current;

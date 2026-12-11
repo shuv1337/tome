@@ -278,6 +278,8 @@ const _: fn(Kit) = |Kit {
                         blend_over: _,
                         ring: _,
                         invalid_text: _,
+                        segments_fit_labels: _,
+                        popover_escape: _,
                         forced: _,
                         metrics: _,
                     }| {};
@@ -394,7 +396,50 @@ macro_rules! lengths {
     }};
 }
 
-const RADII: &[Token] = lengths!(Radius, "radius", kit.radius => xs, sm, md, lg, xl);
+const RADII: &[Token] = {
+    const _: fn(Radius) = |Radius {
+                               xs: _,
+                               sm: _,
+                               md: _,
+                               lg: _,
+                               xl: _,
+                           }| {};
+    &[
+        Token::length("radius.xs", |l| l.kit.radius.xs, |l, v| l.kit.radius.xs = v),
+        Token::length(
+            "radius.sm",
+            |l| l.kit.radius.sm,
+            |l, v| {
+                l.kit.radius.sm = v;
+                crate::shape::sync_metric_radii(l);
+            },
+        ),
+        Token::length(
+            "radius.md",
+            |l| l.kit.radius.md,
+            |l, v| {
+                l.kit.radius.md = v;
+                crate::shape::sync_metric_radii(l);
+            },
+        ),
+        Token::length(
+            "radius.lg",
+            |l| l.kit.radius.lg,
+            |l, v| {
+                l.kit.radius.lg = v;
+                crate::shape::sync_metric_radii(l);
+            },
+        ),
+        Token::length(
+            "radius.xl",
+            |l| l.kit.radius.xl,
+            |l, v| {
+                l.kit.radius.xl = v;
+                crate::shape::sync_metric_radii(l);
+            },
+        ),
+    ]
+};
 
 macro_rules! type_styles {
     (kit.ty: [$($kit:ident),* $(,)?], ty: [$($ramp:ident),* $(,)?] $(,)?) => {{

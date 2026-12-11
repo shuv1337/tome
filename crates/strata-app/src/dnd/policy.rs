@@ -20,7 +20,7 @@ use strata_fs::{
         DropVolumeQuery, DropVolumes, location_for_file, lookup_drop_volumes, query_file_entry,
     },
     services::{
-        CrossVolumeDropStrategy, VolumeRelation as FsVolumeRelation, WebLink, has_web_scheme,
+        CrossVolumeDropStrategy, VolumeRelation as FsVolumeRelation, has_web_scheme,
         transferable_drop_sources,
     },
 };
@@ -44,11 +44,20 @@ struct CachedVolumes {
 }
 
 #[derive(Default)]
-pub(crate) struct VolumeCache(RefCell<Vec<CachedVolumes>>);
+pub(crate) struct VolumeCache {
+    entries: RefCell<Vec<CachedVolumes>>,
+    #[cfg(test)]
+    override_relation: std::cell::Cell<Option<FsVolumeRelation>>,
+}
 
 impl VolumeCache {
     pub(crate) fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.entries.borrow_mut().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_relation(&self, relation: Option<FsVolumeRelation>) {
+        self.override_relation.set(relation);
     }
 
     pub(crate) fn ensure_and_relation(
@@ -57,8 +66,12 @@ impl VolumeCache {
         serial: u64,
         query: &DropVolumeQuery,
     ) -> VolumeRelation {
+        #[cfg(test)]
+        if let Some(relation) = self.override_relation.get() {
+            return dnd_volume(relation);
+        }
         if let Some(found) = self
-            .0
+            .entries
             .borrow()
             .iter()
             .find(|v| v.serial == serial && &v.query == query)
@@ -69,7 +82,7 @@ impl VolumeCache {
         let expected = query.clone();
         let state = lookup_drop_volumes(query, move |lookup| {
             later.then(move |app, tx| {
-                let mut cache = app.dnd.volumes.0.borrow_mut();
+                let mut cache = app.dnd.volumes.entries.borrow_mut();
                 if let Some(entry) = cache
                     .iter_mut()
                     .find(|v| v.serial == serial && v.query == expected)
@@ -83,7 +96,7 @@ impl VolumeCache {
             });
         });
         let relation = dnd_volume(state.relation());
-        let mut cache = self.0.borrow_mut();
+        let mut cache = self.entries.borrow_mut();
         if cache.len() >= VOLUME_CACHE_CAP {
             cache.remove(0);
         }
@@ -96,7 +109,7 @@ impl VolumeCache {
     }
 
     fn take_matching(&self, query: &DropVolumeQuery) -> Option<DropVolumes> {
-        let mut cache = self.0.borrow_mut();
+        let mut cache = self.entries.borrow_mut();
         let pos = cache.iter().position(|v| &v.query == query)?;
         Some(cache.remove(pos).state)
     }
@@ -115,11 +128,51 @@ fn refuses_file_drop(app: &App, destination: &Location) -> bool {
     drops_blocked(app) || !valid_drop_destination(destination)
 }
 
-/// Web links drop as `.desktop` files: only into a local folder, and only when each parses.
-fn web_link_action(destination: &Location, uris: &[String]) -> Option<DropAction> {
-    let local = destination.native_path().is_some() && !uris.is_empty();
-    let parses = uris.iter().all(|uri| WebLink::parse(uri).is_some());
-    (local && parses).then_some(DropAction::Copy)
+/// External image drops onto a local folder tab still save while a modal is open,
+/// matching GTK `main`'s companion image target (without selecting the tab).
+fn allows_modal_image_offer(app: &App, destination: &Location, offer: &DropOffer) -> bool {
+    !super::is_sidebar_drag(app)
+        && valid_drop_destination(destination)
+        && destination.native_path().is_some()
+        && content::offers_image(offer)
+        && !offer.uris.as_deref().is_some_and(|uris| {
+            matches!(
+                content::classify_uri_list(uris),
+                content::UriList::Files | content::UriList::MixedRefused
+            )
+        })
+}
+
+pub(crate) fn tab_drop_action(
+    app: &App,
+    destination: &Location,
+    offer: &DropOffer,
+    mods: Mods,
+) -> Option<DropAction> {
+    if shell::modal_open(app) {
+        return allows_modal_image_offer(app, destination, offer).then_some(DropAction::Copy);
+    }
+    drop_action(app, destination, offer, mods)
+}
+
+/// Hover action when `uris` are not a file transfer (`None` means continue with file transfer).
+fn content_uri_action(
+    destination: &Location,
+    offer: &DropOffer,
+    uris: &[String],
+) -> Option<Option<DropAction>> {
+    let local = destination.native_path().is_some();
+    match content::classify_uri_list(uris) {
+        content::UriList::Files => None,
+        content::UriList::MixedRefused => Some(None),
+        content::UriList::Links(_) => Some(local.then_some(DropAction::Copy)),
+        content::UriList::Empty => {
+            Some((local && content::offers_any(offer)).then_some(DropAction::Copy))
+        }
+        content::UriList::NonFileContent => {
+            Some((local && content::offers_image(offer)).then_some(DropAction::Copy))
+        }
+    }
 }
 
 pub(crate) fn drop_action(
@@ -146,8 +199,8 @@ pub(crate) fn drop_action(
             cross,
         ));
     };
-    if uris.iter().any(|uri| has_web_scheme(uri)) {
-        return web_link_action(destination, uris);
+    if let Some(action) = content_uri_action(destination, offer, uris) {
+        return action;
     }
     let sources = locations_from_uris(uris)?;
     let transferable = transferable_drop_sources(destination, &sources);
@@ -212,6 +265,7 @@ pub(crate) type BeforeCommit = Box<dyn FnOnce(&mut App, &mut Tx)>;
 pub(crate) struct FileDrop {
     destination: Location,
     before: Option<BeforeCommit>,
+    allow_modal_image: bool,
 }
 
 impl FileDrop {
@@ -219,7 +273,13 @@ impl FileDrop {
         Self {
             destination,
             before: None,
+            allow_modal_image: false,
         }
+    }
+
+    pub(crate) fn allow_modal_image(mut self) -> Self {
+        self.allow_modal_image = true;
+        self
     }
 
     pub(crate) fn before(mut self, before: impl FnOnce(&mut App, &mut Tx) + 'static) -> Self {
@@ -256,7 +316,17 @@ pub(crate) fn commit(app: &mut App, drop: FileDrop, dropped: &Dropped, tx: &mut 
     let FileDrop {
         destination,
         before,
+        allow_modal_image,
     } = drop;
+    if shell::modal_open(app) {
+        if !allow_modal_image || !allows_modal_image_offer(app, &destination, &dropped.offer) {
+            return false;
+        }
+        let Some(content) = content::read(dropped) else {
+            return false;
+        };
+        return content::commit_without_reveal(app, destination, content, tx);
+    }
     if refuses_file_drop(app, &destination) {
         return false;
     }
@@ -318,6 +388,12 @@ fn resolve_with_volume_lookup(app: &mut App, mut commit: Commit, base: ActionInp
         sources,
         ..
     } = commit;
+    #[cfg(test)]
+    if let Some(relation) = app.dnd.volumes.override_relation.get() {
+        apply_resolved_lookup(app, (destination, sources), base, relation);
+        shell::settle(app, tx);
+        return;
+    }
     let query = DropVolumeQuery::new(&destination, &sources);
     let volumes = app
         .dnd
@@ -424,7 +500,7 @@ pub(crate) fn commit_trash_drop(app: &mut App, dropped: &Dropped, tx: &mut Tx) -
         }
         later.then(move |app, tx| {
             shell::publish(app);
-            crate::trash::trash_dropped(app, entries);
+            crate::trash::trash_dropped(app, entries, tx);
             shell::settle(app, tx);
             true
         });
@@ -470,7 +546,7 @@ pub(crate) fn dropped_locations(data: &DropData) -> Option<Vec<Location>> {
 }
 
 pub(crate) fn locations_from_uris(uris: &[String]) -> Option<Vec<Location>> {
-    if uris.is_empty() || uris.iter().any(|uri| has_web_scheme(uri)) {
+    if uris.is_empty() || !uris.iter().all(|uri| content::is_file_uri(uri)) {
         return None;
     }
     let locations: Vec<Location> = uris
@@ -493,9 +569,16 @@ pub(crate) enum SpringTarget {
     },
 }
 
+struct SpringState {
+    target: SpringTarget,
+    serial: Option<u64>,
+    since: f64,
+    fired: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Spring {
-    state: Option<(SpringTarget, f64, bool)>,
+    state: Option<SpringState>,
 }
 
 impl Spring {
@@ -504,37 +587,93 @@ impl Spring {
     }
 }
 
-fn is_drag_self_or_descendant(app: &App, destination: &Location) -> bool {
-    let Some(sources) = super::drag_sources(app) else {
+fn is_drag_self_or_descendant(
+    app: &App,
+    incoming: Option<&DropOffer>,
+    destination: &Location,
+) -> bool {
+    if let Some(sources) = super::drag_sources(app) {
+        return !sources.is_empty() && sources.iter().all(|source| destination.is_within(source));
+    }
+    let Some(sources) = incoming
+        .and_then(|offer| offer.uris.as_deref())
+        .and_then(locations_from_uris)
+    else {
         return false;
     };
     !sources.is_empty() && sources.iter().all(|source| destination.is_within(source))
 }
 
+/// Same-parent no-op file drops reject the drop itself yet still spring-open a sidebar folder
+/// so the user can drop into one of its children; unsupported MIME types and non-copy/move
+/// offers must not spring-open.
+fn can_spring_rejected_sidebar(
+    app: &App,
+    incoming: Option<&DropOffer>,
+    destination: &Location,
+) -> bool {
+    if let Some(sources) = super::drag_sources(app) {
+        return transferable_drop_sources(destination, sources).is_empty();
+    }
+    let Some(offer) = incoming else {
+        return false;
+    };
+    let offers_files = offer.local || offer.offers(URI_LIST);
+    let allows_transfer =
+        offer.actions.contains(DropActions::COPY) || offer.actions.contains(DropActions::MOVE);
+    if !offers_files || !allows_transfer {
+        return false;
+    }
+    offer
+        .uris
+        .as_deref()
+        .and_then(locations_from_uris)
+        .is_some_and(|sources| transferable_drop_sources(destination, &sources).is_empty())
+}
+
+fn sidebar_spring_target(
+    app: &App,
+    incoming: Option<&DropOffer>,
+    tab: TabKey,
+) -> Option<SpringTarget> {
+    let (SidebarDropSite::Item(item), hover) = app.sidebar.drop_over()? else {
+        return None;
+    };
+    if *hover == DropHover::Left || matches!(item, ItemId::Place(id) if id == "trash") {
+        return None;
+    }
+    let loc = app.sidebar.item_location(item)?;
+    if !valid_drop_destination(loc)
+        || loc.native_path().is_none()
+        || is_drag_self_or_descendant(app, incoming, loc)
+    {
+        return None;
+    }
+    if *hover == DropHover::Accepting || can_spring_rejected_sidebar(app, incoming, loc) {
+        Some(SpringTarget::SidebarRow {
+            tab,
+            item: item.clone(),
+        })
+    } else {
+        None
+    }
+}
+
 fn current_spring_target(app: &App) -> Option<SpringTarget> {
-    if !super::is_dragging(app) || drops_blocked(app) {
+    let incoming = super::incoming_offer(app);
+    if (!super::is_dragging(app) && incoming.is_none()) || drops_blocked(app) {
         return None;
     }
     let tab = shell::tabs::shown_tab(app);
-    if let Some((SidebarDropSite::Item(item), DropHover::Accepting | DropHover::Rejecting)) =
-        app.sidebar.drop_over()
-    {
-        let is_trash = matches!(item, ItemId::Place(id) if id == "trash");
-        let self_target = app
-            .sidebar
-            .item_location(item)
-            .is_some_and(|loc| is_drag_self_or_descendant(app, loc));
-        if !is_trash && !self_target {
-            return Some(SpringTarget::SidebarRow {
-                tab,
-                item: item.clone(),
-            });
-        }
-    }
-    view_spring_target(app, tab)
+    sidebar_spring_target(app, incoming.as_ref(), tab)
+        .or_else(|| view_spring_target(app, incoming.as_ref(), tab))
 }
 
-fn view_spring_target(app: &App, tab: TabKey) -> Option<SpringTarget> {
+fn view_spring_target(
+    app: &App,
+    incoming: Option<&DropOffer>,
+    tab: TabKey,
+) -> Option<SpringTarget> {
     let view = shell::shown_view(app)?;
     if (view.shows)("columns") {
         let (depth, id) = app.columns.hovered_folder_drop()?;
@@ -542,7 +681,7 @@ fn view_spring_target(app: &App, tab: TabKey) -> Option<SpringTarget> {
             .columns
             .position(depth, id)
             .and_then(|pos| app.browser.entry_at(depth, pos))
-            .is_some_and(|entry| is_drag_self_or_descendant(app, &entry.location));
+            .is_some_and(|entry| is_drag_self_or_descendant(app, incoming, &entry.location));
         return (!self_target).then_some(SpringTarget::ViewRow { tab, depth, id });
     }
     if app.filter.pane.shows() {
@@ -561,7 +700,7 @@ fn view_spring_target(app: &App, tab: TabKey) -> Option<SpringTarget> {
             let self_target = pane
                 .position(depth, id)
                 .and_then(|pos| app.browser.entry_at(depth, pos))
-                .is_some_and(|entry| is_drag_self_or_descendant(app, &entry.location));
+                .is_some_and(|entry| is_drag_self_or_descendant(app, incoming, &entry.location));
             (!self_target).then_some(SpringTarget::ViewRow { tab, depth, id })
         }
         _ => None,
@@ -570,22 +709,33 @@ fn view_spring_target(app: &App, tab: TabKey) -> Option<SpringTarget> {
 
 pub(crate) fn poll_spring(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let now = current_spring_target(app);
+    let serial = super::active_drag_serial(app);
     match (&app.dnd.spring.state, now) {
-        (Some((target, since, fired)), Some(current)) if *target == current => {
-            if !*fired && clock - *since >= SPRING_DELAY_SECS {
-                let target = target.clone();
-                app.dnd.spring.state = Some((target.clone(), *since, true));
+        (Some(state), Some(current)) if state.target == current && state.serial == serial => {
+            if !state.fired && clock - state.since >= SPRING_DELAY_SECS {
+                let target = state.target.clone();
+                app.dnd.spring.state = Some(SpringState {
+                    target: target.clone(),
+                    serial: state.serial,
+                    since: state.since,
+                    fired: true,
+                });
                 fire_spring(app, target, tx);
                 return true;
             }
-            if !*fired {
-                let rem = (SPRING_DELAY_SECS - (clock - *since)).max(0.0);
+            if !state.fired {
+                let rem = (SPRING_DELAY_SECS - (clock - state.since)).max(0.0);
                 tx.wake_after(Duration::from_secs_f64(rem));
             }
             false
         }
         (_, Some(current)) => {
-            app.dnd.spring.state = Some((current, clock, false));
+            app.dnd.spring.state = Some(SpringState {
+                target: current,
+                serial,
+                since: clock,
+                fired: false,
+            });
             tx.wake_after(Duration::from_secs_f64(SPRING_DELAY_SECS));
             false
         }

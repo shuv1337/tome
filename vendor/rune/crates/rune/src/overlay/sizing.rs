@@ -323,7 +323,7 @@ impl super::OverlayCore {
                         (l.width, l.height)
                     })
                 });
-            return (area, scale.max(0.5));
+            (area, scale.max(0.5))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -510,7 +510,7 @@ impl super::OverlayCore {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             super::Backing::Layer(_) => return false,
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            super::Backing::Xwayland(surface) => surface.place(self.at, &self.options),
+            super::Backing::Xwayland(surface) => surface.place(self.at, &self.options, event_loop),
         }
         if let Some(live) = self.surface.live_mut() {
             live.scale = 0.0;

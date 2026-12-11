@@ -1,11 +1,11 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`f1b079ccad541008073e73d0987b876f4c99c322` (MIT, see `LICENSE`), overridden via
+`657ec3e90ec15812630dc2107ba9dc0866eae9e1` (MIT, see `LICENSE`), overridden via
 `[patch."https://github.com/anomalyco/rune"]` in the root `Cargo.toml`. Its
 manifest expands inherited workspace settings and pins internal Rune
 dependencies to that same revision. All other Rune crates (`rune-kit`,
-`rune-fx`, internal `rune-*` crates) and the eight `[patch.crates-io]` entries
+`rune-fx`, internal `rune-*` crates) and the `[patch.crates-io]` entries
 come from that git revision.
 
 Tome enables `accessibility`, `dbus`, and `svg` (`default-features = false`,

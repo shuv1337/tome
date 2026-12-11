@@ -86,7 +86,7 @@ not from another control that might be midway through synchronization.
 | Scrollbars (expand on hover, expanded width) | `scrollbar_expand_on_hover` (default `true`) and `scrollbar_hover_width` (6–24 px, default 8) widen hovered or dragged scrollbars inward from the viewport edge (using the expanded width as the hover target) without shrinking bars that are already wider. Applied to `strata-kit::Look` via `scroll.bar.hover_width` before Settings opens and live across windows, dialogs, menus, and rebuilt views. Set under **Settings → Appearance → Scrollbars**. |
 | Transparency effects | `TransparencyPreferences` under **Settings → Appearance → Transparency** controls surface transparency (`enabled`, background transparency, raised surface transparency, frosted glass backdrop blur, and unfocused window multiplier) live without restarting the window, while keeping foreground text, icons, thumbnails, selection fills, and media at full opacity. |
 | Interface font | `interface_font` stores a font family name; absent means the bundled JetBrains Mono. Applied to Rune's text system before Settings opens and live across windows, dialogs, menus, and rebuilt views while keeping explicit monospace for text, source, and command previews. Independent of text size. Choose it, or Default to restore the bundled font, under **Settings → Appearance → Text**; the picker lists installed families and filters them as you type. |
-| Theme, light/dark mode/Omarchy following, Omarchy variant, text size | `strata-kit::Look` updates live when theme selection, system light/dark mode, Omarchy following or variant, text size, or element glow change. `mode = "system"` keeps `theme` as a curated light/dark family anchor. It uses the desktop portal's `org.freedesktop.appearance` `color-scheme` first (`1` dark, `2` light, `0` no preference), then GNOME's `color-scheme` (`prefer-dark` night; `default`, `prefer-light`, and unexpected values day), and leaves unpaired IDs unchanged. With `mode = "system"` saved, Strata waits up to 500 ms for the first portal result before applying its initial palette. It uses GNOME or light after a portal failure, no preference, or timeout, then applies a late portal reply. System and Omarchy following are exclusive. Newly saved custom themes appear in other open theme pages. A saved system mode is repaired when neither portal nor GSettings is available. |
+| Theme, light/dark mode/Omarchy following, Omarchy variant, text size | `strata-kit::Look` updates live when theme selection, system light/dark mode, Omarchy following or variant, text size, or element glow change. `mode = "system"` keeps `theme` as a curated light/dark family anchor. It uses the desktop portal's `org.freedesktop.appearance` `color-scheme` first (`1` dark, `2` light, `0` no preference), then GNOME's `color-scheme` (`prefer-dark` night; `default`, `prefer-light`, and unexpected values day, or light when `0` is reported without GNOME GSettings), and leaves unpaired IDs unchanged. With `mode = "system"` saved, Strata waits up to 500 ms total for the first portal result before applying its initial palette and continues probing asynchronously on timeout; other saved modes connect, subscribe to `SettingChanged`, and probe asynchronously without blocking startup. On a portal failure or timeout it falls back to GNOME GSettings when available or keeps the saved `theme` at runtime, preserving `mode = "system"` without rewriting `settings.toml` and keeping the `SettingChanged` subscription active so a late reply or portal start applies live. System and Omarchy following are exclusive. Newly saved custom themes appear in other open theme pages. |
 | Language | Initialized before application UI from the saved manual language or system locale priorities. The selection and Restart button synchronize across Settings windows, but the running interface keeps its startup language until a full restart. This deliberate restart-to-apply exception avoids rebuilding active browsers, dialogs, and operations. |
 | Keymap overrides | Every key dispatcher, the portal chooser included, reads the tables built from the saved overrides at press time, before Settings opens; labels that show shortcuts follow changes live across windows. See [Keymap](#keymap). Edited under **Settings → Keyboard**, one table per mode. |
 | Keybinding hints | Navigation hints and the shortcuts button bind immediately and live. When hidden, the status bar appears only while the clipboard badge or F1 reference needs it; otherwise the empty bar is hidden. |
@@ -145,7 +145,9 @@ the user's original `config.yml.bak` or `config.json.bak` until uninstall
 restores it.
 Synchronization between independently running application processes, or manual
 external edits to `settings.toml` while Strata runs, is not supported by this
-in-process binding mechanism. External edits are read on the next launch.
+in-process binding mechanism. Browser windows read external edits on the next
+launch; the background portal daemon (`strata --portal`) reloads `settings.toml`
+from disk each time a chooser opens.
 A save writes only the settings this process changed or repaired at startup since
 its last successful save, over the file as it is on disk, so it keeps what another
 process, such as the portal chooser, wrote to the other settings, and keys this
@@ -181,11 +183,9 @@ discovery order, retaining that order within the folder/file groups when Folders
 first is on. Returning to Unsorted reloads the directory. Its direction and
 name-comparison controls are disabled.
 
-List view keeps an icon-only sort menu before Refresh. A labelled **Sort** control
-appears when the active field has no visible matching column, or Name uses a
-non-default comparison. Unsorted and camera device order have no label or column
-arrow; a hidden sort column remains active. The List sort menu includes Ascending
-and Descending, including for fields without a matching column header.
+List view has the same direction button and sort menu as Icons, after Refresh.
+Unsorted and camera device order disable the direction button and show no column
+arrow; a hidden sort column remains active.
 
 The column picker also offers **Duration** for audio and video, **Dimensions**
 for images and video, and **Created** for files and folders. These start hidden.
@@ -452,7 +452,7 @@ current folder and **s** always searches below it.
 
 In **Settings → General → Browsing**, **10xer mode** is off by default.
 Its subtitle is **Opinionated keyboard-centric mode with Yazi-style navigation. Disables some features. Toggle with Ctrl+Shift+M.**
-The footer shows a compact **10X** pill at the right, immediately before the item count, while the mode is on.
+The footer shows a compact **10X** pill at the far right, after the item count, while the mode is on.
 While the mode is on, the 10xer mode row and the F1 / `~` reference are labeled **(experimental feature, under active development)**. The footer pill shows only **10X**; the note is in its accessible description. Those surfaces list only the commands that currently run.
 It hides window Search and pane Close/filter/refresh/sort chrome in
 interactive browsers and the portal file chooser (window Close and chooser
@@ -460,9 +460,11 @@ Accept/Cancel stay; List column headings stay),
 disables type-to-search and the conflicting default shortcuts, and installs
 the Yazi-style map with footer prompts (`/` `?` `f` `s` `a` `r` `g Space`
 `z`/`Z`), `g`-chord keycaps, and non-conflicting GUI keys (`Ctrl+C`/`X`/`V`,
-`F2`, `F5`, `Delete`, …). Keyboard navigation stays in the Columns, List, and
-Icons panes. The sidebar, window header, footer, and other controls outside
-those panes stay pointer-operated. **`s`** is current-folder recursive fuzzy path
+`F2`, `F5`, `Delete`, …). Arrows and **h** / **j** / **k** / **l** stay in the Columns, List, and
+Icons panes; **Tab** moves from the file list to the window header, **Ctrl+Shift+B** focuses a
+visible sidebar (where **j** / **k** / arrows move, **l** / **Enter** / **Space** activate, and
+**h** / **Left** / **Backspace** return to the files), and **Ctrl+N** cycles the sidebar between
+full, rail, and hidden. **`s`** is current-folder recursive fuzzy path
 search and **`f`** filters the current folder with the same fuzzy terms;
 **`S`** is unbound. Toggle with **Ctrl+Shift+M**, close the window with **Q**. The
 preference is defined in `strata_desktop::settings`, saved as `tenxer_mode` in

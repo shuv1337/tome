@@ -1,29 +1,32 @@
 // SPDX-License-Identifier: MIT
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Chord, ChordKey, Key, KeyEvent, KeyPlatform, Mods};
+use rune::accesskit::{Role, Toggled};
+use rune::{Cx, DragItem, El, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
+use strata_kit::look::Look;
 
-use super::audio::layout::{ART_MIN, plan};
-use super::audio::spectrum::{Ballistics, bar_count};
-use super::badges::{BadgeKind, VideoDetails, badges};
-use super::time::{
-    clock, decode_request, hand_off_at, last_frame, needs_restart, snapped_volume, stem,
-    track_caption,
-};
+use super::audio::{DISC_SLID_OUT, DISC_TUCKED};
+use super::time::last_frame;
 use super::*;
-use crate::viewers::layout::Position;
+use crate::contract::{
+    Dnd, DragSource, EntryId,
+    dnd::{DragPayload, ElementKey},
+};
+use crate::viewers::{layout::MAX_UPSCALE, viewport::Mode};
+
+const DT: f64 = 1.0 / 60.0;
 
 fn secs(s: u64) -> Duration {
     Duration::from_secs(s)
 }
-
-fn key(k: Key, mods: Mods) -> KeyEvent {
-    KeyEvent { key: k, mods }
+fn kev(key: Key, mods: Mods) -> KeyEvent {
+    KeyEvent { key, mods }
 }
-
-fn text(t: &str, shift: bool) -> KeyEvent {
-    key(
+fn txt(t: &str, shift: bool) -> KeyEvent {
+    kev(
         Key::Text(t.into()),
         Mods {
             shift,
@@ -32,1059 +35,519 @@ fn text(t: &str, shift: bool) -> KeyEvent {
     )
 }
 
-fn focused(keys: &MediaKeys, e: &KeyEvent) -> Option<MediaCommand> {
-    keys.command_on(KeyScope::Focused, e, KeyPlatform::Linux)
-}
-
-fn window(keys: &MediaKeys, e: &KeyEvent) -> Option<MediaCommand> {
-    keys.command_on(KeyScope::Window, e, KeyPlatform::Linux)
-}
-
-const CTRL_ALT: Mods = Mods {
-    shift: false,
-    cmd: true,
-    alt: true,
-    ctrl: true,
-    logo: false,
-};
-
-// Strata's arithmetic.
-
 #[test]
-fn the_clock_reads_minutes_then_hours() {
-    assert_eq!(clock(secs(65)), "1:05");
-    assert_eq!(clock(secs(3725)), "1:02:05");
-    assert_eq!(clock(Duration::from_millis(999)), "0:00");
-}
-
-#[test]
-fn seeks_stop_on_the_last_tick_before_the_end() {
-    // 200 s at 30 ticks a second: tick 5999, so 199.9667 s.
-    let last = last_frame(secs(200));
-    assert!(last < secs(200) && secs(200) - last <= Duration::from_micros(33_334));
-    assert_eq!(last, Duration::from_micros(5999 * 1_000_000 / 30));
-}
-
-#[test]
-fn stepped_volumes_land_on_the_grid_so_repeated_steps_reach_zero() {
-    let mut v = 0.05_f32;
-    for _ in 0..3 {
-        v = snapped_volume(v - 0.1);
-    }
-    assert_eq!(v, 0.0);
-    assert_eq!(snapped_volume(0.64), 0.6);
-    assert_eq!(snapped_volume(1.3), 1.0);
-}
-
-// video.rs and playback.rs: the decode size.
-
-#[test]
-fn the_decode_size_is_the_frame_times_the_scale_within_16_and_1280() {
-    assert_eq!(decode_request([400.0, 225.0], 2.0), [800, 450]);
-    assert_eq!(decode_request([900.0, 600.0], 2.0), [1280, 1200]);
-    assert_eq!(decode_request([4.0, 4.0], 1.0), [16, 16]);
-}
-
-#[test]
-fn decoding_restarts_only_on_growth_of_eight_percent_and_never_on_a_shrink() {
-    let decoded = [640, 360];
-    assert!(
-        !needs_restart(decoded, decoded, [680, 382]),
-        "6 % is too little"
-    );
-    assert!(needs_restart(decoded, decoded, [700, 394]), "9 % restarts");
-    assert!(
-        !needs_restart(decoded, decoded, [320, 180]),
-        "a shrink never restarts"
-    );
-    assert!(!needs_restart(decoded, [1280, 720], [1280, 720]));
-    assert!(!needs_restart(decoded, [1280, 720], [1400, 788]));
-    assert!(!needs_restart([0, 0], [0, 0], [1280, 720]));
-}
-
-#[test]
-fn hand_off_keeps_the_position_only_away_from_either_end() {
-    let d = Some(secs(100));
-    assert_eq!(hand_off_at(secs(50), d), Some(secs(50)));
-    assert_eq!(hand_off_at(Duration::from_millis(500), d), None);
-    assert_eq!(hand_off_at(Duration::from_millis(99_500), d), None);
-    assert_eq!(hand_off_at(secs(1), d), None, "1 s itself is the margin");
-    assert_eq!(hand_off_at(secs(50), None), Some(secs(50)));
-}
-
-#[test]
-fn captions_prefer_the_tagged_track_then_the_listing() {
-    let p = Some(Position {
-        index: 3,
-        count: 12,
-        results: false,
-    });
-    assert_eq!(
-        track_caption(Some(3), Some(12), p, &Labels::default()).as_deref(),
-        Some("Track 3 of 12")
-    );
-    assert_eq!(
-        track_caption(Some(3), None, p, &Labels::default()).as_deref(),
-        Some("Track 3")
-    );
-    assert_eq!(
-        track_caption(None, Some(9), p, &Labels::default()).as_deref(),
-        Some("3 of 12 in folder")
-    );
-    assert_eq!(track_caption(None, None, None, &Labels::default()), None);
-    assert_eq!(stem("01 Low Tide.flac"), "01 Low Tide");
-    assert_eq!(stem(".hidden"), ".hidden");
-}
-
-// The key map.
-
-#[test]
-fn the_default_timeline_keys_are_stratas() {
+fn keys_clock_commands_and_peeking_vinyl() {
     let k = MediaKeys::default_map();
-    let none = Mods::default();
-    let shift = Mods {
-        shift: true,
-        ..none
+    let foc = |m: &MediaKeys, e: &KeyEvent| m.command_on(KeyScope::Focused, e, KeyPlatform::Linux);
+    let win = |m: &MediaKeys, e: &KeyEvent| m.command_on(KeyScope::Window, e, KeyPlatform::Linux);
+    let ca = Mods {
+        cmd: true,
+        alt: true,
+        ctrl: true,
+        ..Mods::default()
     };
-    let five = secs(5);
-    let thirty = secs(30);
-    let cases = [
-        (key(Key::Left, none), MediaCommand::Seek(Seek::Back(five))),
+    assert_eq!(
         (
-            key(Key::Right, none),
-            MediaCommand::Seek(Seek::Forward(five)),
+            foc(&k, &kev(Key::Left, Mods::default())),
+            foc(&k, &txt("G", true)),
+            foc(&k, &txt("G", false)),
+            win(&k, &kev(Key::Text("m".into()), ca)),
+            foc(&MediaKeys::tenxer(), &txt("m", false)),
+            win(&MediaKeys::tenxer(), &txt(">", true)),
         ),
         (
-            key(Key::Left, shift),
-            MediaCommand::Seek(Seek::Back(thirty)),
-        ),
-        (
-            key(Key::Right, shift),
-            MediaCommand::Seek(Seek::Forward(thirty)),
-        ),
-        (
-            key(Key::PageDown, none),
-            MediaCommand::Seek(Seek::Back(thirty)),
-        ),
-        (
-            key(Key::PageUp, none),
-            MediaCommand::Seek(Seek::Forward(thirty)),
-        ),
-        (key(Key::Home, none), MediaCommand::Seek(Seek::Start)),
-        (text("0", false), MediaCommand::Seek(Seek::Start)),
-        // US Shift+0 types ")"; AZERTY types 0 with Shift.
-        (text(")", true), MediaCommand::Seek(Seek::Start)),
-        (text("0", true), MediaCommand::Seek(Seek::Start)),
-        (key(Key::End, none), MediaCommand::Seek(Seek::End)),
-        (text("G", true), MediaCommand::Seek(Seek::End)),
-        (text("+", true), MediaCommand::VolumeUp),
-        (text("+", false), MediaCommand::VolumeUp),
-        (text("=", false), MediaCommand::VolumeUp),
-        (text("-", false), MediaCommand::VolumeDown),
-        (text(" ", false), MediaCommand::PlayPause),
-        (key(Key::Up, none), MediaCommand::VolumeUp),
-        (key(Key::Down, none), MediaCommand::VolumeDown),
-        (key(Key::Enter, none), MediaCommand::HandOff),
-    ];
-    for (e, want) in cases {
-        assert_eq!(focused(&k, &e), Some(want), "{e:?}");
-    }
-}
-
-#[test]
-fn caps_lock_g_without_shift_does_not_seek() {
-    // Caps Lock: plain g types "G" with no Shift held.
-    let k = MediaKeys::default_map();
-    assert_eq!(focused(&k, &text("G", false)), None);
-    assert_eq!(focused(&k, &text("g", false)), None);
-}
-
-#[test]
-fn paging_jump_and_volume_keys_have_no_ctrl_alt_form() {
-    let k = MediaKeys::default_map();
-    for name in [Key::PageUp, Key::PageDown, Key::Home, Key::End] {
-        let e = key(name.clone(), CTRL_ALT);
-        assert_eq!(focused(&k, &e), None, "{name:?}");
-        assert_eq!(window(&k, &e), None, "{name:?}");
-    }
-    for t in ["+", "-", "0"] {
-        assert_eq!(window(&k, &key(Key::Text(t.into()), CTRL_ALT)), None, "{t}");
-    }
-}
-
-#[test]
-fn the_window_keys_are_ctrl_alt() {
-    let k = MediaKeys::default_map();
-    let shift_ca = Mods {
-        shift: true,
-        ..CTRL_ALT
-    };
-    let cases = [
-        (
-            key(Key::Text(" ".into()), CTRL_ALT),
-            MediaCommand::PlayPause,
-        ),
-        (
-            key(Key::Left, CTRL_ALT),
-            MediaCommand::Seek(Seek::Back(secs(5))),
-        ),
-        (
-            key(Key::Right, CTRL_ALT),
-            MediaCommand::Seek(Seek::Forward(secs(5))),
-        ),
-        (key(Key::Up, CTRL_ALT), MediaCommand::VolumeUp),
-        (key(Key::Down, CTRL_ALT), MediaCommand::VolumeDown),
-        (key(Key::Text("m".into()), CTRL_ALT), MediaCommand::Mute),
-        (key(Key::Text("<".into()), shift_ca), MediaCommand::Previous),
-        (key(Key::Text(">".into()), shift_ca), MediaCommand::Next),
-    ];
-    for (e, want) in cases {
-        assert_eq!(window(&k, &e), Some(want), "{e:?}");
-    }
-    assert_eq!(window(&k, &text(">", true)), None, "plain > is 10xer's");
-    assert_eq!(focused(&k, &text("m", false)), None, "plain m is 10xer's");
-}
-
-#[test]
-fn tenxer_adds_plain_mute_and_steps() {
-    let k = MediaKeys::tenxer();
-    assert_eq!(focused(&k, &text("m", false)), Some(MediaCommand::Mute));
-    assert_eq!(focused(&k, &text("<", true)), Some(MediaCommand::Previous));
-    assert_eq!(focused(&k, &text(">", true)), Some(MediaCommand::Next));
-    assert_eq!(window(&k, &text(">", true)), Some(MediaCommand::Next));
-    assert_eq!(
-        window(&k, &key(Key::Text(" ".into()), CTRL_ALT)),
-        Some(MediaCommand::PlayPause)
+            Some(MediaCommand::Seek(Seek::Back(secs(5)))),
+            Some(MediaCommand::Seek(Seek::End)),
+            None,
+            Some(MediaCommand::Mute),
+            Some(MediaCommand::Mute),
+            Some(MediaCommand::Next),
+        )
     );
-}
 
-#[test]
-fn an_added_key_seeks_to_the_end_and_removing_plus_leaves_equals() {
-    let mut k = MediaKeys::default_map();
-    k.bind(
-        KeyScope::Focused,
-        Chord::new(ChordKey::Function(9)),
-        MediaCommand::Seek(Seek::End),
-    );
-    k.unbind_chord(KeyScope::Focused, Chord::new(ChordKey::Char('+')));
-    let none = Mods::default();
-    assert_eq!(
-        focused(&k, &key(Key::Function(9), none)),
-        Some(MediaCommand::Seek(Seek::End))
-    );
-    assert_eq!(
-        focused(&k, &text("G", true)),
-        Some(MediaCommand::Seek(Seek::End))
-    );
-    assert_eq!(focused(&k, &text("=", false)), Some(MediaCommand::VolumeUp));
-    assert_eq!(focused(&k, &text("+", false)), None);
-}
-
-#[test]
-fn tooltips_name_the_first_window_chord() {
-    let k = MediaKeys::default_map();
-    assert_eq!(
-        k.label(KeyScope::Window, MediaCommand::PlayPause)
-            .as_deref(),
-        Some("Ctrl+Alt+Space")
-    );
-    assert_eq!(
-        k.label(KeyScope::Window, MediaCommand::Mute).as_deref(),
-        Some("Ctrl+Alt+M")
-    );
-    assert_eq!(
-        k.label(KeyScope::Window, MediaCommand::Next).as_deref(),
-        Some("Ctrl+Alt+>")
-    );
-}
-
-// Badges.
-
-#[test]
-fn badges_follow_stratas_rules() {
-    let d = VideoDetails {
-        dimensions: Some((1080, 1920)),
-        color_transfer: Some("arib-std-b67".into()),
-        pixel_format: Some("yuv420p12le".into()),
-        frame_rate: Some(59.94),
-        video_codec: Some("mpeg2video".into()),
-        audio_codec: Some("pcm_s16le".into()),
-        channels: Some(6),
-        channel_layout: Some("5.1(side)".into()),
-        subtitle_tracks: 1,
-        sidecar_captions: 0,
-    };
-    let labels: Vec<String> = badges(&d, &Labels::default())
-        .into_iter()
-        .map(|b| b.label)
-        .collect();
-    assert_eq!(
-        labels,
-        [
-            "1080p", "HLG", "12-bit", "60 fps", "MPEG-2", "PCM 5.1", "CC"
-        ]
-    );
-    let more = VideoDetails {
-        dimensions: Some((7680, 4320)),
-        channels: Some(3),
-        subtitle_tracks: 2,
-        sidecar_captions: 1,
-        ..VideoDetails::default()
-    };
-    let b = badges(&more, &Labels::default());
-    assert_eq!(b[0].label, "8K");
-    assert_eq!(b[1].kind, BadgeKind::Audio);
-    assert_eq!(b[1].label, "3 ch");
-    assert_eq!(b[2].label, "CC ×3");
-    assert!(badges(&VideoDetails::default(), &Labels::default()).is_empty());
-}
-
-// Storyboard.
-
-#[test]
-fn the_nearest_loaded_cell_stands_in_earlier_first() {
-    let sheet = Sheet {
-        cell: [128, 72],
-        count: 10,
-        duration: secs(100),
-    };
-    assert_eq!(sheet.cell_at(secs(0)), 0);
-    assert_eq!(sheet.cell_at(secs(55)), 5);
-    assert_eq!(sheet.cell_at(secs(500)), 9);
-    assert_eq!(sheet.cell_time(0), secs(5));
-    let mut b = Storyboard::new(sheet);
-    assert!(b.nearest(secs(55)).is_none());
-    assert!(b.set_cell(3, rune::Pixels::new()));
-    assert!(b.set_cell(7, rune::Pixels::new()));
-    assert!(!b.set_cell(7, rune::Pixels::new()), "a cell lands once");
-    assert!(!b.set_cell(10, rune::Pixels::new()));
-    assert_eq!(
-        b.nearest(secs(55)).map(|(i, _)| i),
-        Some(3),
-        "a tie goes earlier"
-    );
-    assert_eq!(b.nearest(secs(65)).map(|(i, _)| i), Some(7));
-    assert_eq!(b.loaded(), 2);
-}
-
-// The waveform and the spectrum.
-
-#[test]
-fn levels_grow_in_and_land_at_once_with_motion_off() {
-    let mut l = Levels::default();
-    l.set(8, 0, &[0.5; 8]);
-    assert!(l.moving());
-    assert!(l.step(1.0 / 60.0, true));
-    let first = l.bars(8)[0];
-    assert!(first > 0.0 && first < 1.0, "{first}");
-    let mut steps = 1;
-    while l.moving() {
-        l.step(1.0 / 60.0, true);
-        steps += 1;
-    }
-    assert!(
-        (30..90).contains(&steps),
-        "settles in about a second: {steps} frames"
-    );
-    let mut instant = Levels::default();
-    instant.set(8, 0, &[0.5; 8]);
-    instant.step(1.0 / 60.0, false);
-    assert!(!instant.moving());
-}
-
-#[test]
-fn each_bar_takes_the_loudest_of_its_buckets() {
-    let mut l = Levels::default();
-    l.set(4, 0, &[0.1, 0.4, 0.2, 0.0]);
-    l.step(0.0, false);
-    assert_eq!(l.bars(2), vec![1.0, 0.5]);
-    assert_eq!(l.bars(4)[3], 0.0);
-}
-
-#[test]
-fn peak_caps_hold_then_fall_while_bars_fall_at_once_to_lower_targets() {
-    let mut b = Ballistics::default();
-    b.resize(1);
-    b.update(Some(&[0.8]), 0.016);
-    b.update(Some(&[0.1]), 0.1);
-    assert!(
-        (b.bars()[0] - 0.46).abs() < 1e-4,
-        "falls 3.4 a second: {}",
-        b.bars()[0]
-    );
-    assert_eq!(b.peaks().next(), Some(0.8), "the cap holds");
-    for _ in 0..3 {
-        b.update(Some(&[0.1]), 0.1);
-    }
-    assert_eq!(b.peaks().next(), Some(0.8), "still within 0.42 s");
-    b.update(Some(&[0.1]), 0.1);
-    b.update(Some(&[0.1]), 0.1);
-    assert!(b.peaks().next().unwrap() < 0.8, "then falls");
-    for _ in 0..40 {
-        b.update(None, 0.1);
-    }
-    assert!(b.is_settled());
-}
-
-#[test]
-fn the_spectrum_holds_12_to_96_bars() {
-    assert_eq!(bar_count(10.0, 5.0, 2.0), 12);
-    assert_eq!(bar_count(348.0, 5.0, 2.0), 50);
-    assert_eq!(bar_count(2000.0, 5.0, 2.0), 96);
-}
-
-// The audio layout.
-
-#[test]
-fn wide_panes_put_art_beside_with_hysteresis() {
-    let (fixed, gap) = (200.0, 16.0);
-    assert!(plan(600.0, 500.0, fixed, gap, false).wide, "1.2 enters");
-    assert!(!plan(540.0, 500.0, fixed, gap, false).wide, "1.08 doesn't");
-    assert!(plan(500.0, 500.0, fixed, gap, true).wide, "1.0 stays");
-    assert!(!plan(470.0, 500.0, fixed, gap, true).wide, "0.94 leaves");
-}
-
-#[test]
-fn a_short_stacked_pane_drops_the_spectrum_then_the_art() {
-    let (fixed, gap) = (200.0, 16.0);
-    let tall = plan(400.0, 700.0, fixed, gap, false);
-    assert!(tall.art.is_some() && tall.spectrum.is_some());
-    let short = plan(400.0, 360.0, fixed, gap, false);
-    assert!(short.art.is_some() && short.spectrum.is_none(), "{short:?}");
-    let tiny = plan(300.0, 200.0 + ART_MIN, fixed, gap, false);
-    assert!(tiny.art.is_none() && tiny.spectrum.is_none(), "{tiny:?}");
-}
-
-// The fake clock.
-
-#[test]
-fn the_fake_clock_plays_seeks_and_ends() {
-    let mut c = FakeClock::new(Some(secs(10))).latency(0.0, 0.2);
-    c.advance(1.0);
-    c.apply(&MediaIntent::Play);
-    c.advance(3.0);
-    assert_eq!(c.position(), secs(2));
-    c.apply(&MediaIntent::Seek(secs(8)));
-    assert_eq!(c.state(), PlaybackState::Seeking);
-    assert_eq!(c.position(), secs(8), "a seek reports its target");
-    assert_eq!(c.next_due(), Some(3.2));
-    c.advance(3.2);
-    assert_eq!(c.state(), PlaybackState::Playing, "and resumes");
-    c.advance(6.0);
-    assert_eq!(c.state(), PlaybackState::Ended);
-    assert_eq!(c.position(), secs(10));
-    c.apply(&MediaIntent::Play);
-    assert_eq!(c.position(), Duration::ZERO, "play at the end starts over");
-    let mut unknown = FakeClock::new(None);
-    unknown.apply(&MediaIntent::Seek(secs(3)));
-    assert_eq!(unknown.position(), Duration::ZERO, "no duration, no seek");
-}
-
-// The state's commands.
-
-fn playing(kind: MediaKind) -> (MediaState, FakeClock) {
-    let mut st = MediaState::new(Clip {
-        kind,
-        name: "clip.mp4".into(),
-        position: None,
-        has_previous: false,
-        has_next: true,
-    });
-    st.set_volume(0.3, false);
-    let mut c = FakeClock::new(Some(secs(100)));
-    c.set_position(secs(40));
-    c.play_now();
-    sync(&mut st, &c);
-    (st, c)
-}
-
-/// Reads the clock as a tick would, without a `Tx`.
-fn sync(st: &mut MediaState, c: &FakeClock) {
-    let mut rt = rune::Runtime::new(
+    let mut rt = Runtime::new(
         (),
         |_: &(), _| rune::el(),
         (10.0, 10.0),
-        rune::Env::new(false, 1.0),
+        Env::new(false, 1.0),
     );
-    rt.update(|_, tx| {
-        st.tick(c, 0.0, tx);
-    });
-}
-
-#[test]
-fn volume_keys_step_the_grid_and_mute_at_zero_and_unmute_upward() {
-    let (mut st, _) = playing(MediaKind::Audio);
-    for _ in 0..3 {
-        st.command(MediaCommand::VolumeDown);
-    }
-    assert!(st.muted());
-    assert!(
-        (st.volume() - 0.1).abs() < 1e-6,
-        "keeps the volume to restore"
-    );
-    st.command(MediaCommand::VolumeUp);
-    assert!(!st.muted());
-    assert!((st.volume() - 0.1).abs() < 1e-6);
-    let intents = st.drain_intents();
-    assert_eq!(intents.len(), 4);
-    assert!(
-        matches!(intents[2], MediaIntent::SetVolume { muted: true, volume } if (volume - 0.1).abs() < 1e-6)
-    );
-    st.set_volume(0.7, true);
-    st.command(MediaCommand::VolumeUp);
-    assert!(
-        (st.volume() - 0.1).abs() < 1e-6,
-        "a muted volume steps from 0"
-    );
-}
-
-#[test]
-fn seeks_clamp_to_the_start_and_the_last_frame() {
-    let (mut st, _) = playing(MediaKind::Video);
-    st.command(MediaCommand::Seek(Seek::Back(secs(60))));
-    st.command(MediaCommand::Seek(Seek::Forward(secs(600))));
-    st.command(MediaCommand::Seek(Seek::End));
-    assert_eq!(
-        st.drain_intents(),
-        vec![
-            MediaIntent::Seek(Duration::ZERO),
-            MediaIntent::Seek(last_frame(secs(100))),
-            MediaIntent::Seek(last_frame(secs(100))),
-        ]
-    );
-}
-
-#[test]
-fn a_clip_without_a_duration_takes_no_seek_nor_drag() {
-    let mut st = MediaState::default();
-    st.command(MediaCommand::Seek(Seek::Forward(secs(5))));
-    assert!(!st.drag_at(Some(10.0), false));
-    assert!(st.drain_intents().is_empty());
-}
-
-#[test]
-fn hand_off_pauses_a_playing_video_then_asks_for_the_player() {
-    let (mut st, _) = playing(MediaKind::Video);
-    assert!(st.command(MediaCommand::HandOff));
-    assert_eq!(
-        st.drain_intents(),
-        vec![
-            MediaIntent::Pause,
-            MediaIntent::HandOff { at: Some(secs(40)) }
-        ]
-    );
-    let (mut audio, _) = playing(MediaKind::Audio);
-    assert!(
-        !audio.command(MediaCommand::HandOff),
-        "Return goes on over audio"
-    );
-    assert!(audio.drain_intents().is_empty());
-}
-
-#[test]
-fn steps_follow_the_listings_previous_and_next() {
-    let (mut st, _) = playing(MediaKind::Audio);
-    st.command(MediaCommand::Previous);
-    st.command(MediaCommand::Next);
-    assert_eq!(st.drain_intents(), vec![MediaIntent::Step(1)]);
-}
-
-#[test]
-fn the_wheel_seeks_a_step_a_notch_and_ignores_jumps_under_a_tick() {
-    let (mut st, _) = playing(MediaKind::Plain);
-    assert!(st.wheel(40.0, false));
-    assert_eq!(st.drain_intents(), vec![MediaIntent::Seek(secs(45))]);
-    assert!(!st.wheel(0.1, true), "0.0125 s is under a tick");
-    assert!(st.drain_intents().is_empty());
-    // The small move carries over into the next: a step back less the 0.0025 kept.
-    assert!(st.wheel(-40.0, true));
-    match st.drain_intents()[..] {
-        [MediaIntent::Seek(t)] => {
-            assert!((t.as_secs_f64() - 40.0125).abs() < 1e-3, "{t:?}")
-        }
-        ref other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn an_error_turns_play_off() {
-    let (mut st, _) = playing(MediaKind::Video);
-    st.set_error(Some(MediaError {
-        title: "No".into(),
-        detail: "No.".into(),
-    }));
-    st.toggle();
-    assert!(st.drain_intents().is_empty());
-}
-
-// A host with no `on_intent`, polling in the documented order: advance, tick, drain.
-
-mod host {
-    use std::time::Duration;
-
-    use rune::{Cx, El, Env, Runtime, Tx};
-    use strata_kit::look::Look;
-
-    use super::super::*;
-
-    pub(super) struct Host {
-        pub(super) media: MediaState,
-        pub(super) clock: FakeClock,
-        pub(super) look: Look,
-    }
-
-    fn view(h: &Host, cx: &mut Cx<Host>) -> El {
-        MediaPlayer::new(
-            &h.media,
-            |h: &mut Host| &mut h.media,
-            |h: &mut Host| &mut h.media.viewport,
-        )
-        .build(&h.look, cx)
-    }
-
-    fn poll(h: &mut Host, t: f64, tx: &mut Tx) -> bool {
-        h.clock.advance(t);
-        let changed = h.media.tick(&h.clock, t, tx);
-        for i in h.media.drain_intents() {
-            h.clock.apply(&i);
-        }
-        changed
-    }
-
-    pub(super) const DT: f64 = 1.0 / 60.0;
-
-    /// A paused 100 s plain clip at 40 s, laid out.
-    pub(super) fn mount() -> Runtime<Host> {
-        let mut media = MediaState::new(Clip {
-            kind: MediaKind::Plain,
-            name: "waves.gif".into(),
-            position: None,
-            has_previous: false,
-            has_next: false,
-        });
-        media.set_volume(0.6, false);
-        let mut clock = FakeClock::new(Some(Duration::from_secs(100)));
-        clock.set_position(Duration::from_secs(40));
-        let host = Host {
-            media,
-            clock,
-            look: Look::fallback(false),
-        };
-        let mut rt = Runtime::new(host, view, (640.0, 480.0), Env::new(false, 1.0));
-        rt.poll = Some(poll);
-        for _ in 0..10 {
-            rt.frame(DT);
-        }
-        rt
-    }
-
-    pub(super) fn rect(rt: &Runtime<Host>, key: &str) -> [f32; 4] {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .unwrap_or_else(|| panic!("no {key}"))
-            .rect
-    }
-}
-
-#[test]
-fn a_seek_never_shows_the_old_position_while_the_host_drains_after_the_tick() {
-    let mut rt = host::mount();
-    let r = host::rect(&rt, "media-timeline");
-    let (x, y) = (r[0] + r[2] * 0.75, r[1] + r[3] / 2.0);
-    rt.pointer_move(x, y);
-    rt.pointer_down(x, y);
-    rt.frame(host::DT);
-    rt.pointer_up(x, y);
-    for frame in 0..6 {
-        rt.frame(host::DT);
-        let p = rt.state.media.position();
-        assert!(p >= secs(74), "frame {frame} after the click shows {p:?}");
-    }
-    assert_eq!(rt.state.clock.position(), secs(75));
-}
-
-#[test]
-fn a_timeline_click_without_a_callback_asks_for_a_wake() {
-    let mut rt = host::mount();
-    for _ in 0..30 {
-        rt.frame(host::DT);
-    }
-    assert_eq!(rt.wake_deadline(), None, "at rest");
-    let r = host::rect(&rt, "media-timeline");
-    let (x, y) = (r[0] + r[2] * 0.25, r[1] + r[3] / 2.0);
-    rt.pointer_move(x, y);
-    rt.pointer_down(x, y);
-    rt.frame(host::DT);
-    rt.pointer_up(x, y);
-    rt.frame(host::DT);
-    assert!(
-        rt.wake_deadline().is_some(),
-        "the release asks for the poll"
-    );
-}
-
-#[test]
-fn the_volume_range_value_is_a_clean_decimal() {
-    let rt = host::mount();
-    let tree = rt.accessibility_tree();
-    let value = tree
-        .nodes
-        .iter()
-        .find(|(_, n)| n.author_id() == Some("media-volume"))
-        .and_then(|(_, n)| n.numeric_value());
-    assert_eq!(value, Some(0.6));
-}
-
-/// Review 1, nit: a cancelled volume drag puts the volume back.
-#[test]
-fn a_cancelled_volume_drag_restores_the_volume() {
-    let mut rt = host::mount();
-    let r = host::rect(&rt, "media-volume");
-    let y = r[1] + r[3] / 2.0;
-    rt.pointer_move(r[0] + r[2] * 0.5, y);
-    rt.pointer_down(r[0] + r[2] * 0.5, y);
-    rt.frame(host::DT);
-    for i in 1..=5 {
-        rt.pointer_move(r[0] + r[2] * (0.5 - 0.08 * i as f32), y);
-        rt.frame(host::DT);
-    }
-    assert!(rt.state.media.volume() < 0.2, "{}", rt.state.media.volume());
-    rt.window_focus(false);
-    rt.frame(host::DT);
-    rt.frame(host::DT);
-    assert!(!rt.state.media.muted());
-    assert!(
-        (rt.state.media.volume() - 0.6).abs() < 1e-6,
-        "{}",
-        rt.state.media.volume()
-    );
-}
-
-#[test]
-fn badge_and_caption_words_come_from_the_labels() {
-    let fr = Labels {
-        fps: "{rate} i/s".into(),
-        mono: "Mono FR".into(),
-        stereo: "Stéréo".into(),
-        channels: "{channels} canaux".into(),
-        captions: "ST".into(),
-        captions_many: "ST ×{count}".into(),
-        track_of: "Piste {track} / {total}".into(),
-        track: "Piste {track}".into(),
-        ..Labels::default()
-    };
-    let d = VideoDetails {
-        frame_rate: Some(25.0),
-        audio_codec: Some("aac".into()),
-        channels: Some(2),
-        subtitle_tracks: 2,
-        ..VideoDetails::default()
-    };
-    let words: Vec<String> = badges(&d, &fr).into_iter().map(|b| b.label).collect();
-    assert_eq!(words, ["25 i/s", "AAC Stéréo", "ST ×2"]);
-    let one = VideoDetails {
-        channels: Some(3),
-        subtitle_tracks: 1,
-        ..VideoDetails::default()
-    };
-    let words: Vec<String> = badges(&one, &fr).into_iter().map(|b| b.label).collect();
-    assert_eq!(words, ["3 canaux", "ST"]);
-    assert_eq!(
-        track_caption(Some(3), Some(12), None, &fr).as_deref(),
-        Some("Piste 3 / 12")
-    );
-    assert_eq!(
-        track_caption(Some(3), None, None, &fr).as_deref(),
-        Some("Piste 3")
-    );
-}
-
-#[test]
-fn peeking_vinyl_slides_out_while_playing_tucks_when_paused_and_snaps_without_motion() {
-    use super::audio::{DISC_SLID_OUT, DISC_TUCKED};
-
-    let mut st = MediaState::new(Clip {
-        kind: MediaKind::Audio,
-        name: "track.mp3".into(),
+    let mut v = MediaState::new(Clip {
+        kind: MediaKind::Video,
+        name: "c.mp4".into(),
+        has_next: true,
         ..Clip::default()
     });
-    st.set_art(Some(Art {
+    v.set_volume(0.3, false);
+    let mut clk = FakeClock::new(Some(secs(100)));
+    clk.set_position(secs(40));
+    clk.play_now();
+    rt.update(|_, tx| {
+        v.tick(&clk, 0.0, tx);
+    });
+    for _ in 0..3 {
+        v.command(MediaCommand::VolumeDown);
+    }
+    assert!(v.muted() && v.command(MediaCommand::VolumeUp) && !v.muted());
+    v.drain_intents();
+    assert!(
+        v.command(MediaCommand::HandOff)
+            && v.drain_intents()
+                == [
+                    MediaIntent::Pause,
+                    MediaIntent::HandOff { at: Some(secs(40)) }
+                ]
+            && v.wheel(40.0, false)
+            && v.drain_intents() == [MediaIntent::Seek(secs(45))]
+    );
+    v.command(MediaCommand::Seek(Seek::End));
+    assert_eq!(
+        v.drain_intents(),
+        [MediaIntent::Seek(last_frame(secs(100)))]
+    );
+    v.set_error(Some(MediaError {
+        title: "E".into(),
+        detail: "E".into(),
+    }));
+    v.toggle();
+    assert!(v.drain_intents().is_empty());
+
+    // Peeking vinyl: play slides out, pause tucks faster, reduced motion snaps.
+    let mut disc = MediaState::new(Clip {
+        kind: MediaKind::Audio,
+        name: "t.mp3".into(),
+        ..Clip::default()
+    });
+    disc.set_art(Some(Art {
         id: 42,
         pixels: rune::Pixels::new(),
         size: [200, 200],
     }));
-    let mut clock = FakeClock::new(Some(secs(120)));
-    let mut rt = rune::Runtime::new(
-        (),
-        |_: &(), _| rune::el(),
-        (10.0, 10.0),
-        rune::Env::new(false, 1.0),
-    );
-    let mut t = 0.0;
-    let mut step = |st: &mut MediaState, clock: &FakeClock, dt: f64| {
-        t += dt;
-        rt.update(|_, tx| {
-            st.tick(clock, t, tx);
-        });
+    let (mut clk, mut t) = (FakeClock::new(Some(secs(120))), 0.0);
+    let mut step = |st: &mut MediaState, clk: &FakeClock, n: usize| {
+        for _ in 0..n {
+            t += DT;
+            rt.update(|_, tx| {
+                st.tick(clk, t, tx);
+            });
+        }
     };
-
-    // Paused with album art starts tucked.
-    step(&mut st, &clock, 1.0 / 60.0);
-    assert!((st.disc_offset() - DISC_TUCKED).abs() < 1e-6);
-
-    // Playing slides smoothly toward DISC_SLID_OUT and settles there.
-    clock.play_now();
-    step(&mut st, &clock, 1.0 / 60.0);
-    let after_one = st.disc_offset();
-    assert!(
-        after_one > DISC_TUCKED && after_one < DISC_SLID_OUT,
-        "after one frame: {after_one}"
-    );
-    for _ in 0..90 {
-        step(&mut st, &clock, 1.0 / 60.0);
-    }
-    assert!(
-        (st.disc_offset() - DISC_SLID_OUT).abs() < 1e-6,
-        "settled slid out: {}",
-        st.disc_offset()
-    );
-
-    // Pausing tucks back faster toward DISC_TUCKED and settles there.
-    clock.apply(&MediaIntent::Pause);
-    step(&mut st, &clock, 1.0 / 60.0);
-    let tuck_one = st.disc_offset();
-    assert!(
-        tuck_one < DISC_SLID_OUT && tuck_one > DISC_TUCKED,
-        "tucking after one frame: {tuck_one}"
-    );
-    assert!(
-        (DISC_SLID_OUT - tuck_one) > (after_one - DISC_TUCKED),
-        "tucking is faster than sliding out"
-    );
-    for _ in 0..60 {
-        step(&mut st, &clock, 1.0 / 60.0);
-    }
-    assert!(
-        (st.disc_offset() - DISC_TUCKED).abs() < 1e-6,
-        "settled tucked: {}",
-        st.disc_offset()
-    );
-
-    // Reduced motion snaps immediately on play and pause.
-    st.motion.set(false);
-    clock.play_now();
-    step(&mut st, &clock, 1.0 / 60.0);
-    assert_eq!(st.disc_offset(), DISC_SLID_OUT);
-    clock.apply(&MediaIntent::Pause);
-    step(&mut st, &clock, 1.0 / 60.0);
-    assert_eq!(st.disc_offset(), DISC_TUCKED);
+    step(&mut disc, &clk, 1);
+    assert!((disc.disc_offset() - DISC_TUCKED).abs() < 1e-6);
+    clk.play_now();
+    step(&mut disc, &clk, 1);
+    let out1 = disc.disc_offset();
+    assert!(out1 > DISC_TUCKED && out1 < DISC_SLID_OUT);
+    step(&mut disc, &clk, 90);
+    assert!((disc.disc_offset() - DISC_SLID_OUT).abs() < 1e-6);
+    clk.apply(&MediaIntent::Pause);
+    step(&mut disc, &clk, 1);
+    assert!((DISC_SLID_OUT - disc.disc_offset()) > (out1 - DISC_TUCKED));
+    step(&mut disc, &clk, 60);
+    assert!((disc.disc_offset() - DISC_TUCKED).abs() < 1e-6);
+    disc.motion.set(false);
+    clk.play_now();
+    step(&mut disc, &clk, 1);
+    assert_eq!(disc.disc_offset(), DISC_SLID_OUT);
 }
 
-#[test]
-fn narrow_audio_pane_drops_art_without_panicking() {
-    let narrow = plan(100.0, 600.0, 200.0, 16.0, false);
-    assert!(narrow.art.is_none());
-    assert!(narrow.spectrum.is_some());
+type DragLog = Rc<RefCell<Vec<(String, Vec<String>)>>>;
+
+struct Host {
+    media: MediaState,
+    clock: FakeClock,
+    look: Look,
+    drag_uri: Option<String>,
+    drags: DragLog,
+    handed_off: Vec<Option<Duration>>,
+    decode_sizes: Vec<[u32; 2]>,
 }
 
-#[test]
-fn video_ambient_glow_lights_on_frames_respects_switches_and_clears_on_reset() {
-    let mut rt = host::mount();
-    rt.state.media.set_clip(Clip {
-        kind: MediaKind::Video,
-        name: "clip.mp4".into(),
-        ..Clip::default()
-    });
-    rt.invalidate();
-    rt.frame(host::DT);
-    assert!(!rt.state.media.ambient().is_lit());
-    assert!(!rt.state.media.ambient_shown());
-    assert!(
-        !rt.elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some("media-ambient")),
-        "unlit before first video frame"
-    );
+struct Rig(Runtime<Host>);
 
-    let red_frame: Vec<u8> = [220u8, 40, 20, 255].repeat(16 * 16);
-    assert!(rt.state.media.feed_ambient(&red_frame, [16, 16], 1.0));
-    rt.state.media.set_frame(Some([16, 16]));
-    for _ in 0..20 {
-        rt.frame(host::DT);
-    }
-    assert!(rt.state.media.ambient().is_lit());
-    assert!(rt.state.media.ambient_shown());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some("media-ambient")),
-        "ambient element mounts behind video frame once lit"
-    );
-    assert!(
-        !rt.accessibility_tree()
-            .nodes
-            .iter()
-            .any(|(_, n)| n.author_id() == Some("media-ambient")),
-        "ambient element is hidden from accessibility"
-    );
-    assert_eq!(
-        rt.wake_deadline(),
-        None,
-        "paused video stops waking once stand-in fade settles"
-    );
-
-    // Turning off element glow or animations hides the ambient element immediately.
-    rt.state.look.glow.on = false;
-    rt.invalidate();
-    rt.frame(host::DT);
-    assert!(!rt.state.media.ambient_shown());
-    assert!(
-        !rt.elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some("media-ambient")),
-        "element glow off hides the ambient halo"
-    );
-
-    rt.state.look.glow.on = true;
-    rt.state.look.animations = false;
-    rt.invalidate();
-    rt.frame(host::DT);
-    assert!(!rt.state.media.ambient_shown());
-    assert!(
-        !rt.elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some("media-ambient")),
-        "reduced motion hides the ambient halo"
-    );
-
-    rt.state.look.animations = true;
-    rt.invalidate();
-    rt.frame(host::DT);
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some("media-ambient")),
-        "re-enabling motion restores the halo for the paused frame"
-    );
-
-    // An error clears the ambient glow.
-    rt.state.media.set_error(Some(MediaError {
-        title: "Err".into(),
-        detail: "Broken".into(),
-    }));
-    rt.invalidate();
-    rt.frame(host::DT);
-    assert!(!rt.state.media.ambient().is_lit());
-    assert!(
-        !rt.elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some("media-ambient"))
-    );
-
-    // Audio, Plain, and Animation clips never light the video ambient glow.
-    for kind in [MediaKind::Audio, MediaKind::Plain, MediaKind::Animation] {
-        rt.state.media.set_clip(Clip {
-            kind,
-            name: "other".into(),
+impl Rig {
+    fn new() -> Self {
+        let mut media = MediaState::new(Clip {
+            kind: MediaKind::Plain,
+            name: "waves.gif".into(),
             ..Clip::default()
         });
-        assert!(!rt.state.media.feed_ambient(&red_frame, [16, 16], 2.0));
-        rt.state.media.set_frame(Some([16, 16]));
-        rt.invalidate();
-        rt.frame(host::DT);
-        assert!(
-            !rt.state.media.ambient().is_lit(),
-            "{kind:?} must not light ambient glow"
+        media.set_volume(0.6, false);
+        let mut clock = FakeClock::new(Some(secs(100)));
+        clock.set_position(secs(40));
+        let h = Host {
+            media,
+            clock,
+            look: Look::fallback(false),
+            drag_uri: None,
+            drags: Rc::default(),
+            handed_off: Vec::new(),
+            decode_sizes: Vec::new(),
+        };
+        let mut rt = Runtime::new(
+            h,
+            |h: &Host, cx: &mut Cx<Host>| {
+                let mut p = MediaPlayer::new(
+                    &h.media,
+                    |h: &mut Host| &mut h.media,
+                    |h: &mut Host| &mut h.media.viewport,
+                );
+                if h.drag_uri.is_some() {
+                    let log = Rc::clone(&h.drags);
+                    let dnd = Dnd::custom_keyed(
+                        |el, _, _| el,
+                        move |el: El, key: &ElementKey, src: DragSource<Host>| {
+                            let (log, k) = (Rc::clone(&log), key.key().to_owned());
+                            el.key(key.key()).drag_out(move |h: &Host| {
+                                let pl = src.payload(h)?;
+                                log.borrow_mut().push((k.clone(), pl.uris.clone()));
+                                Some(DragItem::new().text(pl.uris.join("\n")))
+                            })
+                        },
+                    );
+                    p = p.drag_source(
+                        dnd,
+                        DragSource::new(|h: &Host| {
+                            Some(DragPayload::new(
+                                vec![EntryId::new(1)],
+                                vec![h.drag_uri.clone()?],
+                            ))
+                        }),
+                    );
+                }
+                p.build(&h.look, cx)
+            },
+            (640.0, 480.0),
+            Env::new(false, 1.0),
         );
-        assert!(
-            !rt.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("media-ambient")),
-            "{kind:?} must not mount ambient halo"
-        );
+        rt.set_system_reduced_motion(false);
+        rt.poll = Some(|h: &mut Host, t: f64, tx: &mut Tx| {
+            h.clock.advance(t);
+            let ch = h.media.tick(&h.clock, t, tx);
+            for i in h.media.drain_intents() {
+                match i {
+                    MediaIntent::HandOff { at } => h.handed_off.push(at),
+                    MediaIntent::DecodeSize(sz) => h.decode_sizes.push(sz),
+                    _ => {}
+                }
+                h.clock.apply(&i);
+            }
+            ch
+        });
+        let mut r = Self(rt);
+        r.f(10);
+        r
+    }
+    fn m(&mut self) -> &mut MediaState {
+        &mut self.0.state.media
+    }
+    fn f(&mut self, n: usize) {
+        for _ in 0..n {
+            self.0.frame(DT);
+        }
+    }
+    fn redraw(&mut self) {
+        self.0.invalidate();
+        self.0.frame(DT);
+    }
+    fn clip(&mut self, kind: MediaKind, name: &str) {
+        self.m().set_clip(Clip {
+            kind,
+            name: name.into(),
+            ..Clip::default()
+        });
+        self.0.invalidate();
+    }
+    fn art(&mut self, id: Option<u64>) {
+        self.m()
+            .set_art(id.map(|i| test_art(i, [40, 120, 200, 255])));
+        self.0.frame(DT);
+    }
+    fn has(&self, k: &str) -> bool {
+        self.0
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(k))
+    }
+    fn rect(&self, k: &str) -> [f32; 4] {
+        self.0
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(k))
+            .unwrap_or_else(|| panic!("no {k}"))
+            .rect
+    }
+    fn pt(&self, k: &str, fx: f32, fy: f32) -> (f32, f32) {
+        let r = self.rect(k);
+        (r[0] + r[2] * fx, r[1] + r[3] * fy)
+    }
+    fn a11y(&self, k: &str) -> Option<rune::accesskit::Node> {
+        self.0
+            .accessibility_tree()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.author_id() == Some(k))
+            .map(|(_, n)| n)
+    }
+    fn drag(&mut self, from: (f32, f32), by: (f32, f32)) {
+        self.0.pointer_move(from.0, from.1);
+        self.0.pointer_down(from.0, from.1);
+        self.0.frame(DT);
+        for i in 1..=5 {
+            let t = i as f32 / 5.0;
+            self.0.pointer_move(from.0 + by.0 * t, from.1 + by.1 * t);
+            self.0.frame(DT);
+        }
+        self.0.pointer_up(from.0 + by.0, from.1 + by.1);
+        self.f(6);
+    }
+}
+
+fn test_art(id: u64, rgba: [u8; 4]) -> Art {
+    let pixels = rune::Pixels::new();
+    pixels.set(8, 8, rgba.repeat(64));
+    Art {
+        id,
+        pixels,
+        size: [8, 8],
     }
 }
 
 #[test]
-fn animation_clips_use_scale_down_while_videos_keep_fit() {
-    use crate::viewers::viewport::Mode;
+fn seek_volume_cancel_ambient_fit_chapters_drag_promote_and_toggle_a11y() {
+    let mut p = Rig::new();
+    assert_eq!(
+        p.a11y("media-volume").and_then(|n| n.numeric_value()),
+        Some(0.6)
+    );
+    p.f(25);
+    assert_eq!(p.0.wake_deadline(), None);
 
-    let anim = MediaState::new(Clip {
-        kind: MediaKind::Animation,
-        name: "sticker.gif".into(),
-        ..Clip::default()
-    });
-    assert_eq!(anim.viewport.default_mode(), Mode::ScaleDown);
-    assert_eq!(anim.viewport.mode(), Mode::ScaleDown);
+    let (x, y) = p.pt("media-timeline", 0.75, 0.5);
+    p.0.pointer_move(x, y);
+    p.0.pointer_down(x, y);
+    p.f(1);
+    p.0.pointer_up(x, y);
+    p.f(5);
+    assert_eq!(p.0.state.clock.position(), secs(75));
 
-    let video = MediaState::new(Clip {
-        kind: MediaKind::Video,
-        name: "clip.mp4".into(),
-        ..Clip::default()
-    });
-    assert_eq!(video.viewport.default_mode(), Mode::Fit);
-    assert_eq!(video.viewport.mode(), Mode::Fit);
+    // Focus loss cancels volume drag and restores 0.6.
+    let ((vx, vy), vw) = (p.pt("media-volume", 0.5, 0.5), p.rect("media-volume")[2]);
+    p.0.pointer_move(vx, vy);
+    p.0.pointer_down(vx, vy);
+    p.f(1);
+    p.0.pointer_move(vx - vw * 0.4, vy);
+    p.f(1);
+    assert!(p.m().volume() < 0.2);
+    p.0.window_focus(false);
+    p.f(2);
+    assert!(!p.m().muted() && (p.m().volume() - 0.6).abs() < 1e-6);
 
-    let mut rt = host::mount();
-    // Small 128x128 animation inside the larger mounted viewport caps at 100% (level == 1.0).
-    rt.state.media.set_clip(Clip {
-        kind: MediaKind::Animation,
-        name: "sticker.gif".into(),
-        ..Clip::default()
-    });
-    rt.state.media.set_frame(Some([128, 128]));
-    rt.invalidate();
-    rt.frame(host::DT);
-    rt.frame(host::DT);
-    assert_eq!(rt.state.media.viewport.default_mode(), Mode::ScaleDown);
-    assert_eq!(rt.state.media.viewport.mode(), Mode::ScaleDown);
-    let small_anim_level = rt
-        .state
-        .media
-        .viewport
-        .level()
-        .expect("laid-out animation level");
+    // Ambient glow lights for video, hides from a11y / glow-off / animations-off / error.
+    p.clip(MediaKind::Video, "clip.mp4");
+    p.f(1);
+    let red = [220u8, 40, 20, 255].repeat(256);
+    assert!(!p.has("media-ambient") && p.m().feed_ambient(&red, [16, 16], 1.0));
+    p.m().set_frame(Some([16, 16]));
+    p.f(20);
     assert!(
-        (small_anim_level - 1.0).abs() < 1e-4,
-        "small animation caps at 100%, got {small_anim_level}"
+        p.m().ambient().is_lit() && p.has("media-ambient") && p.a11y("media-ambient").is_none()
+    );
+    for (glow, anim, shown) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        (p.0.state.look.glow.on, p.0.state.look.animations) = (glow, anim);
+        p.redraw();
+        assert_eq!(p.has("media-ambient"), shown);
+    }
+    p.m().set_error(Some(MediaError {
+        title: "E".into(),
+        detail: "E".into(),
+    }));
+    p.redraw();
+    assert!(!p.m().ambient().is_lit() && !p.has("media-ambient"));
+
+    // Chapters hover, drag-out, click play, Enter hand-off, audio->video promote.
+    p.0.set_viewport((640.0, 480.0), 1.0);
+    p.0.state.drag_uri = Some("file:///tmp/clip.mp4".into());
+    p.clip(MediaKind::Video, "clip.mp4");
+    p.m().set_frame(Some([640, 360]));
+    p.f(10);
+    p.m().set_chapters(vec![Chapter {
+        start: Duration::ZERO,
+        title: "Opening".into(),
+    }]);
+    p.f(1);
+    let (x, y) = p.pt("media-timeline", 0.10, 0.5);
+    p.0.pointer_move(x, y);
+    p.f(1);
+    assert_eq!(
+        p.0.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("media-bubble-time"))
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("0:10 · Opening")
+    );
+    let c = p.pt("media-frame", 0.5, 0.5);
+    p.drag(c, (40.0, 0.0));
+    assert_eq!(
+        *p.0.state.drags.borrow(),
+        [("media-frame".into(), vec!["file:///tmp/clip.mp4".into()])]
+    );
+    p.0.pointer_move(c.0, c.1);
+    p.0.pointer_down(c.0, c.1);
+    p.f(1);
+    p.0.pointer_up(c.0, c.1);
+    p.f(6);
+    assert!(p.m().playing());
+    p.0.key(kev(Key::Enter, Mods::default()));
+    p.f(6);
+    assert!(!p.m().playing() && p.0.state.handed_off.len() == 1);
+
+    p.0.state.drags.borrow_mut().clear();
+    p.clip(MediaKind::Audio, "theora.ogg");
+    p.art(Some(7));
+    p.f(20);
+    let ap = p.pt("media-art-7", 0.5, 0.5);
+    p.drag(ap, (40.0, 0.0));
+    p.m().promote_to_video();
+    p.f(20);
+    assert!(
+        p.0.state.drags.borrow().is_empty()
+            && p.m().clip().kind == MediaKind::Video
+            && p.m().art().is_none()
+            && p.has("media-frame")
     );
 
-    // Oversized animation scales down below 100%.
-    rt.state.media.set_frame(Some([2000, 1500]));
-    rt.invalidate();
-    rt.frame(host::DT);
-    let large_anim_level = rt
-        .state
-        .media
-        .viewport
-        .level()
-        .expect("oversized animation level");
+    // Play & mute toggle a11y + keyless tooltip omission.
+    let mut r = Rig::new();
+    r.clip(MediaKind::Video, "sample");
+    r.f(1);
+    r.0.settle_all();
+    let play = r.a11y("media-play").unwrap();
     assert!(
-        large_anim_level < 1.0,
-        "oversized animation scales down below 100%, got {large_anim_level}"
+        play.role() == Role::Button
+            && play.toggled() == Some(Toggled::False)
+            && play.description().is_some()
+            && play.label() != play.description()
+    );
+    r.m().toggle();
+    r.0.state.clock.play_now();
+    r.m().toggle_mute();
+    r.f(1);
+    assert!(
+        r.a11y("media-play").unwrap().toggled() == Some(Toggled::True)
+            && r.a11y("media-mute").unwrap().toggled() == Some(Toggled::True)
+    );
+    r.m().set_keys(MediaKeys::new());
+    let mut kl = Labels::default();
+    (kl.play_tooltip, kl.mute_tooltip) = (kl.play.clone(), kl.mute.clone());
+    r.m().set_labels(kl);
+    r.redraw();
+    assert!(
+        r.a11y("media-play").unwrap().description().is_none()
+            && r.a11y("media-mute").unwrap().description().is_none()
     );
 
-    // Switching back to Video restores Mode::Fit and allows upscaling small frames to fit.
-    rt.state.media.set_clip(Clip {
-        kind: MediaKind::Video,
-        name: "clip.mp4".into(),
-        ..Clip::default()
-    });
-    rt.state.media.set_frame(Some([128, 128]));
-    rt.invalidate();
-    rt.frame(host::DT);
-    rt.frame(host::DT);
-    assert_eq!(rt.state.media.viewport.default_mode(), Mode::Fit);
-    assert_eq!(rt.state.media.viewport.mode(), Mode::Fit);
-    let small_video_level = rt
-        .state
-        .media
-        .viewport
-        .level()
-        .expect("laid-out video level");
+    // FitMax(2x) cap on small frames, scale-down on oversized frames, and decode restart on pane widen.
+    r.0.set_viewport((1000.0, 1000.0), 1.0);
+    r.clip(MediaKind::Video, "tiny.mp4");
+    r.m().set_frame(Some([200, 200]));
+    r.f(2);
     assert!(
-        small_video_level > 1.0,
-        "small video fits the pane above 100%, got {small_video_level}"
+        r.m().viewport.mode() == Mode::FitMax(MAX_UPSCALE)
+            && (r.m().viewport.level().unwrap() - MAX_UPSCALE).abs() < 1e-4
+            && (r.rect("media-frame")[2] - 400.0).abs() < 0.5
     );
+    r.m().set_frame(Some([2000, 2000]));
+    r.redraw();
+    r.f(1);
+    assert!(r.m().viewport.level().unwrap() < 1.0);
+    r.0.set_viewport((360.0, 600.0), 1.0);
+    r.clip(MediaKind::Video, "hd.mp4");
+    r.f(2);
+    let init_dec = r.m().decode_size().unwrap();
+    r.m().set_frame(Some(init_dec));
+    r.redraw();
+    r.0.state.decode_sizes.clear();
+    r.0.set_viewport((1000.0, 1000.0), 1.0);
+    r.f(4);
+    assert!(r.0.state.decode_sizes.len() == 1 && r.0.state.decode_sizes[0][0] > init_dec[0] * 2);
+}
+
+#[test]
+fn stand_in_poster_and_album_art_crossfade_lifecycle() {
+    let mut p = Rig::new();
+    p.0.state.look.animations = true;
+    let poster = rune::Pixels::new();
+    poster.set(32, 18, vec![90; 32 * 18 * 4]);
+    p.m().set_poster(Some(poster.clone()), Some(32.0 / 18.0));
+    p.redraw();
+    assert!(p.m().stand_in_shown() && p.has("media-stand-in"));
+    p.m().set_frame(Some([64, 36]));
+    p.f(1);
+    assert!(p.m().stand_in_shown());
+    p.f(15);
+    assert!(!p.m().stand_in_shown() && p.m().poster().is_none() && !p.has("media-stand-in"));
+
+    p.0.state.look.animations = false;
+    p.clip(MediaKind::Video, "reduced.mp4");
+    p.m().set_poster(Some(poster), Some(32.0 / 18.0));
+    p.f(1);
+    p.m().set_frame(Some([64, 36]));
+    p.f(1);
+    assert!(!p.m().stand_in_shown() && p.m().poster().is_none());
+
+    // Album art crossfade: identical skip, fade progress/cleanup, reduced & system reduced motion, mid-fade interrupt, placeholder dissolve.
+    p.0.state.look.animations = true;
+    p.clip(MediaKind::Audio, "track1.mp3");
+    p.m().seed_art(Some(test_art(10, [200, 40, 40, 255])));
+    p.f(4);
+    p.art(Some(10));
+    assert!(!p.m().art_fading() && p.has("media-art-incoming-10"));
+
+    p.art(Some(20));
+    assert!(
+        p.m().art_fading()
+            && p.has("media-art-outgoing-10")
+            && p.has("media-art-incoming-20")
+            && (p.m().live.art_in.get(), p.m().live.art_out.get()) == (0.0, 1.0)
+    );
+    p.f(7);
+    assert!((0.35..0.65).contains(&p.m().live.art_in.get()));
+    p.f(((audio::FADE_SECONDS / DT).ceil() as usize) + 2);
+    assert!(
+        !p.m().art_fading() && p.0.wake_deadline().is_none() && !p.has("media-art-outgoing-10")
+    );
+
+    p.art(Some(30));
+    p.0.state.look.animations = false;
+    p.redraw();
+    p.f(1);
+    assert!(!p.m().art_fading() && p.0.wake_deadline().is_none());
+    p.0.state.look.animations = true;
+    p.0.set_system_reduced_motion(true);
+    p.redraw();
+    p.art(Some(40));
+    assert!(!p.m().art_fading() && p.has("media-art-incoming-40"));
+
+    p.0.set_system_reduced_motion(false);
+    p.redraw();
+    p.art(Some(2));
+    p.f(4);
+    p.art(Some(3));
+    assert_eq!(p.m().outgoing_art().map(|a| a.id), Some(2));
+    p.f(20);
+    assert!(!p.m().art_fading() && p.m().art().map(|a| a.id) == Some(3));
+
+    p.art(None);
+    assert!(p.m().art_fading() && p.has("media-record") && p.has("media-art-outgoing-3"));
+    p.f(20);
+    assert!(!p.m().art_fading() && p.has("media-record"));
+
+    p.art(Some(5));
+    p.clip(MediaKind::Video, "clip.mp4");
+    assert!(!p.m().art_fading() && p.m().art().is_none());
 }

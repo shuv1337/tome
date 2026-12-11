@@ -103,6 +103,11 @@ impl PaletteState {
         self.model.shown()
     }
 
+    /// Updates the shown results in place without disturbing query state, highlight, or scroll.
+    pub fn update_items(&mut self, f: impl FnMut(usize, &mut PaletteItem)) -> bool {
+        self.is_open() && self.model.update_items(f)
+    }
+
     /// The highlighted result.
     pub fn highlighted(&self) -> Option<usize> {
         self.model.highlighted()
@@ -267,9 +272,15 @@ impl PaletteState {
         self.is_open() && self.model.step(delta)
     }
 
+    /// The highlighted result, unless the list still shows the previous query's answer.
+    fn highlighted_answer(&self) -> Option<String> {
+        let item = self.highlighted_item().filter(|_| self.model.answered());
+        item.map(|it| it.id.clone())
+    }
+
     /// Opens the highlighted result.
     pub(crate) fn open_highlighted(&mut self, new_tab: bool, tx: &mut Tx) -> Polled {
-        match self.highlighted_item().map(|it| it.id.clone()) {
+        match self.highlighted_answer() {
             Some(id) => self.choose(&id, new_tab, Via::Key, tx),
             None => Polled::default(),
         }
@@ -277,7 +288,7 @@ impl PaletteState {
 
     /// Opens the highlighted result's folder.
     pub(crate) fn reveal_highlighted(&mut self, tx: &mut Tx) -> Polled {
-        match self.highlighted_item().map(|it| it.id.clone()) {
+        match self.highlighted_answer() {
             Some(id) => self.reveal(&id, tx),
             None => Polled::default(),
         }

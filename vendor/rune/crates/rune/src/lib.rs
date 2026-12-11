@@ -11,16 +11,21 @@ mod flight;
 mod frame;
 mod haptics;
 mod input;
+#[cfg(test)]
+mod labels_tests;
 mod native_menu;
 mod open_path;
 mod open_url;
 mod overlay;
 mod platform;
 mod popup_menu;
+mod power;
 mod quit;
 mod shortcuts;
 mod states;
 mod system_material;
+#[cfg(all(test, target_os = "macos"))]
+mod testing;
 mod web_image;
 mod window;
 
@@ -78,22 +83,27 @@ pub use audio::SampleFormat;
 pub use clipboard::ClipboardContent;
 pub use clipboard::ClipboardImage;
 pub use clipboard::ClipboardWrite;
+pub use clipboard::CopyError;
 pub use clipboard::CopyImageError;
 pub use clipboard::SecretCopy;
 pub use clipboard::SecretState;
 pub use clipboard::WebFile;
 pub use color::Color;
 pub use color::oklch;
+pub use color::oklch_wide;
 pub use color::oklcha;
+pub use color::oklcha_wide;
 pub use compose::Compositor;
 pub use compose::EffectSlot;
 pub use compose::Frame;
+pub use compose::GpuHandle;
 pub use drag_out::DragImage;
 pub use drag_out::DragItem;
 pub use drag_out::DragOperation;
 pub use drag_out::DragOperations;
 pub use drag_out::DragOutcome;
 pub use edit::Block;
+pub use edit::Caret;
 pub use edit::Clause;
 pub use edit::Ime;
 pub use edit::Key;
@@ -124,9 +134,13 @@ pub use el::DropFeedback;
 pub use el::DropInfo;
 pub use el::El;
 pub use el::GridRow;
+pub use el::GridTrack;
 pub use el::GrowthSpec;
 pub use el::HasPopup;
-pub use el::{InlineIcon, InlineImage};
+pub use el::HelpKey;
+pub use el::ImePurpose;
+pub use el::InlineIcon;
+pub use el::InlineImage;
 pub use el::InputMode;
 pub use el::LineFill;
 pub use el::LiveRegion;
@@ -147,12 +161,14 @@ pub use el::Shadow;
 pub use el::Shell;
 pub use el::Side;
 pub use el::SwipeEdge;
+pub use el::TextGeometryLine;
 pub use el::Tx;
 pub use el::VirtualItems;
 pub use el::anchor_rect;
 pub use el::anchor_rect_in;
 pub use el::auto_grow;
 pub use el::canvas;
+pub use el::canvas_with;
 pub use el::col;
 pub use el::edit_access;
 pub use el::effect;
@@ -187,13 +203,16 @@ pub use frame::presented::FramePresented;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::PHASES;
+pub use frame::profile::ThreadCpuMark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::take_frame_phases;
+pub use frame::profile::thread_cpu_mark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::thread_cpu_ms;
-pub use frame::profile::{ThreadCpuMark, thread_cpu_mark, thread_cpu_ns, thread_cpu_since};
+pub use frame::profile::thread_cpu_ns;
+pub use frame::profile::thread_cpu_since;
 pub use frame::stage::FrameStage;
 pub use frame::stage::FrameStageEvent;
 pub use frame::stage::StageBoundary;
@@ -234,7 +253,10 @@ pub use input::chord::ChordMod;
 pub use input::chord::KeyPlatform;
 pub use input::chord::Keybind;
 pub use input::physical_input::PhysicalInput;
+pub use input::pointer_input::PointerButtonEvent;
+pub use input::pointer_input::PointerGrab;
 pub use input::pointer_input::PointerInput;
+pub use input::pointer_input::PointerMode;
 pub use input::pointer_input::WheelDelta;
 pub use input::time::last_input;
 pub use jump_list::JumpItem;
@@ -257,7 +279,6 @@ pub use open_path::OpenPathError;
 pub use open_path::PathAction;
 pub use open_path::PathRequest;
 pub use open_url::OpenUrlError;
-pub use platform::preferences::{Appearance, last_appearance};
 pub use open_url::instance::release_instance;
 pub use open_url::instance::single_instance;
 pub use open_url::instance::url_schemes;
@@ -283,6 +304,9 @@ pub use overlay::sizing::ContentSizing;
 pub use pixels::Pixels;
 pub use platform::accent::SystemAccent;
 pub use platform::accent::system_accent;
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub use platform::android as __android;
 pub use platform::app_icon::AppIcon;
 pub use platform::app_icon::set_app_icon;
 pub use platform::app_icon::set_app_icon_choice;
@@ -291,7 +315,7 @@ pub use platform::app_icon::set_app_icon_resource;
 pub use platform::desktop_settings::DesktopSetting;
 pub use platform::desktop_settings::DesktopSettingWatch;
 pub use platform::desktop_settings::desktop_setting;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub use platform::embed;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
@@ -299,7 +323,9 @@ pub use platform::macos::appearance as macos_appearance;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use platform::macos::panel_bridge as macos_panel_bridge;
+pub use platform::preferences::Appearance;
 pub use platform::preferences::SystemContrast;
+pub use platform::preferences::last_appearance;
 pub use platform::scroll_bars::ScrollBars;
 #[doc(hidden)]
 pub use platform::scroll_bars::current_runtime_id;
@@ -317,6 +343,7 @@ pub use playground::Playground;
 pub use playground::Stage;
 pub use playground::Step;
 pub use playground::Story;
+pub use popup_menu::FieldMenuContext;
 pub use popup_menu::FieldMenuRequest;
 pub use popup_menu::PopupAnchor;
 pub use popup_menu::PopupEntry;
@@ -326,11 +353,15 @@ pub use popup_menu::PopupMenuError;
 pub use popup_menu::PopupMenuRequest;
 pub use popup_menu::PopupMenuStyle;
 pub use popup_menu::popup_menu_supported;
+pub use power::PowerEvent;
+pub use quit::QuitReason;
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
 pub use quit::fast_exit;
 pub use quit::orderly_exit;
+pub use quit::quit_reason;
 pub use quit::quitting;
+pub use quit::session_ending;
 pub use recorder::FakeMicrophone;
 pub use recorder::Level;
 pub use recorder::MicPermission;
@@ -346,6 +377,7 @@ pub use render::gpu_events::GpuEvent;
 pub use render::gpu_events::on_gpu;
 pub use render::prewarm_gpu;
 pub use render::prewarm_gpu_on;
+pub use render::prewarm_gpu_with;
 pub use render::set_gpu_memory_policy;
 pub use render::warm_gpu;
 pub use render::warm_gpu_cache;
@@ -360,6 +392,7 @@ pub use rune_core::machine;
 pub use rune_core::marks;
 pub use rune_core::prefs;
 pub use rune_core::shape;
+pub use rune_core::sync;
 pub use rune_core::task;
 pub use rune_core::theme;
 pub use rune_core::time;
@@ -503,6 +536,7 @@ pub use web_image::WebImageDraw;
 pub use window::ColorScheme;
 pub use window::CpuFirst;
 pub use window::KeyboardDispatch;
+pub use window::PointerDispatch;
 pub use window::ResizeSync;
 pub use window::WindowBackdrop;
 pub use window::WindowHandle;
@@ -525,6 +559,7 @@ pub use windows::ConfiguredWindowOptions;
 pub use windows::Display;
 pub use windows::MacColorSpace;
 pub use windows::MacWindowOptions;
+pub use windows::ResizeAnchor;
 pub use windows::ResizeEdge;
 pub use windows::RunOptions;
 pub use windows::WindowOptions;
@@ -533,6 +568,32 @@ pub use windows::WindowSpec;
 pub use windows::WindowsWindowOptions;
 pub use windows::open_window;
 pub use winit::raw_window_handle;
+
+/// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
+///
+/// Pass your app's entry function (typically `main`). When `dev.rune.RuneView` loads your shared
+/// library via `System.loadLibrary`, `JNI_OnLoad` installs logcat forwarding, binds `RuneView`'s
+/// native methods with `RegisterNatives`, and registers `entry` to run when `RuneView` initializes.
+///
+/// Expands to nothing on non-Android targets so the same source compiles on desktop, web and iOS.
+/// Safe to invoke from crates with `#![forbid(unsafe_code)]`.
+#[macro_export]
+macro_rules! android_main {
+    ($entry:path) => {
+        #[cfg(target_os = "android")]
+        const _: () = {
+            #[unsafe(no_mangle)]
+            pub unsafe extern "system" fn JNI_OnLoad(
+                vm: *mut ::std::ffi::c_void,
+                _reserved: *mut ::std::ffi::c_void,
+            ) -> i32 {
+                let entry: fn() = $entry;
+                // SAFETY: ART passes a valid `JavaVM*` to `JNI_OnLoad` when loading this library.
+                unsafe { $crate::__android::jni_on_load(vm, entry) }
+            }
+        };
+    };
+}
 
 /// The logical clock a scene fn (`AppSpec::scenes`) builds its state against. `--scene` starts
 /// at time zero.

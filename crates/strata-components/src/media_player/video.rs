@@ -10,7 +10,8 @@ use super::data::{Details, MediaKind};
 use super::state::MediaState;
 use super::time;
 use super::{Emit, commit_after};
-use crate::viewers::layout::{self, Areas};
+use crate::contract::{Dnd, DragSource};
+use crate::viewers::layout::{self, Areas, SlotPart};
 use crate::viewers::viewport::{Interaction, Viewport, ViewportState};
 
 /// The stand-in poster's opacity (`frame.rs`, `POSTER_OPACITY`).
@@ -36,20 +37,50 @@ pub(crate) fn video<S: 'static>(
     emit: Emit<S>,
     key: &str,
     pixels: Option<&Pixels>,
+    drag: Option<(Dnd<S>, DragSource<S>)>,
     plain: bool,
     look: &Look,
     cx: &mut Cx<S>,
 ) -> El {
-    let content = frame(st, access, viewport, emit.clone(), key, pixels, look, cx);
+    let content = frame(
+        st,
+        access,
+        viewport,
+        emit.clone(),
+        key,
+        pixels,
+        drag,
+        look,
+        cx,
+    );
     let aspect = st.aspect().unwrap_or(DEFAULT_ASPECT);
+    let scale = cx.env().scale.max(f32::EPSILON);
+    let content_cap = st
+        .viewport
+        .content()
+        .zip(st.viewport.mode().fit_cap())
+        .map(|(size, cap)| [size[0] * cap / scale, size[1] * cap / scale]);
+    let on_slot = {
+        let emit = emit.clone();
+        move |s: &mut S, part: SlotPart, size: [f32; 2], scale: f32, tx: &mut Tx| {
+            if access(s).set_slot_part(part, size, scale) {
+                commit_after(s, access, &emit, tx);
+            } else {
+                tx.live_only();
+            }
+        }
+    };
+    st.slot_pad.set(look.space.xl);
+    st.slot_gap.set(look.space.lg);
     if plain {
+        st.slot_inset.set(0.0);
         // Strata's plain media shows no title, and a GIF's bar is its play toggle alone.
         let controls = if st.clip().kind == MediaKind::Animation {
             super::transport::play(st, access, emit, key, look)
         } else {
             super::transport::plain_bar(st, access, emit, key, look)
         };
-        return layout::section(
+        return layout::section_with_slot(
             key.to_owned(),
             Areas {
                 content,
@@ -59,6 +90,9 @@ pub(crate) fn video<S: 'static>(
                 timeline: None,
                 controls,
             },
+            0.0,
+            content_cap,
+            on_slot,
             look,
         );
     }
@@ -79,7 +113,8 @@ pub(crate) fn video<S: 'static>(
     } else {
         0.0
     };
-    layout::section_with_inset(
+    st.slot_inset.set(glow_inset);
+    layout::section_with_slot(
         key.to_owned(),
         Areas {
             content,
@@ -97,6 +132,8 @@ pub(crate) fn video<S: 'static>(
             controls: super::transport::transport(st, access, emit, key, look),
         },
         glow_inset,
+        content_cap,
+        on_slot,
         look,
     )
 }
@@ -165,6 +202,7 @@ fn frame<S: 'static>(
     emit: Emit<S>,
     key: &str,
     pixels: Option<&Pixels>,
+    drag: Option<(Dnd<S>, DragSource<S>)>,
     look: &Look,
     cx: &mut Cx<S>,
 ) -> El {
@@ -180,13 +218,15 @@ fn frame<S: 'static>(
         MediaKind::Video => st.labels().video_frame.clone(),
         MediaKind::Audio | MediaKind::Plain | MediaKind::Animation => String::new(),
     };
+    let frame_key = format!("{key}-frame");
     let mut frame = el()
-        .key(format!("{key}-frame"))
+        .key(frame_key.clone())
         .label(name)
         .w_full()
         .h_full()
         .radius(radius)
         .clip_rounded(radius)
+        .instant_changes()
         .focusable(true)
         .no_focus_ring()
         .child_exit(rune::Transition::none())
@@ -204,6 +244,9 @@ fn frame<S: 'static>(
         })
         .on_key(frame_keys(access, emit, format!("{key}-play")))
         .child(surface);
+    if let Some((dnd, source)) = drag {
+        frame = dnd.drag_source_keyed(frame, frame_key, source);
+    }
     if st.stand_in_shown() {
         let mut stand_in = el()
             .key(format!("{key}-stand-in"))
@@ -257,6 +300,7 @@ fn wrap_with_ambient(st: &MediaState, key: &str, frame: El, look: &Look) -> El {
                 Some(-ambient::OUTSET),
             )
             .radius(radius)
+            .instant_changes()
             .pixels(st.ambient().pixels())
             .blur(ambient::BLUR_SIGMA)
             .live_opacity(&st.live.ambient)
@@ -266,6 +310,7 @@ fn wrap_with_ambient(st: &MediaState, key: &str, frame: El, look: &Look) -> El {
     el().key(format!("{key}-frame-wrap"))
         .w_full()
         .h_full()
+        .instant_changes()
         .child_exit(rune::Transition::none())
         .children(glow)
         .child(frame)
@@ -294,8 +339,8 @@ fn bubble(st: &MediaState, key: &str, look: &Look) -> Option<El> {
     st.set_bubble_width(bubble_w);
     st.place();
     let label = match chapter {
-        Some(c) => format!("{} · {}", time::clock(t), c.title),
-        None => time::clock(t),
+        Some(c) if !c.title.is_empty() => format!("{} · {}", time::clock(t), c.title),
+        _ => time::clock(t),
     };
     let mut picture = el()
         .key(format!("{key}-bubble-cell"))

@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use rune::{
-    Align, El, KeyEvent, LiveRegion, PointerPress, Side, TextStyle, Tx, col, row, text, text_input,
+    Align, Color, El, KeyEvent, LiveRegion, PointerPress, Shadow, Side, TextStyle, Tx, col, row,
+    text, text_input,
 };
 use strata_kit::look::Look;
 
@@ -31,7 +32,9 @@ pub struct RenameEditor<S> {
     align: Align,
     label: Option<LabelFn<S>>,
     focus_return: Option<String>,
+    message_boundary: Option<String>,
     on_intent: Option<IntentFn<S>>,
+    field_menu: bool,
 }
 
 impl<S> Clone for RenameEditor<S> {
@@ -44,7 +47,9 @@ impl<S> Clone for RenameEditor<S> {
             align: self.align,
             label: self.label.clone(),
             focus_return: self.focus_return.clone(),
+            message_boundary: self.message_boundary.clone(),
             on_intent: self.on_intent.clone(),
+            field_menu: self.field_menu,
         }
     }
 }
@@ -63,7 +68,9 @@ impl<S: 'static> RenameEditor<S> {
             align: Align::Start,
             label: None,
             focus_return: None,
+            message_boundary: None,
             on_intent: None,
+            field_menu: true,
         }
     }
 
@@ -97,9 +104,23 @@ impl<S: 'static> RenameEditor<S> {
         self
     }
 
+    /// Confines the validator's message overlay to flip, clamp, and fit inside the element
+    /// keyed `key` (intersected with the window) rather than the full window viewport.
+    pub fn message_boundary(mut self, key: impl Into<String>) -> Self {
+        self.message_boundary = Some(key.into());
+        self
+    }
+
     /// Hears the editor's intents from its own input (keys, its menu press).
     pub fn on_intent(mut self, f: impl Fn(&mut S, RenameIntent, &mut Tx) + 'static) -> Self {
         self.on_intent = Some(Rc::new(f));
+        self
+    }
+
+    /// Whether secondary presses emit [`RenameIntent::FieldMenu`] instead of reaching Rune's
+    /// native field menu (`App::on_field_menu`). Enabled by default.
+    pub fn field_menu(mut self, emit: bool) -> Self {
+        self.field_menu = emit;
         self
     }
 
@@ -113,8 +134,19 @@ impl<S: 'static> RenameEditor<S> {
     pub fn message(&self, s: &S, look: &Look) -> Option<El> {
         let st = (self.get)(s);
         st.renaming()?;
-        st.error().map(|m| message_el(look, m))
+        st.error()
+            .map(|m| message_el(look, m, self.message_boundary.as_deref()))
     }
+}
+
+/// `.inline-rename`'s radius and side padding, inside its 1 px border.
+const RADIUS: f32 = 4.0;
+const PAD_X: f32 = 4.0;
+const BORDER: f32 = 1.0;
+
+/// The inner width available for text inside a [`RenameEditor`] box `outer_width` points wide.
+pub fn field_content_width(outer_width: f32) -> f32 {
+    (outer_width - 2.0 * (PAD_X + BORDER)).max(0.0)
 }
 
 /// Sends what a handler's call did to the host.
@@ -132,6 +164,11 @@ fn build<S: 'static>(cfg: &Rc<RenameEditor<S>>, s: &S, rcx: &RowCx<'_>) -> El {
     let kit = &look.kit;
     let error = st.error();
     let ink = kit.c.text_base;
+    let ring = if error.is_some() {
+        kit.c.danger.fg
+    } else {
+        kit.c.bg_accent
+    };
     let label = match &cfg.label {
         Some(f) => f(s, rcx),
         None => "Rename".to_owned(),
@@ -143,7 +180,8 @@ fn build<S: 'static>(cfg: &Rc<RenameEditor<S>>, s: &S, rcx: &RowCx<'_>) -> El {
         .key(FIELD)
         .label(label)
         .color(ink)
-        .caret(ink, kit.selection())
+        .caret(ring, kit.selection())
+        .selection_style(crate::dialog::form::entry_selection(look))
         .spellcheck(false)
         .align(cfg.align)
         .grow(1.0)
@@ -169,35 +207,40 @@ fn build<S: 'static>(cfg: &Rc<RenameEditor<S>>, s: &S, rcx: &RowCx<'_>) -> El {
                 }
             };
             (change_cfg.get_mut)(s).validated(answer);
-        })
-        .on_secondary_press(menu_press(cfg));
+        });
+    if cfg.field_menu {
+        field = field.on_secondary_press(menu_press(cfg));
+    }
     if let Some(message) = error {
         field = field.invalid(true).description(message.to_owned());
     }
 
-    // `role("textbox")` routes margin primary, secondary, and middle-button presses into the
-    // inner `text_input` rather than dismissing the edit or leaking to the collection.
+    editor_frame(look, ring)
+        .focus_return(returns_to(cfg, rcx))
+        .child(field)
+}
+
+/// `role("textbox")` routes margin primary, secondary, and middle-button presses into the
+/// inner `text_input` rather than dismissing the edit or leaking to the collection.
+fn editor_frame(look: &Look, ring: Color) -> El {
+    let kit = &look.kit;
     row()
         .key(EDITOR)
         .role("textbox")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .px(look.space.xs)
+        .px(PAD_X)
         .center_y()
-        .radius(kit.radius.sm)
-        .fill(kit.c.bg_base)
-        .outline(
-            1.0,
-            -1.0,
-            if error.is_some() {
-                kit.c.danger.fg
-            } else {
-                kit.c.border_focus
-            },
-        )
-        .focus_return(returns_to(cfg, rcx))
-        .child(field)
+        .radius(look.round(RADIUS))
+        .fill(kit.c.bg_deep)
+        .border(BORDER, ring)
+        .border_layout()
+        .box_shadow(Shadow {
+            spread: 1.0,
+            color: kit.alpha(ring, 0.45),
+            ..Shadow::default()
+        })
 }
 
 fn returns_to<S>(cfg: &RenameEditor<S>, rcx: &RowCx<'_>) -> String {
@@ -216,16 +259,18 @@ fn menu_press<S: 'static>(
     }
 }
 
-/// The validator's message: under the field, or over it at the window's edge.
-fn message_el(look: &Look, message: &str) -> El {
+/// The validator's message: under the field, or over it at the boundary's edge.
+fn message_el(look: &Look, message: &str, boundary: Option<&str>) -> El {
     let kit = &look.kit;
-    col()
+    let mut callout = col()
         .key(MESSAGE)
-        .anchored(FIELD, Side::Bottom, Align::Start, look.space.xxs)
+        .anchored_fit(FIELD, Side::Bottom, Align::Start, look.space.xxs)
+        .min_w(0.0)
         .radius(kit.radius.sm)
         .fill(kit.c.bg_base)
         .child(
             col()
+                .min_w(0.0)
                 .radius(kit.radius.sm)
                 .fill(kit.c.danger.bg)
                 .outline(1.0, -1.0, kit.c.danger.border)
@@ -235,9 +280,14 @@ fn message_el(look: &Look, message: &str) -> El {
                     text(message.to_owned())
                         .key(MESSAGE_TEXT)
                         .font(kit.ty.small)
-                        .color(kit.c.danger.fg),
+                        .color(kit.c.danger.fg)
+                        .wrap_anywhere(),
                 ),
         )
         .role("status")
-        .live_region(LiveRegion::Polite)
+        .live_region(LiveRegion::Polite);
+    if let Some(boundary) = boundary {
+        callout = callout.anchored_in(boundary);
+    }
+    callout
 }

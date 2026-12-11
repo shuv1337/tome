@@ -11,7 +11,7 @@ use super::data::ItemId;
 use super::drag::RowDrag;
 use super::intent::DropSite;
 use crate::contract::dnd::{DropHover, DropOffer};
-use crate::scroll::{Bar, BarMode};
+use crate::scroll::{Bar, BarLook, BarMode};
 
 fn sidebar_bar() -> Bar {
     let bar = Bar::new();
@@ -203,8 +203,14 @@ pub struct SidebarState {
     pub(crate) cancelled_press: Option<ItemId>,
     /// Each row's laid-out box, in window points: where a menu the keyboard opens on it goes.
     pub(crate) boxes: HashMap<ItemId, [f32; 4]>,
+    /// Device row whose inline action buttons currently hold keyboard focus, keeping that row
+    /// as the `focus_group` Tab representative until focus leaves its action buttons.
+    pub(crate) action_row: Option<ItemId>,
     pub(crate) resizing: bool,
     pub(crate) last_shown: Cell<Option<Step>>,
+    pub(crate) viewport_height: f32,
+    pub(crate) list_height: f32,
+    pub(crate) bar_shown: Cell<bool>,
 }
 
 impl Default for SidebarState {
@@ -222,8 +228,12 @@ impl Default for SidebarState {
             drag: None,
             cancelled_press: None,
             boxes: HashMap::new(),
+            action_row: None,
             resizing: false,
             last_shown: Cell::new(None),
+            viewport_height: 0.0,
+            list_height: 0.0,
+            bar_shown: Cell::new(false),
         }
     }
 }
@@ -297,5 +307,22 @@ impl SidebarState {
             Some((local, serial)) => self.pin_check.verdict_for(local, serial),
             None => PinVerdict::Unchecked,
         }
+    }
+
+    pub(crate) fn shows_bar(&self, bar_look: BarLook) -> bool {
+        let trough = (self.viewport_height - bar_look.start).max(0.0);
+        let track = trough - 2.0 * bar_look.ends;
+        (self.list_height - self.viewport_height) > 0.5 && track >= bar_look.min_length
+    }
+
+    pub(crate) fn sync_bar_shown(&self, bar_look: BarLook) -> bool {
+        let shown = self.shows_bar(bar_look);
+        self.bar_shown.set(shown);
+        shown
+    }
+
+    pub(crate) fn sync_bar_shown_changed(&self, bar_look: BarLook) -> bool {
+        let shown = self.shows_bar(bar_look);
+        self.bar_shown.replace(shown) != shown
     }
 }

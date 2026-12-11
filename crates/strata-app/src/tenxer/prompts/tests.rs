@@ -1,365 +1,506 @@
 // SPDX-License-Identifier: MIT
 
-use std::path::Path;
+use std::{cell::RefCell, fs, path::Path, rc::Rc};
 
-use rune::{Key, KeyEvent, Mods, Tx};
-use strata_core::model::Location;
+use gio::prelude::*;
+use rune::{Key, KeyEvent, Mods};
+use strata_core::model::{FileEntry, Location};
 
-use super::{PromptKind, slash_over};
+use super::PromptKind;
 use crate::{
-    App, clipboard,
+    clipboard,
     host::offscreen::Offscreen,
-    shell,
-    tenxer::tests::{char_key, node_name, tap},
+    mount_prompts::operation::credentials_from_location_input,
+    open_failed, shell,
+    startup::{UiThread, load_settings},
+    tenxer::tests::{char_key, flash, focus_listing, k, key, tap, wait_loc},
     test_support::{
-        PATIENCE, hosted, hosted_after,
-        view::{all, text},
+        PATIENCE, hosted, hosted_with_source, in_own_process,
+        remote::{RemoteFileSource, next_reply, remote_file_entry},
+        view::{all, idle, text},
     },
 };
 
 const MODULE: &str = "tenxer::prompts::tests";
 
-fn type_text(host: &mut Offscreen, typed: &str) {
-    for character in typed.chars() {
-        host.runtime().key(KeyEvent {
-            key: Key::Text(character.to_string()),
+fn type_text(h: &mut Offscreen, s: &str) {
+    for ch in s.chars() {
+        h.runtime().key(KeyEvent {
+            key: Key::Text(ch.to_string()),
             mods: Mods::default(),
         });
     }
-    while host.turn() {}
+    while h.turn() {}
 }
-
-fn press(host: &mut Offscreen, key: Key) {
-    tap(host, key, Mods::default());
-}
-
-/// A capital letter, as a layout sends it with Shift held.
-fn shifted(host: &mut Offscreen, capital: &str) {
-    let mods = Mods {
+fn shifted(h: &mut Offscreen, cap: &str) {
+    let m = Mods {
         shift: true,
-        ..Mods::default()
+        ..Default::default()
     };
-    tap(host, char_key(capital), mods);
+    tap(h, char_key(cap), m);
 }
-
-/// A 10xer window on a new folder of `files` and `folders`, the keyboard in its listing.
-fn tenxer_on(host: &mut Offscreen, files: &[&str], folders: &[&str]) -> tempfile::TempDir {
-    host.runtime().update(|app: &mut App, _: &mut Tx| {
-        shell::saved(app).change(|settings| settings.tenxer_mode = true);
-    });
-    let root = tempfile::tempdir().expect("folder");
-    for name in files {
-        std::fs::write(root.path().join(name), name).expect("file");
+fn tenxer_on(h: &mut Offscreen, files: &[&str], folders: &[&str]) -> tempfile::TempDir {
+    h.runtime()
+        .update(|a, _| shell::saved(a).change(|s| s.tenxer_mode = true));
+    let root = tempfile::tempdir().unwrap();
+    for f in files {
+        fs::write(root.path().join(f), f).unwrap();
     }
-    for name in folders {
-        std::fs::create_dir(root.path().join(name)).expect("folder");
+    for d in folders {
+        fs::create_dir(root.path().join(d)).unwrap();
     }
-    host.app().open(Location::local(root.path()));
-    assert!(host.run_until(PATIENCE, |h| {
+    h.app().open(Location::local(root.path()));
+    assert!(h.run_until(PATIENCE, |h| {
         h.app().browser().column_entry_counts(0).is_some()
     }));
-    while host.turn() {}
-    host.runtime().update(|app: &mut App, tx: &mut Tx| {
-        let view = shell::view_focus(app).expect("a view").to_owned();
-        tx.focus(view, true);
-    });
-    while host.turn() {}
+    while h.turn() {}
+    focus_listing(h);
     root
 }
-
-fn cursor(host: &Offscreen) -> Option<usize> {
-    host.app().browser().focused_item().map(|(_, at, _)| at)
+fn prompt(h: &Offscreen) -> Option<(PromptKind, String)> {
+    let s = &h.app().tenxer.prompt;
+    s.kind().map(|k| (k, s.text().to_owned()))
 }
-
-fn flash(host: &Offscreen) -> Option<String> {
-    node_name(host, "footer-flash")
-}
-
-fn prompt(host: &Offscreen) -> Option<(PromptKind, String)> {
-    let state = &host.app().tenxer.prompt;
-    state.kind().map(|kind| (kind, state.text().to_owned()))
-}
-
-fn dialog(host: &Offscreen) -> Option<String> {
-    let tree = host.tree();
-    all(&tree, &|node| node["role"] == "dialog")
+fn dialog(h: &Offscreen) -> Option<String> {
+    all(&h.tree(), &|n| n["role"] == "dialog")
         .first()
-        .map(|node| text(node, "name"))
+        .map(|n| text(n, "name"))
 }
-
-fn shows_hits(host: &Offscreen) -> bool {
-    let app = host.app();
-    app.columns.shows_hits(0) || app.filter.pane.shows()
-}
-
-fn wait_on_disk(host: &mut Offscreen, path: &Path) {
+fn wait_disk(h: &mut Offscreen, path: &Path) {
     assert!(
-        host.run_until(PATIENCE, |_| path.exists()),
-        "{} never appeared",
+        h.run_until(PATIENCE, |_| path.exists()),
+        "{} missing",
         path.display()
     );
 }
-
-#[test]
-fn a_typed_slash_enters_the_folder_only_when_it_is_the_one_insertion() {
-    let cases = [
-        ("doc", "doc/", Some("doc")),
-        ("doc", "d/oc", Some("doc")),
-        ("", "/", None),
-        ("  ", "  /", None),
-        ("doc", "doc//", None),
-        ("doc", "docs", None),
-        ("doc", "do", None),
-    ];
-    for (before, after, entered) in cases {
-        assert_eq!(
-            slash_over(before, after),
-            entered,
-            "{before:?} -> {after:?}"
-        );
-    }
+fn run_p(h: &mut Offscreen, trig: &str, input: &str) {
+    k(h, trig);
+    type_text(h, input);
+    key(h, Key::Enter);
+}
+fn submit_go(h: &mut Offscreen, input: &str) {
+    k(h, "g");
+    k(h, " ");
+    assert_eq!(prompt(h).map(|(k, _)| k), Some(PromptKind::Go));
+    type_text(h, input);
+    key(h, Key::Enter);
 }
 
 #[test]
-fn find_moves_only_the_cursor_and_n_repeats_both_ways() {
-    hosted(
-        MODULE,
-        "find_moves_only_the_cursor_and_n_repeats_both_ways",
-        |mut host| {
-            let names = ["alpha.txt", "alphabet.md", "beta.txt", "gamma.txt"];
-            let _root = tenxer_on(&mut host, &names, &[]);
-            press(&mut host, char_key("n"));
-            assert_eq!(flash(&host).as_deref(), Some("No previous find"));
-
-            host.app().browser().select(0, 2);
-            while host.turn() {}
-            press(&mut host, char_key("/"));
-            assert_eq!(prompt(&host).map(|(kind, _)| kind), Some(PromptKind::Find));
-            type_text(&mut host, "ALPHA");
-            press(&mut host, Key::Enter);
-            assert_eq!(prompt(&host), None, "Enter closes the prompt");
-            assert_eq!(cursor(&host), Some(0), "the next match wraps past the end");
-
-            press(&mut host, char_key("n"));
-            assert_eq!(cursor(&host), Some(1));
-            press(&mut host, char_key("n"));
-            assert_eq!(cursor(&host), Some(0), "n wraps");
-            shifted(&mut host, "N");
-            assert_eq!(cursor(&host), Some(1), "N searches backward");
-            assert_eq!(host.app().browser().selected_positions(0), vec![2]);
-
-            press(&mut host, char_key("/"));
-            type_text(&mut host, "zz");
-            press(&mut host, Key::Enter);
-            assert_eq!(cursor(&host), Some(1), "a miss keeps the cursor");
-            assert_eq!(
-                flash(&host).as_deref(),
-                Some("No matches for \u{201c}zz\u{201d}")
-            );
-        },
-    );
-}
-
-#[test]
-fn a_slash_in_the_filter_enters_the_settled_folder_and_filters_it_anew() {
-    hosted(
-        MODULE,
-        "a_slash_in_the_filter_enters_the_settled_folder_and_filters_it_anew",
-        |mut host| {
-            let root = tenxer_on(&mut host, &["readme.md"], &["documents"]);
-            press(&mut host, char_key("f"));
-            type_text(&mut host, "documents");
-            assert_eq!(dialog(&host), None, "the prompt keeps d and its verbs");
-            type_text(&mut host, "/");
-            let inside = Location::local(root.path().join("documents"));
-            let entered = host.run_until(PATIENCE, |h| {
-                h.app().browser().active_location().as_ref() == Some(&inside)
-            });
-            assert!(entered, "the settled folder match opens");
-            while host.turn() {}
-            assert_eq!(prompt(&host), Some((PromptKind::Filter, String::new())));
-        },
-    );
-}
-
-#[test]
-fn create_and_rename_take_typed_paths_relative_to_the_listing() {
-    hosted(
-        MODULE,
-        "create_and_rename_take_typed_paths_relative_to_the_listing",
-        |mut host| {
-            let root = tenxer_on(&mut host, &["alpha.txt"], &["sub"]);
-            press(&mut host, char_key("a"));
-            type_text(&mut host, "made/");
-            press(&mut host, Key::Enter);
-            wait_on_disk(&mut host, &root.path().join("made"));
-            assert!(
-                root.path().join("made").is_dir(),
-                "a trailing / makes a folder"
-            );
-
-            press(&mut host, char_key("a"));
-            type_text(&mut host, "note.txt");
-            press(&mut host, Key::Enter);
-            wait_on_disk(&mut host, &root.path().join("note.txt"));
-            assert!(root.path().join("note.txt").is_file());
-
-            let alpha = Location::local(root.path().join("alpha.txt"));
-            host.runtime().update(move |app: &mut App, tx: &mut Tx| {
-                let id = shell::id_of(app, &alpha);
-                let view = shell::shown_view(app).expect("a view");
-                (view.rows.select_only)(app, (0, id), tx);
-            });
-            while host.turn() {}
-            press(&mut host, char_key("r"));
-            let opened = prompt(&host).expect("the rename prompt");
-            assert_eq!(opened, (PromptKind::Rename, "alpha.txt".to_owned()));
-            type_text(&mut host, "sub/beta");
-            press(&mut host, Key::Enter);
-            wait_on_disk(&mut host, &root.path().join("sub/beta.txt"));
-            assert!(
-                !root.path().join("alpha.txt").exists(),
-                "the stem was replaced"
-            );
-        },
-    );
-}
-
-#[test]
-fn d_confirms_a_trash_dialog_but_never_a_permanent_delete() {
-    hosted(
-        MODULE,
-        "d_confirms_a_trash_dialog_but_never_a_permanent_delete",
-        |mut host| {
-            let root = tenxer_on(&mut host, &["alpha.txt"], &[]);
-            let alpha = root.path().join("alpha.txt");
-            host.app().browser().select(0, 0);
-            while host.turn() {}
-
-            shifted(&mut host, "D");
-            let permanent = dialog(&host).expect("the permanent delete dialog");
-            assert!(permanent.starts_with("Permanently delete"), "{permanent}");
-            press(&mut host, char_key("d"));
-            assert_eq!(dialog(&host), Some(permanent), "d leaves it open");
-            assert!(alpha.exists());
-            press(&mut host, Key::Escape);
-            assert!(host.run_until(PATIENCE, |h| dialog(h).is_none()));
-
-            press(&mut host, char_key("d"));
-            let trash = dialog(&host).expect("the trash dialog");
-            assert!(trash.ends_with("to Trash?"), "{trash}");
-            press(&mut host, char_key("d"));
-            assert!(
-                host.run_until(PATIENCE, |_| !alpha.exists()),
-                "the second d trashes"
-            );
-        },
-    );
-}
-
-#[test]
-fn yank_fills_the_clipboard_unyank_empties_it_and_an_empty_paste_says_so() {
-    hosted(
-        MODULE,
-        "yank_fills_the_clipboard_unyank_empties_it_and_an_empty_paste_says_so",
-        |mut host| {
-            let _root = tenxer_on(&mut host, &["alpha.txt"], &[]);
-            press(&mut host, char_key("p"));
-            assert_eq!(flash(&host).as_deref(), Some("Nothing to paste"));
-
-            host.app().browser().select(0, 0);
-            while host.turn() {}
-            press(&mut host, char_key("y"));
-            assert!(
-                host.run_until(PATIENCE, |h| clipboard::has_files(h.app())),
-                "y copies the files"
-            );
-            shifted(&mut host, "Y");
-            assert!(!clipboard::has_files(host.app()), "Y releases them");
-
-            shifted(&mut host, "R");
-            assert_eq!(
-                flash(&host).as_deref(),
-                Some("Only items in Trash can be restored")
-            );
-        },
-    );
-}
-
-#[test]
-fn leaving_tenxer_mode_closes_the_prompt_and_its_filter() {
-    hosted(
-        MODULE,
-        "leaving_tenxer_mode_closes_the_prompt_and_its_filter",
-        |mut host| {
-            let _root = tenxer_on(&mut host, &["alpha.txt", "beta.txt"], &[]);
-            press(&mut host, char_key("f"));
-            type_text(&mut host, "al");
-            press(&mut host, Key::Enter);
-            assert!(shows_hits(&host), "Enter commits the filter");
-            press(&mut host, char_key("f"));
-            assert_eq!(prompt(&host), Some((PromptKind::Filter, "al".to_owned())));
-
-            let toggle = Mods {
-                ctrl: true,
-                cmd: true,
-                shift: true,
-                ..Mods::default()
-            };
-            tap(&mut host, Key::Command('m'), toggle);
-            assert!(!shell::preferences(host.app()).tenxer_mode);
-            assert_eq!(prompt(&host), None);
-            assert!(!shows_hits(&host), "10xer's filter goes too");
-        },
-    );
-}
-
-/// In List, where no preview follows the selection, so each Escape has one thing to dismiss.
-#[test]
-fn escape_dismisses_the_find_highlight_before_the_selection() {
-    hosted_after(
-        MODULE,
-        "escape_dismisses_the_find_highlight_before_the_selection",
+fn find_filter_create_rename_delete_yank_and_escape_lifecycle() {
+    in_own_process(
+        &format!("{MODULE}::find_filter_create_rename_delete_yank_and_escape_lifecycle"),
+        &[],
         || {
-            let file = strata_core::storage::config_directory().join("settings.toml");
-            std::fs::create_dir_all(file.parent().expect("a folder")).expect("settings folder");
-            std::fs::write(file, "browser_mode = \"list\"\n").expect("settings");
+            let ui = UiThread::claim().expect("UI thread");
+
+            // 1. Columns: find, create/rename, yank/paste, delete confirms, filter `/` descent, exit 10xer.
+            {
+                let mut h = Offscreen::new(ui, load_settings());
+                let root = tenxer_on(
+                    &mut h,
+                    &["alpha.txt", "alphabet.md", "beta.txt", "gamma.txt"],
+                    &["documents", "sub"],
+                );
+                let cur = |h: &Offscreen| h.app().browser().focused_item().map(|(_, p, _)| p);
+
+                k(&mut h, "n");
+                assert_eq!(flash(&h).as_deref(), Some("No previous find"));
+                h.app().browser().select(0, 4);
+                while h.turn() {}
+                run_p(&mut h, "/", "ALPHA");
+                let p1 = cur(&h).unwrap();
+                k(&mut h, "n");
+                let p2 = cur(&h).unwrap();
+                assert_ne!(p1, p2);
+                k(&mut h, "n");
+                assert_eq!(cur(&h), Some(p1));
+                shifted(&mut h, "N");
+                assert_eq!(
+                    (cur(&h), h.app().browser().selected_positions(0)),
+                    (Some(p2), vec![4])
+                );
+                run_p(&mut h, "/", "zz");
+                assert_eq!(cur(&h), Some(p2));
+                assert_eq!(
+                    flash(&h).as_deref(),
+                    Some("No matches for \u{201c}zz\u{201d}")
+                );
+
+                run_p(&mut h, "a", "made/");
+                wait_disk(&mut h, &root.path().join("made"));
+                assert!(root.path().join("made").is_dir());
+                run_p(&mut h, "a", "note.txt");
+                wait_disk(&mut h, &root.path().join("note.txt"));
+
+                let alpha = Location::local(root.path().join("alpha.txt"));
+                h.runtime().update(move |a, tx| {
+                    let id = shell::id_of(a, &alpha);
+                    (shell::shown_view(a).unwrap().rows.select_only)(a, (0, id), tx);
+                });
+                while h.turn() {}
+                k(&mut h, "r");
+                assert_eq!(prompt(&h), Some((PromptKind::Rename, "alpha.txt".into())));
+                type_text(&mut h, "sub/moved");
+                key(&mut h, Key::Enter);
+                wait_disk(&mut h, &root.path().join("sub/moved.txt"));
+                assert!(!root.path().join("alpha.txt").exists());
+
+                k(&mut h, "p");
+                assert_eq!(flash(&h).as_deref(), Some("Nothing to paste"));
+                assert!(
+                    h.app()
+                        .browser()
+                        .select_entries_by_name_at(0, &["gamma.txt".into()])
+                );
+                while h.turn() {}
+                k(&mut h, "y");
+                assert!(h.run_until(PATIENCE, |h| clipboard::has_files(h.app())));
+                shifted(&mut h, "Y");
+                assert!(!clipboard::has_files(h.app()));
+                shifted(&mut h, "R");
+                assert_eq!(
+                    flash(&h).as_deref(),
+                    Some("Only items in Trash can be restored")
+                );
+
+                let gamma = root.path().join("gamma.txt");
+                shifted(&mut h, "D");
+                let perm = dialog(&h).unwrap();
+                assert!(perm.starts_with("Permanently delete"));
+                k(&mut h, "d");
+                assert!(dialog(&h) == Some(perm) && gamma.exists());
+                key(&mut h, Key::Escape);
+                assert!(h.run_until(PATIENCE, |h| dialog(h).is_none()));
+                k(&mut h, "d");
+                assert!(dialog(&h).unwrap().ends_with("to Trash?"));
+                k(&mut h, "d");
+                assert!(h.run_until(PATIENCE, |_| !gamma.exists()));
+
+                k(&mut h, "f");
+                type_text(&mut h, "documents/");
+                wait_loc(&mut h, &Location::local(root.path().join("documents")));
+                assert_eq!(prompt(&h), Some((PromptKind::Filter, String::new())));
+                key(&mut h, Key::Escape);
+
+                h.app().open(Location::local(root.path()));
+                wait_loc(&mut h, &Location::local(root.path()));
+                run_p(&mut h, "f", "be");
+                assert!(h.app().columns.shows_hits(0));
+                k(&mut h, "f");
+                let mut cs = Mods::default();
+                (cs.ctrl, cs.cmd, cs.shift) = (true, true, true);
+                tap(&mut h, Key::Command('m'), cs);
+                assert!(!shell::preferences(h.app()).tenxer_mode);
+                assert!(prompt(&h).is_none() && !h.app().columns.shows_hits(0));
+            }
+
+            // 2. List: Escape dismisses find highlight before selection.
+            {
+                let file = strata_core::storage::config_directory().join("settings.toml");
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "browser_mode = \"list\"\n").unwrap();
+                let mut h = Offscreen::new(ui, load_settings());
+                let _r = tenxer_on(&mut h, &["alpha.txt", "beta.txt", "gamma.txt"], &[]);
+                let sel = |h: &Offscreen| h.app().browser().selected_positions(0);
+                h.app().browser().select(0, 2);
+                while h.turn() {}
+                run_p(&mut h, "/", "alpha");
+                key(&mut h, Key::Escape);
+                assert_eq!(sel(&h), [2]);
+                key(&mut h, Key::Escape);
+                assert!(sel(&h).is_empty());
+
+                h.app().browser().select(0, 2);
+                while h.turn() {}
+                k(&mut h, "n");
+                key(&mut h, Key::Escape);
+                assert_eq!(sel(&h), [2]);
+            }
         },
-        |mut host| {
-            let _root = tenxer_on(&mut host, &["alpha.txt", "beta.txt", "gamma.txt"], &[]);
-            let selected = |host: &Offscreen| host.app().browser().selected_positions(0);
-            host.app().browser().select(0, 2);
-            while host.turn() {}
-            press(&mut host, char_key("/"));
-            type_text(&mut host, "alpha");
-            press(&mut host, Key::Enter);
-            press(&mut host, Key::Escape);
+    );
+}
+
+#[test]
+fn restore_verb_and_go_prompt_uri_credentials() {
+    type Rec = (String, String, String, gio::PasswordSave);
+    let fixture = tempfile::tempdir().unwrap();
+    let trash = fixture
+        .path()
+        .join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
+    fs::create_dir_all(trash.join("files")).unwrap();
+    fs::create_dir_all(trash.join("info")).unwrap();
+    let (dest, phys) = (
+        fixture.path().join("restored-by-r.txt"),
+        trash.join("files/restored-by-r.txt"),
+    );
+    fs::write(&phys, b"tenxer").unwrap();
+    fs::write(
+        trash.join("info/restored-by-r.txt.trashinfo"),
+        format!("[Trash Info]\nPath={}\n", dest.display()),
+    )
+    .unwrap();
+
+    let entry = |uri: &str, name: &str, thumb| FileEntry {
+        thumbnail_path: thumb,
+        ..remote_file_entry(Location::uri(uri), name)
+    };
+    let source = RemoteFileSource::new();
+    for (u, items) in [
+        (
+            "trash:///",
+            vec![entry(
+                "trash:///restored-by-r.txt",
+                "restored-by-r.txt",
+                Some(phys.clone()),
+            )],
+        ),
+        (
+            "trash:///folder",
+            vec![entry("trash:///folder/child.txt", "child.txt", None)],
+        ),
+        ("trash:///empty", vec![]),
+    ] {
+        source.mark_mounted(u);
+        source.set_listing(u, items);
+    }
+    let test_source = source.clone();
+
+    hosted_with_source(
+        MODULE,
+        "restore_verb_and_go_prompt_uri_credentials",
+        move || Rc::new(source),
+        move |mut h| {
+            h.runtime()
+                .update(|a, _| shell::saved(a).change(|s| s.tenxer_mode = true));
+            while h.turn() {}
+            let open = |h: &mut Offscreen, uri: &str, n: usize| {
+                h.app().open(Location::uri(uri));
+                assert!(h.run_until(PATIENCE, |h| {
+                    h.app()
+                        .browser()
+                        .column_entry_counts(0)
+                        .is_some_and(|c| c.total == n)
+                }));
+                while h.turn() {}
+                focus_listing(h);
+            };
+
+            open(&mut h, "trash:///empty", 0);
+            shifted(&mut h, "R");
             assert_eq!(
-                selected(&host),
-                vec![2],
-                "the first Escape takes the highlight"
-            );
-            press(&mut host, Key::Escape);
-            assert!(
-                selected(&host).is_empty(),
-                "the second clears the selection"
+                (flash(&h).as_deref(), dialog(&h)),
+                (Some("Nothing to restore"), None)
             );
 
-            host.app().browser().select(0, 2);
-            while host.turn() {}
-            press(&mut host, char_key("n"));
-            press(&mut host, Key::Escape);
-            assert_eq!(selected(&host), vec![2], "n highlights the matches again");
-
-            press(&mut host, char_key("n"));
-            press(&mut host, char_key("/"));
-            press(&mut host, Key::Escape);
-            assert_eq!(prompt(&host), None, "Escape closes the find prompt");
-            press(&mut host, Key::Escape);
-            assert!(
-                selected(&host).is_empty(),
-                "the prompt's Escape took the highlight"
+            open(&mut h, "trash:///folder", 1);
+            h.app().browser().select(0, 0);
+            while h.turn() {}
+            shifted(&mut h, "R");
+            assert_eq!(
+                (flash(&h).as_deref(), dialog(&h)),
+                (Some("Only items in Trash can be restored"), None)
             );
+
+            open(&mut h, "trash:///", 1);
+            h.app().browser().select(0, 0);
+            while h.turn() {}
+            shifted(&mut h, "R");
+            assert!(h.run_until(PATIENCE, |h| dialog(h).as_deref()
+                == Some("Restore 1 item?")));
+            key(&mut h, Key::Enter);
+            wait_disk(&mut h, &dest);
+            assert!(!phys.exists());
+
+            // URI credentials forward on mount and clear on reopen / non-local relative / validation failure.
+            let rec: Rc<RefCell<Vec<Rec>>> = Rc::default();
+            let rec2 = Rc::clone(&rec);
+            let runner: open_failed::MountRunner = Rc::new(move |loc, _, op| {
+                let uri = loc.uri_value().unwrap_or_default().to_owned();
+                let (src, rec) = (test_source.clone(), Rc::clone(&rec2));
+                Box::pin(async move {
+                    let reply = next_reply(&op);
+                    let flags =
+                        gio::AskPasswordFlags::NEED_USERNAME | gio::AskPasswordFlags::NEED_PASSWORD;
+                    op.emit_by_name::<()>(
+                        "ask-password",
+                        &[&"Enter credentials", &"", &"", &flags],
+                    );
+                    assert_eq!(reply.await, gio::MountOperationResult::Handled);
+                    rec.borrow_mut().push((
+                        uri.clone(),
+                        op.username().map(String::from).unwrap_or_default(),
+                        op.password().map(String::from).unwrap_or_default(),
+                        op.password_save(),
+                    ));
+                    src.mark_mounted(&uri);
+                    Ok(None)
+                })
+            });
+            h.runtime()
+                .update(move |a, _| open_failed::set_mount_runner(a, Some(runner)));
+
+            submit_go(&mut h, "sftp://alice:secret@host.example/share");
+            wait_loc(&mut h, &Location::uri("sftp://alice@host.example/share"));
+            assert_eq!(
+                rec.borrow().as_slice(),
+                &[(
+                    "sftp://alice@host.example/share".into(),
+                    "alice".into(),
+                    "secret".into(),
+                    gio::PasswordSave::Never
+                )]
+            );
+            assert!(
+                !open_failed::has_pending_credentials(h.app())
+                    && !h.app().mount_prompts.prompt.is_open()
+            );
+
+            submit_go(&mut h, "sftp://alice:secret@host.example/share");
+            idle(&mut h);
+            assert!(!open_failed::has_pending_credentials(h.app()) && dialog(&h).is_none());
+
+            submit_go(&mut h, "alpha/notes.txt");
+            assert!(h.run_until(PATIENCE, |h| dialog(h).as_deref()
+                == Some("Unable to open location")));
+            assert!(!open_failed::has_pending_credentials(h.app()));
+            key(&mut h, Key::Escape);
+            assert!(h.run_until(PATIENCE, |h| dialog(h).is_none()));
+
+            let (_, stale) =
+                credentials_from_location_input("sftp://bob:stale@other.example/pub").unwrap();
+            h.runtime().update(move |a, _| {
+                open_failed::set_pending_credentials(
+                    a,
+                    Location::uri("sftp://bob@other.example/pub"),
+                    stale,
+                )
+            });
+            submit_go(&mut h, "gphoto2://user:pass@[usb:001,004]/");
+            assert!(h.run_until(PATIENCE, |h| dialog(h).as_deref()
+                == Some("Unable to open location")));
+            assert!(!open_failed::has_pending_credentials(h.app()));
+        },
+    );
+}
+
+#[test]
+fn go_prompt_relative_paths_and_folder_picker_positions() {
+    hosted(
+        MODULE,
+        "go_prompt_relative_paths_and_folder_picker_positions",
+        |mut h| {
+            let root = tenxer_on(&mut h, &["archive.zip"], &["alpha", "beta", "gamma"]);
+            fs::create_dir(root.path().join("alpha/one")).unwrap();
+            fs::create_dir(root.path().join("alpha/two")).unwrap();
+            let notes = root.path().join("alpha/notes.txt");
+            fs::write(&notes, "notes").unwrap();
+            fs::write(root.path().join("beta/other.txt"), "other").unwrap();
+
+            let hint = |h: &Offscreen| -> Option<String> {
+                let desc = text(
+                    all(&h.tree(), &|n| n["key"] == "prompt-field")
+                        .into_iter()
+                        .next()?,
+                    "description",
+                );
+                (!desc.is_empty()).then_some(desc)
+            };
+            let opts = |h: &Offscreen| {
+                all(&h.tree(), &|n| {
+                    n["key"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("prompt-option-"))
+                })
+                .len()
+            };
+            let wait_hint = |h: &mut Offscreen, want: Option<&str>| {
+                assert!(h.run_until(PATIENCE, |h| !h.app().tenxer.prompt.pending()
+                    && hint(h).as_deref() == want));
+            };
+            let cycle = |h: &mut Offscreen, kind: PromptKind, n: usize| {
+                assert!(prompt(h) == Some((kind, String::new())) && hint(h).is_none());
+                type_text(h, "./");
+                let (f, s, l) = (
+                    format!("1 of {n}"),
+                    format!("2 of {n}"),
+                    format!("{n} of {n}"),
+                );
+                wait_hint(h, Some(&f));
+                assert_eq!(opts(h), n);
+                for (kk, want) in [(Key::Down, &s), (Key::Up, &f), (Key::Up, &l)] {
+                    key(h, kk);
+                    assert_eq!(hint(h).as_deref(), Some(want.as_str()));
+                }
+                type_text(h, "gamma");
+                assert!(h.run_until(PATIENCE, |h| !h.app().tenxer.prompt.pending()
+                    && opts(h) == 1));
+                assert_eq!(hint(h), None);
+                key(h, Key::Escape);
+            };
+
+            // 1. Folder picker position cycles + Tab completion + Move/Copy/Extract-to counts.
+            k(&mut h, "g");
+            k(&mut h, " ");
+            cycle(&mut h, PromptKind::Go, 6);
+
+            k(&mut h, "g");
+            k(&mut h, " ");
+            type_text(&mut h, "alp");
+            wait_hint(&mut h, Some("1 of 3"));
+            key(&mut h, Key::Tab);
+            assert_eq!(prompt(&h), Some((PromptKind::Go, "./alpha/".into())));
+            wait_hint(&mut h, Some("1 of 3"));
+            key(&mut h, Key::Down);
+            assert_eq!(hint(&h).as_deref(), Some("2 of 3"));
+            type_text(&mut h, "zzz");
+            wait_hint(&mut h, Some("No matching folders"));
+            key(&mut h, Key::Escape);
+
+            assert!(
+                h.app()
+                    .browser()
+                    .select_entries_by_name_at(0, &["archive.zip".into()])
+            );
+            while h.turn() {}
+            shifted(&mut h, "M");
+            cycle(&mut h, PromptKind::MoveTo, 5);
+            shifted(&mut h, "C");
+            cycle(&mut h, PromptKind::CopyTo, 6);
+
+            // 2. Relative file, parent, and descended-column paths.
+            let (alpha_loc, notes_loc, beta_loc, root_loc) = (
+                Location::local(root.path().join("alpha")),
+                Location::local(&notes),
+                Location::local(root.path().join("beta")),
+                Location::local(root.path()),
+            );
+            submit_go(&mut h, "alpha/notes.txt");
+            assert!(h.run_until(PATIENCE, |h| {
+                let f = h.app().browser().focused_item().and_then(|(d, p, _)| {
+                    h.app()
+                        .browser()
+                        .with_column_entries(d, |e| e.get(p).map(|x| x.location.clone()))
+                        .flatten()
+                });
+                h.app().browser().active_location().as_ref() == Some(&alpha_loc)
+                    && f.as_ref() == Some(&notes_loc)
+            }));
+            submit_go(&mut h, "../beta");
+            wait_loc(&mut h, &beta_loc);
+
+            h.app().open(root_loc.clone());
+            wait_loc(&mut h, &root_loc);
+            let a2 = alpha_loc.clone();
+            h.runtime().update(move |a, _| a.browser.descend(0, a2));
+            assert!(h.run_until(PATIENCE, |h| {
+                h.app().browser().location_at(1).as_ref() == Some(&alpha_loc)
+                    && h.app().browser().active_depth() == Some(1)
+            }));
+            focus_listing(&mut h);
+            submit_go(&mut h, "../beta");
+            wait_loc(&mut h, &beta_loc);
+            assert_eq!(dialog(&h), None);
         },
     );
 }

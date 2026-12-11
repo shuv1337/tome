@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{El, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant};
-use strata_core::model::{FolderSort, NameComparison, SortDirection, SortKey, ViewPreferences};
+use rune::{Cursor, El, Tx, col, el, icon, row, spacer, text};
+use strata_core::model::{FolderSort, NameComparison, SortKey, ViewPreferences};
 use strata_desktop::settings::folder_sort_policy::{self, DefaultSort};
-use strata_kit::{icons::IconName, look::Look};
+use strata_kit::{icons::IconName, look::Look, typography};
 
 use super::{Open, close};
 use crate::{
@@ -15,8 +14,6 @@ use crate::{
 };
 
 pub(super) const SURFACE: &str = "sort-menu";
-const ASCENDING: &str = "sort-ascending";
-const DESCENDING: &str = "sort-descending";
 const NATURAL: &str = "sort-natural";
 const ALPHABETICAL: &str = "sort-alphabetical";
 const CASE_SENSITIVE: &str = "sort-case-sensitive";
@@ -41,7 +38,7 @@ pub(super) const FIELDS: [(&str, SortKey, &str); 10] = [
 struct Shown {
     prefs: ViewPreferences,
     fields: Vec<(&'static str, SortKey, &'static str)>,
-    list: bool,
+    is_recent: bool,
     make_default: bool,
     reset: bool,
 }
@@ -51,13 +48,14 @@ impl Shown {
         let browser = &app.browser;
         let prefs = browser.column_preferences(open.depth).unwrap_or_default();
         let location = browser.location_at(open.depth);
+        let is_recent = location.as_ref().is_some_and(|at| at.is_recent_root());
         let fields = FIELDS
             .into_iter()
             .filter(|(_, key, _)| match key {
                 SortKey::DeviceOrder => location
                     .as_ref()
                     .is_some_and(|at| at.is_camera_photo_root()),
-                SortKey::Recency => location.as_ref().is_some_and(|at| at.is_recent_root()),
+                SortKey::Recency => is_recent,
                 _ => true,
             })
             .collect();
@@ -68,7 +66,7 @@ impl Shown {
         Self {
             prefs,
             fields,
-            list: open.list,
+            is_recent,
             make_default,
             reset: matches!(folder_sort, FolderSort::Saved(..)),
         }
@@ -81,23 +79,13 @@ impl Shown {
         )
     }
 
-    fn direction_live(&self) -> bool {
-        !matches!(
-            self.prefs.sort_key,
-            SortKey::Unsorted | SortKey::DeviceOrder
-        )
-    }
-
     fn folders_live(&self) -> bool {
-        self.prefs.sort_key != SortKey::Recency
+        !self.is_recent && self.prefs.sort_key != SortKey::Recency
     }
 
     /// The rows the keys move through, in order: the sensitive ones that show.
     fn stops(&self) -> Vec<&'static str> {
         let mut stops: Vec<_> = self.fields.iter().map(|(_, _, key)| *key).collect();
-        if self.list && self.direction_live() {
-            stops.extend([ASCENDING, DESCENDING]);
-        }
         if self.names_live() {
             stops.extend([NATURAL, ALPHABETICAL, CASE_SENSITIVE]);
         }
@@ -128,7 +116,8 @@ pub(super) fn build(app: &App, frame: &mut Frame<'_, App>) {
     let labels = &app.sort.labels;
     let prefs = shown.prefs;
     let mut body = col()
-        .w(300.0)
+        .min_w(0.0)
+        .items_stretch()
         .padding(look.space.sm)
         .gap(look.space.xxs)
         .child(heading(look, &labels.sort_by))
@@ -142,11 +131,6 @@ pub(super) fn build(app: &App, frame: &mut Frame<'_, App>) {
                 },
             )
         }));
-    if shown.list {
-        body = body
-            .child(separator(look))
-            .children(direction_rows(app, &shown));
-    }
     body = body
         .child(separator(look))
         .child(heading(look, &labels.name_order))
@@ -174,6 +158,7 @@ pub(super) fn build(app: &App, frame: &mut Frame<'_, App>) {
         anchor: open.anchor.clone(),
         kind: Kind::Menu,
         label: labels.choose.clone(),
+        min_width: 300.0,
         stops: shown.stops(),
         own_arrows: &[],
         listing: shell::view_focus(app),
@@ -209,39 +194,6 @@ fn field_row(app: &App, key: SortKey, row_key: &'static str) -> Row {
         sensitive: true,
         press,
     }
-}
-
-fn direction_rows(app: &App, shown: &Shown) -> Vec<El> {
-    let labels = &app.sort.labels;
-    let ascending = shown.prefs.sort_direction == SortDirection::Ascending;
-    let row = |key, name, checked, press| Row {
-        key,
-        role: "menuitemradio",
-        name,
-        description: None,
-        checked,
-        sensitive: shown.direction_live(),
-        press,
-    };
-    vec![
-        option(
-            &app.look,
-            row(ASCENDING, labels.ascending.clone(), ascending, |app, _| {
-                direction(app, SortDirection::Ascending);
-            }),
-        ),
-        option(
-            &app.look,
-            row(
-                DESCENDING,
-                labels.descending.clone(),
-                !ascending,
-                |app, _| {
-                    direction(app, SortDirection::Descending);
-                },
-            ),
-        ),
-    ]
 }
 
 fn name_rows(app: &App, shown: &Shown) -> Vec<El> {
@@ -340,28 +292,53 @@ fn option(look: &Look, row_of: Row) -> El {
     let checked = row_of.checked;
     let check = look.icon(IconName::Check);
     let press = row_of.press;
-    let built = Button::new(name.clone())
-        .variant(ButtonVariant::Ghost)
-        .disabled(!row_of.sensitive)
-        .label_with(move |font, ink| {
-            row()
-                .grow(1.0)
-                .gap(8.0)
-                .child(text(name).font(font).color(ink).grow(1.0))
-                .children(checked.then(|| icon(check, 16.0).color(ink)))
-        })
-        .on_press_tx(move |app: &mut App, tx: &mut Tx| press(app, tx))
-        .build(kit)
+    let min_h = look
+        .frame
+        .control
+        .max(typography::line_of(kit.ty.ui_medium) + 2.0 * look.space.xs);
+    let mut built = row()
         .w_full()
-        .role(row_of.role);
-    let built = if row_of.role == "menuitem" {
+        .min_w(0.0)
+        .min_h(min_h)
+        .px(look.space.md)
+        .py(look.space.xs)
+        .gap(look.space.md)
+        .items_center()
+        .radius(kit.radius.md)
+        .role(row_of.role)
+        .label(name.clone())
+        .child(
+            text(name)
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        );
+    if checked {
+        built = built.child(spacer().a11y_hidden()).child(
+            icon(check, look.icon_size.md)
+                .color(kit.c.text_base)
+                .a11y_hidden(),
+        );
+    }
+    if row_of.role != "menuitem" {
+        built = built.checked(checked);
+    }
+    if let Some(description) = row_of.description {
+        built = built.description(description);
+    }
+    let built = if row_of.sensitive {
         built
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover(kit.c.hover)
+            .press(kit.c.pressed)
+            .focus_ring(2.0, -2.0, kit.alpha(kit.c.border_focus, 0.6))
+            .on_press_tx(move |app: &mut App, tx: &mut Tx| press(app, tx))
     } else {
-        built.checked(checked)
-    };
-    let built = match row_of.description {
-        Some(description) => built.description(description),
-        None => built,
+        built.disabled(true).layer_opacity(0.5)
     };
     buttons::on_return(row_of.key, built)
 }
@@ -370,6 +347,9 @@ fn heading(look: &Look, words: &str) -> El {
     text(words.to_owned())
         .font(look.ty.heading)
         .color(look.kit.c.text_muted)
+        .shrink()
+        .min_w(0.0)
+        .truncate()
         .px(look.space.sm)
         .py(look.space.xs)
 }
@@ -396,12 +376,6 @@ fn field(app: &mut App, key: SortKey) {
         .column_preferences(depth)
         .is_some_and(|prefs| prefs.sort_key == key);
     browser.set_sort_key(depth, if active { SortKey::Unsorted } else { key });
-}
-
-fn direction(app: &mut App, direction: SortDirection) {
-    if let Some(depth) = depth(app) {
-        app.browser.clone().set_sort_direction(depth, direction);
-    }
 }
 
 fn names(app: &mut App, change: fn(&mut NameComparison)) {
@@ -443,7 +417,7 @@ fn make_default(app: &mut App, tx: &mut Tx) {
     };
     let mut defaults = browser.preferences();
     defaults.set_sort_options(options);
-    browser.apply_default_preferences(defaults);
+    shell::sync_default_preferences(app, defaults);
     if let Some(prune) = prune {
         folder_views::change_sorts(app, |views| prune.apply(views), tx);
     }

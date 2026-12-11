@@ -21,6 +21,7 @@ mod probe {
     use rune::{col, text};
     use serde_json::{Value, json};
     use strata_platform::foreign_parent::{self, Options, Outcome, Parent};
+    #[cfg(feature = "test-support")]
     use strata_platform::transfer::Transfer;
 
     static AS_IF_OLD: AtomicBool = AtomicBool::new(false);
@@ -66,7 +67,14 @@ mod probe {
     }
 
     fn p0_windows() -> Option<usize> {
-        Transfer::current().map(|t| t.attached_windows())
+        #[cfg(feature = "test-support")]
+        {
+            Transfer::current().map(|t| t.attached_windows())
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            None
+        }
     }
 
     /// The outcome's variant names, for the tests to match on.
@@ -119,6 +127,7 @@ mod probe {
 
     fn options(modal: bool) -> Options<Chooser> {
         let options = Options::new().modal(modal).on_lost(on_lost);
+        #[cfg(feature = "test-support")]
         if AS_IF_OLD.load(Ordering::Relaxed) {
             return options.as_if_no_shared_display();
         }
@@ -144,6 +153,8 @@ mod probe {
         }
         let parent = parse(key, parent);
         let title: &'static str = Box::leak(format!("chooser {key}").into_boxed_str());
+        let visible = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
         let app = App::new(AppSpec::new(
             title,
             (420.0, 300.0),
@@ -151,7 +162,7 @@ mod probe {
             chooser_view,
         ))
         .window_options(WindowOptions {
-            visible: false,
+            visible,
             ..WindowOptions::default()
         })
         .on_close(on_close);
@@ -163,7 +174,9 @@ mod probe {
             .on_window(move |w| {
                 let outcome = foreign_parent::apply(w, &handle, &parent, options);
                 applied(&k, &outcome);
-                w.show();
+                if !visible {
+                    w.show();
+                }
             })
             .on_ready({
                 let k = key.to_owned();

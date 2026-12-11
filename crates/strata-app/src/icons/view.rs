@@ -78,7 +78,9 @@ fn tooltip_version_for(app: &App, row: Option<&Row>) -> u64 {
 }
 
 fn tooltip_text_for(row: Option<&Row>, rcx: &RowCx<'_>, truncated: bool) -> Option<String> {
-    details::entry_tooltip(rcx.entry.name, row.map(Row::facts), true, || truncated)
+    details::entry_tooltip(rcx.entry.shown_name(), row.map(Row::facts), true, || {
+        truncated
+    })
 }
 
 fn tooltip_version(app: &App, rcx: &RowCx<'_>) -> u64 {
@@ -104,7 +106,7 @@ fn results_tooltip_text(app: &App, rcx: &RowCx<'_>, truncated: bool) -> Option<S
 pub(crate) fn results() -> IconsGrid<App> {
     IconsGrid::new(
         VIEW,
-        single::results::<Icons>,
+        |app: &App| crate::peek::rows(single::results::<Icons>(app)),
         |app: &App| IconsParts {
             source: app.filter.pane.source(),
             collection: app.filter.pane.collection(),
@@ -141,9 +143,10 @@ pub(crate) fn results() -> IconsGrid<App> {
 pub(super) fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     let scale = frame.cx.env().scale;
     app.icons.single.set_scale(scale);
+    let wheel_zoom = !app.browser.is_chooser_mode();
     let body = match app.filter.pane.shows() {
-        true => results().scale(scale).build(app),
-        false => grid().scale(scale).build(app),
+        true => results().scale(scale).wheel_zoom(wheel_zoom).build(app),
+        false => grid().scale(scale).wheel_zoom(wheel_zoom).build(app),
     };
     Some(single::group::<Icons>(app, body, None))
 }

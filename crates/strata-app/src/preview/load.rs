@@ -15,8 +15,9 @@ use strata_components::{
     viewers::archive::PromptState,
 };
 use strata_core::{
+    file_activity,
     i18n::{file_size, tr},
-    model::FileEntry,
+    model::{FileEntry, Location},
     util::modified_date,
 };
 use strata_desktop::settings::{
@@ -25,8 +26,8 @@ use strata_desktop::settings::{
 use strata_fs::{
     adapters::LocalPreviewProvider,
     services::{
-        DocumentLayout, INCORRECT_ARCHIVE_PASSWORD, LoadHandle, MediaPreviewSize, Preview,
-        PreviewContent, PreviewEvent, PreviewProvider, PreviewRequest, PreviewRequestId,
+        DocumentLayout, INCORRECT_ARCHIVE_PASSWORD, LoadHandle, MediaPreviewSize, ModelPalette,
+        Preview, PreviewContent, PreviewEvent, PreviewProvider, PreviewRequest, PreviewRequestId,
         SecretString, normalize_preview_text,
     },
 };
@@ -40,7 +41,7 @@ use strata_preview::sandbox::{DocumentFormat, MediaPreviewBackend, polaris_gpu_a
 use super::{
     archive,
     document::{DocumentSpec, RenderedDocument, diagram_palette},
-    model, pictures, sheet,
+    model, pictures, route, sheet,
     viewer::{CodeSource, RenderedBody, Viewer, build_code_state},
 };
 use crate::{
@@ -53,6 +54,9 @@ use crate::{
 pub(super) const TEXT_BYTE_LIMIT: usize = 1024 * 1024;
 const PREVIEW_SPINNER_DELAY: Duration = Duration::from_millis(120);
 pub(super) const DEFAULT_MEDIA_EDGE: i32 = 520;
+/// Maximum consecutive immediate retries when `HELD_FOR_OPERATION` arrives after
+/// `file_activity::is_releasing()` has already returned to `false`.
+const MAX_HELD_RETRIES: u8 = 3;
 
 thread_local! {
     static HIGHLIGHTER: RefCell<Option<Highlighter>> = const { RefCell::new(None) };
@@ -116,6 +120,7 @@ pub(super) struct Loader {
     highlighter: Option<Highlighter>,
     blocks: Option<CodeBlocks>,
     last_editor: Option<Editor>,
+    last_model_palette: Option<ModelPalette>,
     next_request: u64,
     pub(super) current_request: Option<PreviewRequestId>,
     active_load: Option<LoadHandle>,
@@ -123,6 +128,7 @@ pub(super) struct Loader {
     pub(super) defer_on_resume: bool,
     pub(super) focus_archive_on_ready: bool,
     pub(super) focus_archive_request: Option<PreviewRequestId>,
+    held_retry: Option<(Location, u8)>,
 }
 
 impl Loader {
@@ -141,6 +147,7 @@ impl Loader {
             highlighter: None,
             blocks: None,
             last_editor: None,
+            last_model_palette: None,
             next_request: 1,
             current_request: None,
             active_load: None,
@@ -148,6 +155,7 @@ impl Loader {
             defer_on_resume: false,
             focus_archive_on_ready: false,
             focus_archive_request: None,
+            held_retry: None,
         }
     }
 
@@ -187,6 +195,23 @@ impl Loader {
         self.focus_archive_request.take() == Some(expected)
     }
 
+    pub(super) fn reset_held_retry(&mut self) {
+        self.held_retry = None;
+    }
+
+    fn next_held_retry(&mut self, location: &Location) -> bool {
+        let attempts = match &self.held_retry {
+            Some((previous, count)) if previous == location => *count,
+            _ => 0,
+        };
+        if attempts >= MAX_HELD_RETRIES {
+            self.held_retry = Some((location.clone(), MAX_HELD_RETRIES));
+            return false;
+        }
+        self.held_retry = Some((location.clone(), attempts + 1));
+        true
+    }
+
     pub(super) fn sync_theme(&mut self, look: &Look) {
         let current = editor(look);
         if self.last_editor == Some(current) {
@@ -196,6 +221,12 @@ impl Loader {
         if let Some(highlighter) = &self.highlighter {
             highlighter.set_theme(Arc::new(syntect_theme(look)));
         }
+    }
+
+    pub(super) fn note_model_palette(&mut self, palette: ModelPalette) -> bool {
+        self.last_model_palette
+            .replace(palette)
+            .is_some_and(|previous| previous != palette)
     }
 
     pub(super) fn poll_blocks(&mut self) -> bool {
@@ -267,6 +298,7 @@ fn icon_for(entry: &FileEntry) -> IconName {
 }
 
 pub(super) fn start(app: &mut App, entry: FileEntry) {
+    app.preview.loader.reset_held_retry();
     let render_document = shell::preferences(app).render_documents_by_default;
     app.preview.document_view = if render_document {
         DocumentView::Rendered
@@ -277,16 +309,24 @@ pub(super) fn start(app: &mut App, entry: FileEntry) {
 }
 
 pub(super) fn start_with_password(app: &mut App, entry: FileEntry, password: SecretString) {
+    app.preview.loader.reset_held_retry();
     let render_document = shell::preferences(app).render_documents_by_default;
     start_request(app, entry, render_document, Some(password));
 }
 
 pub(super) fn reload_rendered(app: &mut App, entry: FileEntry) {
+    app.preview.loader.reset_held_retry();
     app.preview.document_view = DocumentView::Rendered;
     start_request(app, entry, true, None);
 }
 
 pub(super) fn reload_keeping_view(app: &mut App, entry: FileEntry) {
+    app.preview.loader.reset_held_retry();
+    let render_document = app.preview.document_view == DocumentView::Rendered;
+    start_request(app, entry, render_document, None);
+}
+
+fn reload_keeping_view_retry(app: &mut App, entry: FileEntry) {
     let render_document = app.preview.document_view == DocumentView::Rendered;
     start_request(app, entry, render_document, None);
 }
@@ -297,17 +337,22 @@ fn start_request(
     render_document: bool,
     archive_password: Option<SecretString>,
 ) {
+    super::ensure_operations_watch(app);
+    app.preview.released_from = None;
     app.preview.header_source = Some((entry.clone(), None));
     app.preview.header = identity_for(&app.look, &entry, None);
     let later = app.preview.loader.later.clone();
     app.preview.raw.load(&entry, later);
     let focus_archive = std::mem::replace(&mut app.preview.loader.focus_archive_on_ready, false);
     app.preview.loader.cancel();
+    let model_palette = model::palette(&app.look);
+    app.preview.loader.last_model_palette = Some(model_palette);
     if app.preview.drawer.is_suspended() {
         app.preview.loader.defer_on_resume = true;
         app.preview.loader.focus_archive_on_ready = focus_archive;
         app.preview.viewer.stop();
         app.preview.viewer = Viewer::Empty;
+        app.preview.outgoing_audio_art = None;
         return;
     }
     let request_id = PreviewRequestId(app.preview.loader.next_request);
@@ -322,8 +367,12 @@ fn start_request(
     let emit = Rc::new(move |event: PreviewEvent| {
         later.then(move |app: &mut App, tx: &mut Tx| on_event(app, request_id, event, tx));
     });
+    if matches!(app.preview.viewer, Viewer::Decoding(_)) {
+        app.preview.viewer = Viewer::Empty;
+    }
     if let Some(frame) = model::opening(app, &entry) {
         app.preview.viewer.stop();
+        app.preview.outgoing_audio_art = None;
         app.preview.viewer = frame;
     }
     let request = PreviewRequest {
@@ -333,12 +382,92 @@ fn start_request(
         render_document,
         pdf_page: 0,
         media_size: MediaPreviewSize::for_viewport(DEFAULT_MEDIA_EDGE, DEFAULT_MEDIA_EDGE, 1),
-        model_palette: model::palette(&app.look),
+        model_palette,
         model_view: Default::default(),
         archive_password,
     };
     let handle = app.preview.loader.provider.load(request, emit);
     app.preview.loader.active_load = Some(handle);
+}
+
+fn uses_model_palette(entry: &FileEntry) -> bool {
+    strata_fs::services::is_model(entry)
+        || strata_fs::services::route_preview::RouteFormat::for_name(&entry.native_name).is_some()
+}
+
+/// Re-renders (or marks deferred while narrow-suspended) an open model or route preview
+/// when the active `ModelPalette` changes.
+pub(super) fn sync_palette(app: &mut App) -> bool {
+    let palette = model::palette(&app.look);
+    if !app.preview.loader.note_model_palette(palette) {
+        return false;
+    }
+    reload_for_palette(app)
+}
+
+fn reload_for_palette(app: &mut App) -> bool {
+    if !app.preview.enabled
+        || app.preview.reload_on_tab_shown
+        || app.preview.focus_timer.borrow().is_some()
+    {
+        return false;
+    }
+    let Some(entry) = app.preview.current.clone().filter(uses_model_palette) else {
+        return false;
+    };
+    if app.preview.drawer.is_suspended() {
+        defer_palette_reload(app);
+        return false;
+    }
+    if !app.preview.drawer.is_open() {
+        return false;
+    }
+    if app.preview.loader.is_active() || matches!(app.preview.viewer, Viewer::Decoding(_)) {
+        reload_keeping_view(app, entry);
+        return true;
+    }
+    match &app.preview.viewer {
+        Viewer::Model(model) if model.shows(&entry) => model::rerender(app),
+        Viewer::Route(route) if route.shows(&entry) => route::rerender(app),
+        _ => false,
+    }
+}
+
+fn defer_palette_reload(app: &mut App) {
+    match &mut app.preview.viewer {
+        Viewer::Model(model) if model.state.failed().is_none() => {
+            model.invalidate_render();
+            app.preview.loader.defer_on_resume = true;
+        }
+        Viewer::Route(route) => {
+            route.invalidate_render();
+            app.preview.loader.defer_on_resume = true;
+        }
+        Viewer::Decoding(_) => {
+            app.preview.loader.defer_on_resume = true;
+        }
+        _ if app.preview.loader.is_active() => {
+            app.preview.loader.cancel();
+            app.preview.loader.defer_on_resume = true;
+        }
+        _ => {}
+    }
+}
+
+/// Reloads a deferred preview when drawer space returns, preserving model camera or route state.
+pub(super) fn resume_deferred(app: &mut App, entry: FileEntry) {
+    let in_place = match &app.preview.viewer {
+        Viewer::Model(model)
+            if model.shows(&entry) && model.state.has_image() && model.state.failed().is_none() =>
+        {
+            model::rerender(app)
+        }
+        Viewer::Route(route) if route.shows(&entry) => route::rerender(app),
+        _ => false,
+    };
+    if !in_place {
+        start(app, entry);
+    }
 }
 
 fn schedule_spinner(app: &mut App, expected: PreviewRequestId) {
@@ -386,6 +515,9 @@ pub(super) fn on_event(
         PreviewEvent::Ready(loaded) => {
             app.preview.loader.active_load = None;
             app.preview.loader.current_request = None;
+            if !defers_secondary_load(&loaded.content) {
+                app.preview.loader.reset_held_retry();
+            }
             render_ready(app, loaded, tx);
             super::wake_if_focus_handoff(app, tx);
             true
@@ -393,6 +525,7 @@ pub(super) fn on_event(
         PreviewEvent::NeedsPassword { entry, .. } => {
             app.preview.loader.active_load = None;
             app.preview.loader.current_request = None;
+            app.preview.loader.reset_held_retry();
             render_password_prompt(app, (expected, &entry), None, tx);
             super::wake_if_focus_handoff(app, tx);
             true
@@ -414,6 +547,7 @@ fn render_password_prompt(
     tx: &mut Tx,
 ) {
     let focus = app.preview.loader.take_focus_archive(expected);
+    app.preview.outgoing_audio_art = None;
     app.preview.header_source = Some((entry.clone(), None));
     app.preview.header = identity_for(&app.look, entry, None);
     let mut prompt = match std::mem::replace(&mut app.preview.viewer, Viewer::Empty) {
@@ -432,24 +566,74 @@ fn render_password_prompt(
     app.preview.viewer = Viewer::ArchivePrompt(prompt);
 }
 
+fn defers_secondary_load(content: &PreviewContent) -> bool {
+    matches!(
+        content,
+        PreviewContent::SandboxedMedia { .. }
+            | PreviewContent::Pdf { .. }
+            | PreviewContent::Model { .. }
+    )
+}
+
+pub(super) fn handle_held_for_operation(app: &mut App, entry: &FileEntry, tx: &mut Tx) -> bool {
+    if !app.preview.enabled {
+        return false;
+    }
+    if !file_activity::is_releasing() {
+        if !app.preview.loader.next_held_retry(&entry.location) {
+            return false;
+        }
+        app.preview.viewer.stop();
+        app.preview.viewer = Viewer::Empty;
+        reload_keeping_view_retry(app, entry.clone());
+        tx.wake_after(Duration::ZERO);
+        return true;
+    }
+    super::ensure_operations_watch(app);
+    app.preview.loader.cancel();
+    app.preview.loader.reset_held_retry();
+    app.preview.viewer.stop();
+    app.preview.viewer = Viewer::Empty;
+    app.preview.outgoing_audio_art = None;
+    app.preview.released_from = Some(super::Released::Entry {
+        entry: Box::new(entry.clone()),
+        depth: app.preview.current_depth,
+    });
+    tx.wake_after(Duration::ZERO);
+    true
+}
+
 fn render_failed(
     app: &mut App,
     (expected, entry): (PreviewRequestId, &FileEntry),
     message: &str,
     tx: &mut Tx,
 ) {
+    if message == file_activity::HELD_FOR_OPERATION {
+        let focus_archive = app.preview.loader.take_focus_archive(expected);
+        if focus_archive {
+            app.preview.loader.focus_archive_on_ready = true;
+        }
+        if handle_held_for_operation(app, entry, tx) {
+            return;
+        }
+        app.preview.loader.focus_archive_on_ready = false;
+    }
     if message == INCORRECT_ARCHIVE_PASSWORD {
         render_password_prompt(app, (expected, entry), Some(tr(message)), tx);
         return;
     }
     let _ = app.preview.loader.take_focus_archive(expected);
     app.preview.viewer.stop();
-    let offers_open = message == strata_preview::sandbox::PDF_PASSWORD_PROTECTED;
-    app.preview.viewer = Viewer::Message {
-        title: tr("Preview unavailable"),
-        detail: Some(tr(message)),
-        can_open: offers_open,
-    };
+    app.preview.outgoing_audio_art = None;
+    let offers_open = !app.browser.is_chooser_mode()
+        && message == strata_preview::sandbox::PDF_PASSWORD_PROTECTED;
+    if !offers_open && let Some(family) = super::media::sequence::named_family(entry) {
+        app.preview.viewer = super::media::failed(app, entry.clone(), family, message, tx);
+        return;
+    }
+    app.preview.media_checks.stop();
+    app.preview.viewer = Viewer::unavailable_message(message, offers_open);
 }
 
 pub(super) fn render_ready(app: &mut App, loaded: Preview, tx: &mut Tx) {
@@ -458,11 +642,15 @@ pub(super) fn render_ready(app: &mut App, loaded: Preview, tx: &mut Tx) {
     app.preview.header_source = Some((loaded.entry.clone(), Some(loaded.content_type.clone())));
     app.preview.header = identity_for(&app.look, &loaded.entry, Some(&loaded.content_type));
     app.preview.viewer = build_ready_viewer(app, loaded, focus_archive, tx);
+    app.preview.outgoing_audio_art = None;
     if !matches!(app.preview.viewer, Viewer::Media(_)) {
         app.preview.media_checks.stop();
     }
     app.preview.viewer.reset_viewport(tx);
     reapply_active_find(app, tx);
+    if super::is_relative_header_live(app) && !app.preview.dates.is_armed() {
+        tx.wake_after(Duration::ZERO);
+    }
 }
 
 fn build_ready_viewer(app: &mut App, loaded: Preview, focus_archive: bool, tx: &mut Tx) -> Viewer {

@@ -50,6 +50,46 @@ pub const PLACEHOLDER: IconSet = IconSet {
     all: &PLACEHOLDERS,
 };
 
+/// Prefix shared by Catppuccin file-type icons (`16×16`, stroke-width `1`).
+pub const CATPPUCCIN_PREFIX: &str = "strata-ctp-";
+
+/// Whether `icon` is a Catppuccin file-type icon (`strata-ctp-*`).
+pub fn is_catppuccin(icon: &Icon) -> bool {
+    icon.name.starts_with(CATPPUCCIN_PREFIX)
+}
+
+/// Visual context controlling optical stroke-weight compensation for vector icons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IconStrokeContext {
+    /// Lists, columns, and chrome (`1.0×` base weight, thinned above 64 logical pt).
+    #[default]
+    Interface,
+    /// Icons-view tiles (`0.5×` base weight for Lucide, `2/3×` for Catppuccin, thinned above 64 pt).
+    Grid,
+}
+
+/// Optical [`rune::El::icon_stroke_scale`] multiplier for `icon` drawn at `points` in `context`.
+///
+/// Icons-view tiles halve Lucide's 2-on-24 stroke weight (`0.5×`) while equalizing Catppuccin's
+/// 1-on-16 strokes by `4/3` (`0.5 × 4/3 = 2/3`), and sizes above 64 logical pt thin by
+/// `(64 / size)^0.35`.
+pub fn stroke_scale(icon: &Icon, points: f32, context: IconStrokeContext) -> f32 {
+    let base = match context {
+        IconStrokeContext::Interface => 1.0_f32,
+        IconStrokeContext::Grid => 0.5_f32,
+    };
+    let large = if points.is_finite() && points > 64.0 {
+        (64.0_f32 / points).powf(0.35)
+    } else {
+        1.0
+    };
+    let catppuccin = match (context, is_catppuccin(icon)) {
+        (IconStrokeContext::Grid, true) => 4.0_f32 / 3.0_f32,
+        _ => 1.0,
+    };
+    base * large * catppuccin
+}
+
 fn placeholder(name: IconName) -> &'static Icon {
     &PLACEHOLDERS[name as usize]
 }
@@ -161,6 +201,8 @@ icon_names! {
     Unpin = "unpin" => line!(r#"<path d="M6 2.5h4M7 2.5v4L4.5 9.5h7L9 6.5v-4M8 9.5v4"/><path d="M2.5 2.5l11 11"/>"#),
     Trash = "trash" => line!(r#"<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l0.7 9h5.6l0.7-9"/>"#),
     TrashFull = "trash_full" => line!(r#"<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l0.7 9h5.6l0.7-9"/><path d="M6.8 7v4.5M9.2 7v4.5"/>"#),
+    /// Formatting or erasing a drive.
+    Shredder = "shredder" => line!(r#"<path d="M2.5 8.5h11M4 8.5V3h6l2 2v3.5M5 11v2.5M8 11v2.5M11 11v2.5"/>"#),
     /// A drag handle for reordering (C8 pins, C4 headings).
     Grip = "grip" => line!(r#"<circle cx="6" cy="4" r="0.9" fill="currentColor" stroke="none"/><circle cx="10" cy="4" r="0.9" fill="currentColor" stroke="none"/><circle cx="6" cy="8" r="0.9" fill="currentColor" stroke="none"/><circle cx="10" cy="8" r="0.9" fill="currentColor" stroke="none"/><circle cx="6" cy="12" r="0.9" fill="currentColor" stroke="none"/><circle cx="10" cy="12" r="0.9" fill="currentColor" stroke="none"/>"#),
 
@@ -233,11 +275,41 @@ icon_names! {
     Success = "success" => line!(r#"<circle cx="8" cy="8" r="5.5"/><path d="M5.5 8.2l1.8 1.8 3.2-3.8"/>"#),
     ListChecks = "list_checks" => line!(r#"<path d="M8 4h5.5M8 8h5.5M8 12h5.5M2.5 4.5l1 1 2-2M2.5 12.5l1 1 2-2"/>"#),
     Enter = "enter" => line!(r#"<path d="M13 3v4.5a2 2 0 0 1-2 2H3"/><path d="M6 6.5l-3 3 3 3"/>"#),
+    /// A dependent sub-row arrow pointing down and right.
+    CornerDownRight = "corner_down_right" => line!(r#"<path d="M3 3v4.5a2 2 0 0 0 2 2h8"/><path d="M10 6.5l3 3-3 3"/>"#),
     Keyboard = "keyboard" => kit!(KEYBOARD),
     Help = "help" => line!(r#"<circle cx="8" cy="8" r="5.5"/><path d="M6.5 6.3a1.6 1.6 0 1 1 2.2 1.5c-0.5 0.2-0.7 0.6-0.7 1.1"/><circle cx="8" cy="11" r="0.7" fill="currentColor" stroke="none"/>"#),
     Clipboard = "clipboard" => line!(r#"<rect x="3.5" y="3" width="9" height="11" rx="1"/><path d="M6 3V2h4v1"/><path d="M6 7h4M6 9.5h4"/>"#),
     /// Settings.
     Settings = "settings" => line!(r#"<circle cx="8" cy="8" r="2"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2M3.6 3.6l1.4 1.4M11 11l1.4 1.4M3.6 12.4L5 11M11 5l1.4-1.4"/>"#),
+    /// General settings sliders.
+    Sliders = "sliders" => line!(r#"<path d="M2.5 4h5M10.5 4h3M2.5 8h2.5M8 8h5.5M2.5 12h6.5M12 12h1.5M9 2.5v3M6.5 6.5v3M10.5 10.5v3"/>"#),
+    /// Diagnostics and troubleshooting.
+    Stethoscope = "stethoscope" => line!(r#"<path d="M4.5 2.5v3.5a3 3 0 0 0 6 0V2.5M7.5 9v1.5a3 3 0 0 0 6 0V8.5"/><circle cx="13.5" cy="7.5" r="1"/>"#),
+    /// Website or web link.
+    Globe = "globe" => line!(r#"<circle cx="8" cy="8" r="5.5"/><ellipse cx="8" cy="8" rx="2.5" ry="5.5"/><path d="M2.5 8h11"/>"#),
+    /// Source code repository.
+    Code = "code" => line!(r#"<path d="M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5M9 3.5L7 12.5"/>"#),
+    /// Issue or bug tracker.
+    Bug = "bug" => line!(r#"<rect x="5" y="5.5" width="6" height="7" rx="3"/><path d="M6 5.5V4M10 5.5V4M2.5 7.5H5M11 7.5h2.5M2.5 10.5H5M11 10.5h2.5"/>"#),
+    /// License or legal terms.
+    Scale = "scale" => line!(r#"<path d="M8 3v10M4 13h8M3 6h10M4 6l-1.5 3.5h3L4 6M12 6l-1.5 3.5h3L12 6"/>"#),
+    /// Key or credential.
+    Key = "key" => line!(r#"<circle cx="5.5" cy="10.5" r="2.5"/><path d="M7.5 8.5L13 3M11 5l1.5 1.5M9.5 6.5l1.5 1.5"/>"#),
+    /// Printer or printing action.
+    Printer = "printer" => line!(r#"<path d="M4.5 6V3h7v3"/><rect x="2.5" y="6" width="11" height="5" rx="1"/><path d="M4.5 9.5h7V13h-7z"/>"#),
+    /// Display or monitor.
+    Monitor = "monitor" => line!(r#"<rect x="2.5" y="3" width="11" height="7.5" rx="1"/><path d="M8 10.5V13M5.5 13h5"/>"#),
+    /// Cloud services and cloud file providers.
+    Cloud = "cloud" => line!(r#"<path d="M5 12h6.5a2.5 2.5 0 0 0 .4-5A4 4 0 0 0 4.3 6.2 2.8 2.8 0 0 0 5 12z"/>"#),
+    /// Phones and nearby device integrations.
+    Smartphone = "smartphone" => line!(r#"<rect x="4.5" y="2" width="7" height="12" rx="1.2"/><circle cx="8" cy="11.5" r="0.6" fill="currentColor" stroke="none"/>"#),
+    /// Version-control integrations.
+    GitBranch = "git_branch" => line!(r#"<circle cx="5" cy="4" r="1.5"/><circle cx="11" cy="5.5" r="1.5"/><circle cx="5" cy="12" r="1.5"/><path d="M5 5.5v5M11 7a4 4 0 0 1-6 3.5"/>"#),
+    /// General or uncategorized integrations.
+    Blocks = "blocks" => line!(r#"<rect x="2.5" y="8" width="5" height="5" rx="0.8"/><rect x="8.5" y="8" width="5" height="5" rx="0.8"/><rect x="8.5" y="2.5" width="5" height="5" rx="0.8"/>"#),
+    /// Strata's monochrome brand mark.
+    StrataLogo = "strata_logo" => (284.0, r#"<g fill="currentColor"><path d="M38 82 142 22 174 40 70 100v24l104 62-32 18L38 142Z"/><path d="M142 88l104 60v60l-104 60-32-18 104-60v-24l-104-60Z"/><path d="M174 74l32-18 40 23v36l-72-41Z"/><path d="M38 176l72 42-32 18-40-23Z"/></g>"#),
 
     /// Play.
     Play = "play" => line!(r#"<path d="M5 3.5v9l7.5-4.5z"/>"#),

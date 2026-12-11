@@ -21,6 +21,10 @@ use crate::machine::Seq;
 use crate::Runtime;
 use crate::Waker;
 
+#[cfg(any(target_os = "android", test))]
+mod android;
+#[cfg(test)]
+mod android_tests;
 mod content;
 mod html;
 mod secret;
@@ -38,7 +42,7 @@ mod web;
 pub(crate) mod web_file;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::tiff_to_png;
-pub use content::{ClipboardContent, ClipboardImage, CopyImageError, MAX_IMAGE_BYTES};
+pub use content::{ClipboardContent, ClipboardImage, CopyError, CopyImageError, MAX_IMAGE_BYTES};
 pub(crate) use content::valid_image_size;
 pub use html::sanitize_html;
 pub use secret::{SecretCopy, SecretState};
@@ -265,6 +269,7 @@ struct Notify { changed: Arc<AtomicBool>, wake: Waker }
 impl Notify {
     fn send(&self) { self.changed.store(true, Ordering::SeqCst); (self.wake)(); }
 }
+#[allow(clippy::large_enum_variant, reason = "one request at a time, made and consumed on the clipboard thread")]
 enum Request {
     #[cfg(not(target_arch = "wasm32"))]
     Shutdown,
@@ -348,6 +353,9 @@ impl Client {
     pub(crate) fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool {
         let mut received = self.changed.swap(false, Ordering::SeqCst);
         for reply in self.replies.try_iter() { deliver(rt, reply); received = true; }
+        // The primary selection's text is wanted: the next frame builds it (`serve_primary`).
+        #[cfg(target_os = "linux")]
+        { received |= rt.edit.primary.wanted; }
         received
     }
 }
@@ -404,10 +412,10 @@ struct Board { content: Option<ClipboardContent>, revision: u64, fail: Option<St
 /// The OS clipboard's current change counter, when the platform exposes one without reading
 /// the clipboard's contents.
 ///
-/// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`) and Windows
-/// (`GetClipboardSequenceNumber`), where the counter changes on every write to the system
-/// clipboard. Returns `None` on Linux, web, iOS and Android, which expose no portable
-/// generation counter.
+/// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`), Windows
+/// (`GetClipboardSequenceNumber`), and Android (from `OnPrimaryClipChangedListener` once a
+/// `RuneView` has initialized), where the counter changes on every write to the system
+/// clipboard. Returns `None` on Linux, web, and iOS, which expose no portable generation counter.
 ///
 /// Reading the counter never opens or reads the clipboard's contents and starts no background
 /// work. Compare two readings for inequality (`!=`) rather than ordering, as the Windows
@@ -515,7 +523,7 @@ trait Backend {
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
 #[cfg(not(target_arch = "wasm32"))]
-const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "windows")) {
+const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "windows", target_os = "android")) {
     Duration::from_millis(250)
 } else {
     Duration::from_secs(1)

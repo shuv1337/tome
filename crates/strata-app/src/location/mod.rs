@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{El, Tx};
+use rune::{Chord, ChordMod, El, Tx};
 use strata_components::location_bar::{LocationBar, LocationBarState, Trail};
 use strata_core::model::Location;
-use strata_desktop::keys::{Modifiers, bindings::LOCATION};
-use strata_fs::app::BrowserEvent;
+use strata_desktop::keys::{
+    self, Modifiers,
+    bindings::{COMPLETE, LOCATION},
+};
+use strata_fs::app::{Browser, BrowserEvent};
 
 use crate::{
     App,
@@ -24,6 +27,32 @@ mod tests;
 pub(crate) fn window_focused(app: &mut App, focused: bool, tx: &mut Tx) {
     let polled = app.location.state.set_window_focused(focused);
     intents::route(app, polled, tx);
+}
+
+pub(crate) fn end_edit(app: &mut App, tx: &mut Tx) {
+    if !app.location.state.entry_focused() {
+        return;
+    }
+    let ended = app.location.state.end_edit();
+    intents::route(app, ended, tx);
+    let dismissed = app.location.state.dismiss_completion();
+    intents::route(app, dismissed, tx);
+}
+
+impl Bar {
+    pub(crate) fn is_editing(&self) -> bool {
+        self.state.entry_focused()
+    }
+
+    pub(crate) fn first_focus_key(&self) -> Option<&'static str> {
+        if self.trail.crumbs.len() > 1 {
+            Some("location-crumb-0")
+        } else if !self.trail.crumbs.is_empty() {
+            Some("location-copy")
+        } else {
+            None
+        }
+    }
 }
 
 /// The element key of the bar.
@@ -50,8 +79,35 @@ impl Bar {
     }
 }
 
+fn push_unique(chords: &mut Vec<Chord>, chord: Chord) {
+    if !chords.contains(&chord) {
+        chords.push(chord);
+    }
+}
+
+fn complete_keys(app: &App) -> Vec<Chord> {
+    let _ = shell::live_keys(app);
+    let map = keys::Map::active();
+    let defaults = COMPLETE.defaults(map);
+    let mut chords = Vec::new();
+    for binding in COMPLETE.bindings_in(map) {
+        if binding.is_typed() && !defaults.contains(&binding) {
+            continue;
+        }
+        let Some(chord) = crate::shortcuts::binding_chord(binding) else {
+            continue;
+        };
+        push_unique(&mut chords, chord);
+        if !binding.modifiers().contains(Modifiers::SHIFT_MASK) {
+            push_unique(&mut chords, chord.with(ChordMod::Shift));
+        }
+    }
+    chords
+}
+
 fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     let bar = &app.location;
+    let complete = complete_keys(app);
     let labels = labels::current();
     let element = LocationBar::new(
         KEY,
@@ -64,6 +120,8 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     .dnd(crate::dnd::binder(app))
     .content_types(crate::dnd::CONTENT_TYPES)
     .drop_action(intents::drop_action)
+    .open_in_new(!app.browser.is_chooser_mode())
+    .complete_keys(&complete)
     .labels(&labels)
     .build(frame.cx, frame.layer);
     Some(element)
@@ -91,10 +149,32 @@ fn renames(event: &BrowserEvent) -> bool {
     )
 }
 
+pub(crate) fn clear_typed(app: &mut App) {
+    app.location.typed = None;
+}
+
 /// False: nothing drawn changes, the entry being closed.
 fn forget_typed(app: &mut App, _: &mut Tx) -> bool {
-    app.location.typed = None;
+    clear_typed(app);
     false
+}
+
+fn reveals_typed(event: &BrowserEvent, browser: &Browser) -> bool {
+    let BrowserEvent::SelectionSetChanged {
+        depth,
+        focused,
+        take_focus: true,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    let Some(target) = browser.preview_revealed_location() else {
+        return false;
+    };
+    browser
+        .entry_at(*depth, *focused)
+        .is_some_and(|entry| entry.location == target)
 }
 
 fn displayed(app: &App) -> Option<Location> {
@@ -151,8 +231,11 @@ impl Part for Bar {
     }
 
     fn listen(_: &Setup<'_>) -> Option<Listener<App>> {
-        Some(Box::new(|event, _, heard| {
-            if renames(event) {
+        Some(Box::new(|event, browser, heard| {
+            if renames(event)
+                || matches!(event, BrowserEvent::LocationRevealFailed { .. })
+                || reveals_typed(event, browser)
+            {
                 heard.then(forget_typed);
             }
             if moves(event) {

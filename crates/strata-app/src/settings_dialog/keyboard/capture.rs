@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use rune::{El, KeyEvent, Tx};
-use rune_kit::{Button, ButtonVariant};
 use strata_core::i18n::tr;
 use strata_desktop::keys::{
     Active, Binding, Command, Key, KeyPress, Map,
@@ -14,7 +13,11 @@ use super::{
     policy,
     rows::RowKeys,
 };
-use crate::{App, buttons, commands, shell};
+use crate::{
+    App, buttons, commands,
+    settings_dialog::controls::{accent_button, action_surface, form_button},
+    shell,
+};
 
 pub(super) struct Capturing {
     map: Map,
@@ -46,15 +49,18 @@ pub(super) fn controls(
     keys: &RowKeys,
     action: &str,
 ) -> Vec<El> {
-    let kit = &app.look.kit;
+    let look = &app.look;
+    let kit = &look.kit;
     let capturing = app.settings_dialog.keyboard.capture.as_ref();
     let Some(capturing) = capturing.filter(|capturing| capturing.is(map, command)) else {
-        let add = Button::new(tr("Add"))
-            .variant(ButtonVariant::Neutral)
+        let add = form_button(tr("Add"))
             .on_press_tx(move |app: &mut App, tx: &mut Tx| start(app, (map, command), tx))
             .build(kit)
             .label(rust_i18n::t!("Add a key for “%{action}”", action = action));
-        return vec![buttons::on_return(keys.add.clone(), add)];
+        return vec![buttons::on_return(
+            keys.add.clone(),
+            action_surface(look, add),
+        )];
     };
     let shown = capturing
         .pressed
@@ -64,8 +70,7 @@ pub(super) fn controls(
         description.push(' ');
     }
     description.push_str(&help());
-    let capture = Button::new(shown)
-        .variant(ButtonVariant::Neutral)
+    let capture = accent_button(look, shown)
         .on_press(|_: &mut App| {})
         .build(kit)
         .label(rust_i18n::t!(
@@ -74,9 +79,15 @@ pub(super) fn controls(
         ))
         .description(description)
         .on_key(on_key);
+    let wash = kit.alpha(kit.c.bg_accent, 0.10);
+    let capture = action_surface(look, capture)
+        .fill(wash)
+        .border(1.0, kit.c.bg_accent)
+        .hover_fill(wash)
+        .hover_border(kit.c.bg_accent)
+        .press_fill(wash);
     let add = keys.add.clone();
-    let cancel = Button::new(tr("Cancel"))
-        .variant(ButtonVariant::Neutral)
+    let cancel = form_button(tr("Cancel"))
         .on_press_tx(move |app: &mut App, tx: &mut Tx| {
             app.settings_dialog.keyboard.end_capture();
             tx.focus(add.clone(), true);
@@ -84,7 +95,7 @@ pub(super) fn controls(
         .build(kit);
     vec![
         buttons::taking_return(keys.capture.clone(), capture),
-        buttons::on_return(keys.cancel.clone(), cancel),
+        buttons::on_return(keys.cancel.clone(), action_surface(look, cancel)),
     ]
 }
 
@@ -145,6 +156,8 @@ fn captured(app: &mut App, press: &KeyPress, tx: &mut Tx) {
     if binding == BACKSPACE {
         end_to_add(app, tx);
         shell::saved(app).change(|s| s.keymap.set_bindings(map, command, Vec::new()));
+        shell::live_keys(app);
+        crate::preview::sync_media_keys(app);
         return;
     }
     let keymap = shell::live_keys(app).keymap();
@@ -170,12 +183,23 @@ fn captured(app: &mut App, press: &KeyPress, tx: &mut Tx) {
         end_to_add(app, tx);
         entry.push(binding);
         shell::saved(app).change(|s| s.keymap.set_bindings(map, command, entry));
+        shell::live_keys(app);
+        crate::preview::sync_media_keys(app);
         return;
     }
     if let Some(capturing) = app.settings_dialog.keyboard.capture.as_mut() {
         capturing.refused = refused;
         capturing.pressed = Some(binding);
     }
+}
+
+/// Whether a Settings → Keyboard shortcut capture button currently holds keyboard focus.
+pub(in crate::settings_dialog) fn is_capturing(app: &App, tx: &Tx) -> bool {
+    let Some(capturing) = app.settings_dialog.keyboard.capture.as_ref() else {
+        return false;
+    };
+    let capture_key = RowKeys::of(capturing.map, capturing.command).capture;
+    tx.focused() == Some(capture_key.as_str())
 }
 
 pub(super) fn follow_focus(app: &mut App, tx: &Tx) -> bool {

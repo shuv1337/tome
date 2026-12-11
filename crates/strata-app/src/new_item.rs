@@ -47,6 +47,13 @@ pub(crate) struct NewItem {
     pending: Option<Pending>,
 }
 
+impl NewItem {
+    /// Whether a newly created item is still waiting to open the inline rename editor.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 /// What the browser's events mean for a naming that waits.
 enum Heard {
     Created(Location),
@@ -165,6 +172,7 @@ pub(crate) fn cancel(app: &mut App) -> bool {
     if let Some((created, _)) = &pending.created {
         app.browser.clear_group_folder_for(created);
     }
+    shell::sync_freshness_hold(app);
     true
 }
 
@@ -275,11 +283,35 @@ fn start_pending(app: &mut App, depth: usize, entry: NewEntry, tx: &mut Tx) {
         created: None,
         selected: false,
     });
+    shell::sync_freshness_hold(app);
     if directory {
         app.browser.create_new_folder(parent);
     } else {
         app.browser.create_new_file(parent);
     }
+}
+
+/// Expects a recovered leftover renamed into `parent` so the inline rename editor opens on it.
+pub(crate) fn expect_recovered(app: &mut App, depth: usize, parent: Location, tx: &mut Tx) {
+    cancel(app);
+    rename::cancel(app, tx);
+    filter::clear_for_new_item(app, depth, tx);
+    app.new_item.pending = Some(Pending {
+        depth,
+        parent,
+        // A recovered leftover may hold data, so it is not new.
+        naming: Naming::Path,
+        move_sources: Vec::new(),
+        group_sources: Vec::new(),
+        created: None,
+        selected: false,
+    });
+    shell::sync_freshness_hold(app);
+}
+
+/// Signals that the expected recovered leftover finished renaming to `location`.
+pub(crate) fn notify_recovered(app: &mut App, location: Location) {
+    created(app, location);
 }
 
 /// `rename_created_entry`: the browser made the item, in the folder a naming waits in.
@@ -294,8 +326,18 @@ fn created(app: &mut App, location: Location) {
 
 /// `created_entry_expired`: the time is up, or the folder left its column.
 fn expired(app: &App, pending: &Pending, until: Instant) -> bool {
-    Instant::now() >= until
-        || app.browser.location_at(pending.depth).as_ref() != Some(&pending.parent)
+    Instant::now() >= until || left_parent(app, pending)
+}
+
+fn left_parent(app: &App, pending: &Pending) -> bool {
+    app.browser.location_at(pending.depth).as_ref() != Some(&pending.parent)
+}
+
+/// Whether the group folder's move is still preparing or running.
+fn moving_group_sources(app: &App, pending: &Pending, location: &Location) -> bool {
+    pending.selected
+        && !pending.group_sources.is_empty()
+        && (transfer::is_preparing_to(app, location) || app.browser.has_foreground_operation())
 }
 
 /// Where the created item is listed in its column, once the column is read.
@@ -325,6 +367,7 @@ fn select(app: &mut App, depth: usize, position: usize, tx: &mut Tx) {
     app.browser.reveal_created_entry(depth, position);
     shell::settle(app, tx);
     app.new_item.pending = pending;
+    shell::sync_freshness_hold(app);
 }
 
 /// `move_selection_into_created`: moves grouped entries into the newly listed folder.
@@ -384,6 +427,17 @@ fn tick(app: &mut App, tx: &mut Tx) -> bool {
     let Some((location, until)) = pending.created.clone() else {
         return false;
     };
+    if left_parent(app, pending) {
+        cancel(app);
+        return false;
+    }
+    if moving_group_sources(app, pending, &location) {
+        if let Some(pending) = &mut app.new_item.pending {
+            pending.created = Some((location, Instant::now() + PATIENCE));
+        }
+        tx.wake_after(AGAIN);
+        return false;
+    }
     if expired(app, pending, until) {
         cancel(app);
         return false;
@@ -409,6 +463,7 @@ fn tick(app: &mut App, tx: &mut Tx) -> bool {
     };
     if rename::begin_new_item(app, depth, entry, naming, tx) {
         app.new_item.pending = None;
+        shell::sync_freshness_hold(app);
     }
     true
 }

@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: MIT
 
+use std::rc::Rc;
+
 use strata_components::controls::settings_search::{IndexPage, IndexRow, SearchIndex};
-use strata_core::i18n::tr;
 use strata_desktop::{
     build_info::updater_enabled,
     keys::{
+        Keymap,
         Keys::One,
         bindings::{REFERENCE, SIDEBAR_FOCUS, TENXER_MODE},
         label_in,
     },
 };
+use strata_fs::services::ActionCatalog;
 
+#[cfg(test)]
+mod tests;
+
+pub(super) const CUSTOM_ACTIONS: &str = "custom-actions";
 pub(super) const KEYBOARD_SHORTCUTS: &str = "keyboard-shortcuts";
 
 struct TargetDef {
@@ -43,7 +50,7 @@ const TARGETS: &[TargetDef] = &[
         "general",
         "language-units",
         "Language",
-        "locale translation auto detect restart English Français Deutsch Español 日本語 Português 한국어 Tiếng Việt Italiano Magyar Hungarian Русский 简体中文",
+        "locale translation auto detect restart English Français Deutsch Español 日本語 Português 한국어 Tiếng Việt Italiano Magyar Hungarian Русский 简体中文 正體中文",
     ),
     row!(
         "units",
@@ -263,6 +270,20 @@ const TARGETS: &[TargetDef] = &[
         "window buttons header top bar titlebar controls hide",
     ),
     row!(
+        "desktop",
+        "general",
+        "desktop-integration",
+        "System file manager",
+        "desktop integration configure portal file chooser open save dialog default file manager",
+    ),
+    row!(
+        "udiskie-unlock",
+        "general",
+        "desktop-integration",
+        "Unlock encrypted volumes",
+        "encrypted luks password udiskie automount usb volume desktop integration omarchy",
+    ),
+    row!(
         "default-directory",
         "general",
         "startup",
@@ -310,13 +331,6 @@ const TARGETS: &[TargetDef] = &[
         "theme-library",
         "Theme library",
         "appearance colors custom themes add edit light dark",
-    ),
-    row!(
-        "renderer",
-        "theme",
-        "rendering",
-        "Interface renderer",
-        "appearance graphics cairo gtk gpu text artifacts performance restart",
     ),
     row!(
         "interface-font",
@@ -424,7 +438,7 @@ const TARGETS: &[TargetDef] = &[
         "appearance disable animations"
     ),
     row!(
-        "custom-actions",
+        CUSTOM_ACTIONS,
         "actions",
         "actions-group",
         "Custom actions",
@@ -461,23 +475,37 @@ const TARGETS: &[TargetDef] = &[
     row!(
         "check",
         "updates",
-        "updates-group",
+        "updates-status",
         "Check for updates",
         "version status install download upgrade"
     ),
     row!(
         "auto-updates",
         "updates",
-        "updates-group",
+        "updates-preferences",
         "Check for updates automatically",
         "startup github release",
     ),
     row!(
         "channel",
         "updates",
-        "updates-group",
+        "updates-preferences",
         "Release channel",
         "stable preview nightly builds"
+    ),
+    row!(
+        "release",
+        "updates",
+        "updates-preferences",
+        "Install a specific release",
+        "rollback roll back downgrade older previous version choose pick",
+    ),
+    row!(
+        "notes",
+        "updates",
+        "updates-notes",
+        "Release notes",
+        "what new changes changelog",
     ),
     row!(
         "diagnostics",
@@ -523,56 +551,165 @@ const TARGETS: &[TargetDef] = &[
     ),
 ];
 
+pub(super) fn section_heading(section: &str) -> Option<&'static str> {
+    match section {
+        "language-units" => Some("LANGUAGE & UNITS"),
+        "browsing" => Some("BROWSING"),
+        "search" => Some("SEARCH & FILTERING"),
+        "sidebar" => Some("SIDEBAR"),
+        "opening" => Some("OPENING ITEMS"),
+        "transfers" => Some("FILE TRANSFERS"),
+        "date-time" => Some("DATE & TIME"),
+        "performance" => Some("PERFORMANCE"),
+        "window-buttons" => Some("WINDOW BUTTONS"),
+        "desktop-integration" => Some("DESKTOP INTEGRATION"),
+        "startup" => Some("STARTUP"),
+        "theme-source" => Some("THEME"),
+        "text-group" => Some("TEXT"),
+        "shape" => Some("SHAPE"),
+        "scrollbars" => Some("SCROLLBARS"),
+        "file-icons" => Some("FILE ICONS"),
+        "effects" => Some("EFFECTS"),
+        "transparency" => Some("TRANSPARENCY"),
+        "motion-group" => Some("MOTION"),
+        "actions-group" => Some("CUSTOM ACTIONS"),
+        "updates-status" => Some("STATUS"),
+        "updates-preferences" => Some("PREFERENCES"),
+        "updates-notes" => Some("RELEASE NOTES"),
+        "about-build" => Some("BUILD"),
+        "about-links" => Some("LINKS"),
+        _ => None,
+    }
+}
+
 pub(super) fn translated(message: &str) -> String {
     let locale = rust_i18n::locale();
+    translated_in(&locale, message)
+}
+
+fn translated_in(locale: &str, message: &str) -> String {
     rust_i18n::t!(
         message,
-        locale = &*locale,
-        reference_keys = label_in(&locale, &One(REFERENCE.alternate(0).shown())),
-        sidebar_focus_keys = label_in(&locale, &One(SIDEBAR_FOCUS.shown())),
-        tenxer_mode_keys = label_in(&locale, &One(TENXER_MODE.shown()))
+        locale = locale,
+        reference_keys = label_in(locale, &One(REFERENCE.alternate(0).shown())),
+        sidebar_focus_keys = label_in(locale, &One(SIDEBAR_FOCUS.shown())),
+        tenxer_mode_keys = label_in(locale, &One(TENXER_MODE.shown()))
     )
     .into_owned()
 }
 
+fn translate_plain(locale: &str, message: &str) -> String {
+    rust_i18n::t!(message, locale = locale).into_owned()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Availability {
     pub(super) system: bool,
     pub(super) omarchy: bool,
+    pub(super) udiskie: bool,
+    pub(super) update_channel: bool,
+    pub(super) update_release: bool,
+    pub(super) update_notes: bool,
 }
 
-pub(super) fn build_index(revision: u64, avail: Availability) -> SearchIndex {
-    let settings_words = format!("settings {}", tr("Settings"));
+pub(super) struct IndexInputs<'a> {
+    pub(super) avail: Availability,
+    pub(super) keymap: &'a Rc<Keymap>,
+    pub(super) catalog: Option<&'a Rc<ActionCatalog>>,
+}
+
+pub(super) struct IndexStamp {
+    locale: String,
+    updater: bool,
+    avail: Availability,
+    keymap: Option<Rc<Keymap>>,
+    catalog: Option<Rc<ActionCatalog>>,
+}
+
+impl IndexStamp {
+    pub(super) fn new(
+        locale: String,
+        avail: Availability,
+        keymap: Option<Rc<Keymap>>,
+        catalog: Option<Rc<ActionCatalog>>,
+    ) -> Self {
+        Self {
+            locale,
+            updater: updater_enabled(),
+            avail,
+            keymap,
+            catalog,
+        }
+    }
+
+    pub(super) fn locale(&self) -> &str {
+        &self.locale
+    }
+
+    pub(super) fn matches(&self, locale: &str, inputs: &IndexInputs<'_>) -> bool {
+        self.locale == locale
+            && self.updater == updater_enabled()
+            && self.avail == inputs.avail
+            && self
+                .keymap
+                .as_ref()
+                .is_some_and(|cached| Rc::ptr_eq(cached, inputs.keymap))
+            && match (&self.catalog, inputs.catalog) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+pub(super) fn build_index(
+    revision: u64,
+    avail: Availability,
+    keymap: &Keymap,
+    catalog: Option<&ActionCatalog>,
+) -> SearchIndex {
+    let locale = rust_i18n::locale();
+    build_index_in(&locale, revision, avail, keymap, catalog)
+}
+
+fn build_index_in(
+    locale: &str,
+    revision: u64,
+    avail: Availability,
+    keymap: &Keymap,
+    catalog: Option<&ActionCatalog>,
+) -> SearchIndex {
+    let settings_words = format!("settings {}", translate_plain(locale, "Settings"));
     let mut pages = vec![
-        IndexPage::new("general", tr("General")).keywords(&settings_words),
-        IndexPage::new("theme", tr("Appearance")).keywords(&settings_words),
-        IndexPage::new("actions", tr("Actions")).keywords(&settings_words),
-        IndexPage::new("keyboard", tr("Keyboard")).keywords(&settings_words),
-        IndexPage::new("integrations", tr("Integrations")).keywords(&settings_words),
+        IndexPage::new("general", translate_plain(locale, "General")).keywords(&settings_words),
+        IndexPage::new("theme", translate_plain(locale, "Appearance")).keywords(&settings_words),
+        IndexPage::new("actions", translate_plain(locale, "Actions")).keywords(&settings_words),
+        IndexPage::new("keyboard", translate_plain(locale, "Keyboard")).keywords(&settings_words),
+        IndexPage::new("integrations", translate_plain(locale, "Integrations"))
+            .keywords(&settings_words),
     ];
     if updater_enabled() {
-        pages.push(IndexPage::new("updates", tr("Updates")).keywords(&settings_words));
+        pages.push(
+            IndexPage::new("updates", translate_plain(locale, "Updates")).keywords(&settings_words),
+        );
     }
-    pages.push(IndexPage::new("diagnostics", tr("Diagnostics")).keywords(&settings_words));
-    pages.push(IndexPage::new("about", tr("About")).keywords(&settings_words));
+    pages.push(
+        IndexPage::new("diagnostics", translate_plain(locale, "Diagnostics"))
+            .keywords(&settings_words),
+    );
+    pages.push(IndexPage::new("about", translate_plain(locale, "About")).keywords(&settings_words));
 
     let mut rows = Vec::new();
     for target in TARGETS {
         if !target_available(target, &avail) {
             continue;
         }
-        let shown = translated(target.title);
-        let english = rust_i18n::t!(
-            target.title,
-            locale = "en",
-            reference_keys = label_in("en", &One(REFERENCE.alternate(0).shown())),
-            sidebar_focus_keys = label_in("en", &One(SIDEBAR_FOCUS.shown())),
-            tenxer_mode_keys = label_in("en", &One(TENXER_MODE.shown()))
-        )
-        .into_owned();
+        let shown = translated_in(locale, target.title);
+        let english = translated_in("en", target.title);
         let mut entry =
             IndexRow::new(target.id, target.page, shown.clone()).keywords(target.aliases);
         let keyword_key = format!("settings_keywords.{}", target.id);
-        let localized_keywords = tr(&keyword_key);
+        let localized_keywords = translate_plain(locale, &keyword_key);
         if localized_keywords != keyword_key && localized_keywords != target.aliases {
             entry = entry.keywords(localized_keywords);
         }
@@ -581,8 +718,24 @@ pub(super) fn build_index(revision: u64, avail: Availability) -> SearchIndex {
         }
         if let Some(sec) = target.section {
             entry = entry.section(sec);
+            if let Some(heading) = section_heading(sec) {
+                entry = entry.keywords(heading);
+                let localized_heading = translate_plain(locale, heading);
+                if localized_heading != heading {
+                    entry = entry.keywords(localized_heading);
+                }
+            }
         }
         rows.push(entry);
+    }
+    if let Some(catalog) = catalog {
+        append_custom_actions(&mut rows, locale, catalog);
+    }
+    for target in super::keyboard::search_targets(keymap, catalog) {
+        rows.push(
+            IndexRow::member(target.id, "keyboard", KEYBOARD_SHORTCUTS, target.names)
+                .keywords(target.aliases),
+        );
     }
     SearchIndex {
         revision,
@@ -591,10 +744,57 @@ pub(super) fn build_index(revision: u64, avail: Availability) -> SearchIndex {
     }
 }
 
+fn append_custom_actions(rows: &mut Vec<IndexRow>, locale: &str, catalog: &ActionCatalog) {
+    for action in catalog.actions() {
+        let mut entry = IndexRow::member(
+            super::actions::action_target_id(action.id()),
+            "actions",
+            CUSTOM_ACTIONS,
+            action.id(),
+        )
+        .section("actions-group");
+        entry.title = Some(action.name().to_owned());
+        if let Some(description) = action
+            .definition
+            .description
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
+            entry = entry.keywords(description);
+        }
+        rows.push(entry);
+    }
+    let localized_problems = translate_plain(locale, "PROBLEMS");
+    for failure in catalog.failures() {
+        let mut entry = IndexRow::member(
+            super::actions::problem_target_id(&failure.directory),
+            "actions",
+            CUSTOM_ACTIONS,
+            "problems",
+        )
+        .section("actions-group");
+        entry.title = Some(failure.directory.clone());
+        if !localized_problems.eq_ignore_ascii_case("problems") {
+            entry = entry.keywords(&localized_problems);
+        }
+        let user_error = failure.error.user_message();
+        let english_error = failure.error.to_string();
+        entry = entry.keywords(&user_error);
+        if english_error != user_error {
+            entry = entry.keywords(english_error);
+        }
+        rows.push(entry);
+    }
+}
+
 fn target_available(target: &TargetDef, avail: &Availability) -> bool {
     match target.id {
         "system-light-dark-mode" => avail.system,
         "omarchy" | "omarchy-variant" => avail.omarchy,
+        "udiskie-unlock" => avail.udiskie,
+        "channel" => updater_enabled() && avail.update_channel,
+        "release" => updater_enabled() && avail.update_release,
+        "notes" => updater_enabled() && avail.update_notes,
         _ if target.page == "updates" => updater_enabled(),
         _ => true,
     }

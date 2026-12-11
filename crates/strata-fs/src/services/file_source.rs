@@ -17,8 +17,8 @@ pub use crate::error_text::{
 };
 pub use crate::model::LoadHandle;
 use crate::model::{
-    FileEntry, GIO_URI_BUILD_FLAGS, GIO_URI_PARSE_FLAGS, Location, MetadataValue,
-    uri_contains_credentials,
+    BracketedDeviceUri, FileEntry, GIO_URI_BUILD_FLAGS, GIO_URI_PARSE_FLAGS, Location,
+    MetadataValue, is_plain_smb_userinfo_part, restore_authority_host, uri_contains_credentials,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -247,48 +247,49 @@ pub fn backend_unavailable_message(uri: &str) -> String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UriCredentials {
     pub username: String,
+    pub domain: Option<String>,
     pub password: String,
 }
 
-/// Host text (authority minus user-info and port) of a `scheme://` URI, verbatim.
-fn host_text(uri: &str) -> Option<&str> {
-    let rest = &uri[uri.find("://")? + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    if hostport.is_empty() {
+fn to_str_preserving_host(input: &str, uri: &glib::Uri) -> String {
+    restore_authority_host(input, uri.to_str().to_string())
+}
+
+fn extract_smb_domain_credentials(
+    uri: &glib::Uri,
+    domain: &str,
+    auth_params: Option<&str>,
+) -> Option<(Option<String>, Option<String>, UriCredentials)> {
+    if !uri.scheme().eq_ignore_ascii_case("smb")
+        || uri.password().is_some()
+        || !is_plain_smb_userinfo_part(domain)
+    {
         return None;
     }
-    if let Some(bracketed) = hostport.strip_prefix('[') {
-        let end = bracketed.find(']')?;
-        Some(&hostport[..end + 2])
-    } else {
-        Some(hostport.split(':').next().filter(|host| !host.is_empty())?)
+    let (smb_user, smb_password) = auth_params?.split_once(':')?;
+    if !is_plain_smb_userinfo_part(smb_user) {
+        return None;
     }
+    Some((
+        Some(domain.to_owned()),
+        Some(smb_user.to_owned()),
+        UriCredentials {
+            username: smb_user.to_owned(),
+            domain: Some(domain.to_owned()),
+            password: smb_password.to_owned(),
+        },
+    ))
 }
 
-fn to_str_preserving_host(input: &str, uri: &glib::Uri) -> String {
-    let normalized = uri.to_str().to_string();
-    match (host_text(input), host_text(&normalized)) {
-        (Some(raw_host), Some(norm_host)) if !raw_host.is_empty() && !norm_host.is_empty() => {
-            normalized.replacen(norm_host, raw_host, 1)
-        }
-        _ => normalized,
-    }
-}
-
-pub fn sanitize_uri_credentials(
-    input: &str,
-) -> Result<(String, Option<UriCredentials>), LocationValidationError> {
-    let uri = glib::Uri::parse(input, GIO_URI_PARSE_FLAGS)
-        .map_err(|_| LocationValidationError::InvalidUri)?;
-    if !uri_contains_credentials(&uri) {
-        return Ok((to_str_preserving_host(input, &uri), None));
-    }
-
+fn extract_uri_credentials(uri: &glib::Uri) -> (Option<String>, Option<String>, UriCredentials) {
     let mut username = uri.user().map(|user| user.to_string()).unwrap_or_default();
     let mut password = uri.password().map(|password| password.to_string());
     let mut auth_params = uri.auth_params().map(|params| params.to_string());
+
+    if let Some(extracted) = extract_smb_domain_credentials(uri, &username, auth_params.as_deref())
+    {
+        return extracted;
+    }
 
     if password.is_none()
         && let Some((user, embedded_password)) = username.split_once(':')
@@ -309,12 +310,41 @@ pub fn sanitize_uri_credentials(
             .map(str::to_owned);
     }
 
+    let rebuilt_user = (!username.is_empty()).then(|| username.clone());
+    let credentials = UriCredentials {
+        username,
+        domain: None,
+        password: password.unwrap_or_default(),
+    };
+    (rebuilt_user, None, credentials)
+}
+
+pub fn sanitize_uri_credentials(
+    input: &str,
+) -> Result<(String, Option<UriCredentials>), LocationValidationError> {
+    if let Some(device) = BracketedDeviceUri::parse(input) {
+        let uri = glib::Uri::parse(&device.with_placeholder_host(), GIO_URI_PARSE_FLAGS)
+            .map_err(|_| LocationValidationError::InvalidUri)?;
+        return Ok((device.restore_authority(uri.to_str().to_string()), None));
+    }
+    let uri = glib::Uri::parse(input, GIO_URI_PARSE_FLAGS | glib::UriFlags::NON_DNS)
+        .map_err(|_| LocationValidationError::InvalidUri)?;
+    if !uri_contains_credentials(&uri) {
+        return Ok((to_str_preserving_host(input, &uri), None));
+    }
+
+    let (rebuilt_user, rebuilt_auth_params, credentials) = extract_uri_credentials(&uri);
+    let build_flags = if rebuilt_auth_params.is_some() {
+        GIO_URI_BUILD_FLAGS | glib::UriFlags::HAS_AUTH_PARAMS | glib::UriFlags::NON_DNS
+    } else {
+        GIO_URI_BUILD_FLAGS | glib::UriFlags::NON_DNS
+    };
     let rebuilt = glib::Uri::build_with_user(
-        GIO_URI_BUILD_FLAGS,
+        build_flags,
         &uri.scheme(),
-        (!username.is_empty()).then_some(username.as_str()),
+        rebuilt_user.as_deref(),
         None,
-        None,
+        rebuilt_auth_params.as_deref(),
         uri.host().as_deref(),
         uri.port(),
         &uri.path(),
@@ -322,10 +352,6 @@ pub fn sanitize_uri_credentials(
         uri.fragment().as_deref(),
     );
     let sanitized = to_str_preserving_host(input, &rebuilt);
-    let credentials = UriCredentials {
-        username,
-        password: password.unwrap_or_default(),
-    };
     Ok((sanitized, Some(credentials)))
 }
 

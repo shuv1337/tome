@@ -4,7 +4,11 @@ mod launcher;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use launcher::{Emulator, no_terminal_message, spawn_reaped};
+#[cfg(test)]
+pub(crate) use launcher::OMARCHY_PRESENTATION_LAUNCHER;
+pub(crate) use launcher::{
+    Emulator, no_terminal_message, omarchy_presentation_command, spawn_reaped,
+};
 
 use rune::{El, Tx};
 use strata_core::{
@@ -12,7 +16,7 @@ use strata_core::{
     model::{FileEntry, Location},
 };
 use strata_desktop::keys::{
-    Map, Modifiers,
+    Map,
     bindings::{ACTIONS_TERMINAL, TERMINAL},
 };
 
@@ -46,11 +50,9 @@ impl Part for Terminal {
         Action::new("terminal", open_terminal)
             .command(TERMINAL)
             .keys(&[
-                Keys::at(
-                    Stage::FileCommands,
-                    &[TERMINAL.ignoring(Modifiers::empty())],
-                ),
-                Keys::at(Stage::AfterYield, &[TERMINAL.ignoring(Modifiers::empty())])
+                Keys::at(Stage::FileCommands, &[TERMINAL.in_map(Map::Default)])
+                    .when(|app, _| !shell::preferences(app).tenxer_mode),
+                Keys::at(Stage::AfterYield, &[TERMINAL.in_map(Map::Default)])
                     .when(|app, _| reaches_window_actions(app)),
             ]),
         Action::new("actions-terminal", open_focused_action)
@@ -174,14 +176,14 @@ fn focus_terminal_location(app: &App) -> Option<Location> {
 }
 
 pub(crate) fn launch_at(app: &mut App, location: &Location) {
-    let Some(path) = location.native_path() else {
-        failed(app, tr("This location is not a local folder"));
-        return;
-    };
     if paths::is_trash(location) {
         failed(app, tr("Terminal cannot be opened in Trash"));
         return;
     }
+    let Some(path) = location.native_path() else {
+        failed(app, tr("This location is not a local folder"));
+        return;
+    };
     let path = path.to_path_buf();
     tracing::debug!(
         location = %location.diagnostic_path(),

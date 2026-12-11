@@ -167,6 +167,9 @@ pub struct OverlayOptions {
     /// can't use it. Read when the surface is made, at each show on Wayland;
     /// `OverlayHandle::set_xwayland_input` changes it.
     pub xwayland_input: bool,
+    /// Wayland layer-shell: ask the compositor not to idle while shown (`zwp_idle_inhibit_manager_v1`).
+    /// Off by default; `OverlayHandle::set_inhibit_idle` changes it later.
+    pub inhibit_idle: bool,
 }
 
 /// Keeps existing exhaustive `OverlaySpec` literals source compatible.
@@ -187,7 +190,10 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) macos_color_space: crate::MacColorSpace,
     pub(crate) window_backdrop: crate::WindowBackdrop,
     pub(crate) frame_latency: Option<u32>,
+    pub(crate) wide_color: bool,
+    pub(crate) vsync: bool,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
+    pub(crate) pointer_dispatch: crate::PointerDispatch,
     pub(crate) on_materials: Option<crate::system_material::OnMaterials>,
     pub(crate) animate_reveal: bool,
     pub(crate) release_after: Option<std::time::Duration>,
@@ -568,6 +574,32 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.frame_latency = Some(latency.clamp(1, 2));
         self
     }
+    /// Opt into wide-color extended-range linear sRGB output on macOS (`Rgba16Float` with
+    /// `kCGColorSpaceExtendedLinearSRGB`), like [`App::wide_color`](crate::App::wide_color).
+    /// Off by default (standard 8-bit sRGB).
+    pub fn wide_color(mut self, enabled: bool) -> Self {
+        self.wide_color = enabled;
+        self
+    }
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
+    /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on iOS, Android, and the web.
+    ///
+    /// When `false` on desktop, selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then
+    /// `Mailbox`, then `Fifo` per surface capabilities; on macOS, disables
+    /// `CAMetalLayer.displaySyncEnabled` while `CVDisplayLink` continues to pace submissions).
+    /// Tearing is allowed with vsync disabled, so vsync stays `true` by default.
+    ///
+    /// ```no_run
+    /// use rune::{OverlayOptions, OverlaySpec, el};
+    ///
+    /// let _overlay = OverlaySpec::new("hud", (480.0, 120.0), |_: &(), _| el())
+    ///     .options(OverlayOptions::default())
+    ///     .vsync(false);
+    /// ```
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = enabled;
+        self
+    }
     /// Controls when this key-taking native overlay drains queued keyboard input
     /// ([`KeyboardDispatch`](crate::KeyboardDispatch)), like
     /// [`App::keyboard_dispatch`](crate::App::keyboard_dispatch).
@@ -585,6 +617,25 @@ impl<T: 'static> ConfiguredOverlay<T> {
     /// ```
     pub fn keyboard_dispatch(mut self, mode: crate::KeyboardDispatch) -> Self {
         self.keyboard_dispatch = mode;
+        self
+    }
+    /// Controls when this input-taking native overlay drains queued pointer button presses
+    /// and releases ([`PointerDispatch`](crate::PointerDispatch)), like
+    /// [`App::pointer_dispatch`](crate::App::pointer_dispatch).
+    ///
+    /// Defaults to [`PointerDispatch::Batched`](crate::PointerDispatch::Batched). Ignored for
+    /// native input on overlays with [`OverlayInput::None`](crate::OverlayInput::None) and on
+    /// web, iOS, and headless hosts.
+    ///
+    /// ```no_run
+    /// use rune::{OverlayInput, OverlayOptions, OverlaySpec, PointerDispatch, el};
+    ///
+    /// let _overlay = OverlaySpec::new("palette", (420.0, 280.0), |_: &(), _| el())
+    ///     .options(OverlayOptions { input: OverlayInput::All, ..Default::default() })
+    ///     .pointer_dispatch(PointerDispatch::Immediate);
+    /// ```
+    pub fn pointer_dispatch(mut self, mode: crate::PointerDispatch) -> Self {
+        self.pointer_dispatch = mode;
         self
     }
     /// Selects which rendering backend presents this overlay (defaults to
@@ -644,7 +695,7 @@ impl<T: 'static> OverlaySpec<T> {
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
             wheel_line: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, keyboard_dispatch: crate::KeyboardDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
+            frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
         }
     }
@@ -683,6 +734,9 @@ pub struct OverlayCapabilities {
     /// Wayland toplevel takes no input at all under `OverlayInput::None`, but under `Regions`
     /// its whole surface takes clicks.
     pub click_through: OverlaySupport,
+    /// Whether the overlay can inhibit idle while shown (`zwp_idle_inhibit_manager_v1` on Wayland
+    /// layer-shell). `Unknown` until a surface exists; reading it binds nothing.
+    pub idle_inhibit: OverlaySupport,
 }
 
 impl OverlayCapabilities {
@@ -691,7 +745,7 @@ impl OverlayCapabilities {
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) const fn placed(capture_exclusion: OverlaySupport, nonactivating_keys: OverlaySupport, global_pointer: OverlaySupport) -> Self {
         let s = OverlaySupport::Supported;
-        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s }
+        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s, idle_inhibit: OverlaySupport::Unsupported }
     }
 }
 

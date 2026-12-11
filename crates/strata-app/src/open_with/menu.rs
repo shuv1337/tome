@@ -83,7 +83,11 @@ fn prepare_entry_menu(app: &mut App, depth: usize, id: EntryId, expected: u64) {
     let Some((_, entries)) = menus::context_entries(app, depth, id) else {
         return;
     };
-    if entries.is_empty() {
+    if entries.is_empty()
+        || entries
+            .iter()
+            .any(|entry| entry.location.is_administrator())
+    {
         return;
     }
     update_menu_open_with(
@@ -262,7 +266,7 @@ pub(crate) fn open_selection_default(app: &mut App, depth: usize, id: EntryId) -
 
 fn launch_selected_default(app: &mut App, selection: MenuSelection) {
     if uses_portal() {
-        launch::launch_with_portal(selection.files, app.open_with.later.clone());
+        launch::launch_with_portal(selection.files, false, app.open_with.later.clone());
         return;
     }
     let Some(default) = selection.default else {
@@ -295,7 +299,7 @@ pub(super) fn command(app: &mut App, call: &Call<'_>, tx: &mut Tx) -> Outcome {
             Outcome::Ran
         }
         On::Focus => {
-            open_targets(app, tx, None);
+            open_targets(app, tx, Some(flash_refusal()));
             Outcome::Ran
         }
         On::Place(_) => Outcome::Declined,
@@ -333,7 +337,7 @@ fn open_row_menu(app: &mut App, depth: usize, id: EntryId, tx: &mut Tx) {
         );
         return;
     }
-    resolve_and_open(app, entries, tx, None);
+    resolve_and_open(app, entries, None, tx, None);
 }
 
 fn open_folder_menu(app: &mut App, depth: usize) {
@@ -365,7 +369,32 @@ fn open_folder_menu(app: &mut App, depth: usize) {
 
 pub(crate) type RefusalReport = Rc<dyn Fn(&mut App, &str, &mut Tx)>;
 
+fn flash_refusal() -> RefusalReport {
+    Rc::new(|app: &mut App, reason: &str, tx: &mut Tx| {
+        crate::tenxer::show_flash(app, tr(reason), tx);
+    })
+}
+
 pub(crate) fn open_targets(app: &mut App, tx: &mut Tx, report: Option<RefusalReport>) -> bool {
+    open_targets_with_focus(app, None, tx, report)
+}
+
+/// Like [`open_targets`], guarding against focus leaving the listing view after an in-transaction handoff.
+pub(crate) fn open_targets_in_view(
+    app: &mut App,
+    tx: &mut Tx,
+    report: Option<RefusalReport>,
+) -> bool {
+    let view = shell::view_focus(app);
+    open_targets_with_focus(app, view, tx, report)
+}
+
+fn open_targets_with_focus(
+    app: &mut App,
+    expected_focus: Option<&str>,
+    tx: &mut Tx,
+    report: Option<RefusalReport>,
+) -> bool {
     let entries = focus_entries(app);
     if entries.is_empty() {
         if let Some(report) = report {
@@ -373,13 +402,14 @@ pub(crate) fn open_targets(app: &mut App, tx: &mut Tx, report: Option<RefusalRep
         }
         return false;
     }
-    resolve_and_open(app, entries, tx, report);
+    resolve_and_open(app, entries, expected_focus, tx, report);
     true
 }
 
 fn resolve_and_open(
     app: &mut App,
     entries: Vec<FileEntry>,
+    expected_focus: Option<&str>,
     tx: &mut Tx,
     report: Option<RefusalReport>,
 ) {
@@ -392,7 +422,9 @@ fn resolve_and_open(
     }
     let files: Vec<gio::File> = locations.iter().map(gio_file_for_location).collect();
     let folder = app.browser.active_location();
-    let focus = tx.focused().map(str::to_owned);
+    let focus = expected_focus
+        .map(str::to_owned)
+        .or_else(|| tx.focused().map(str::to_owned));
     let expected = app.open_with.bump_target_generation();
     let generation: Rc<Cell<u64>> = app.open_with.target_generation.clone();
     let later = app.open_with.later.clone();
@@ -430,7 +462,8 @@ struct TargetGuard {
 fn target_guard_holds(app: &mut App, tx: &Tx, guard: &TargetGuard) -> bool {
     let intact = [
         app.open_with.target_generation.get() == guard.expected,
-        !super::foreign_modal_open(app),
+        shell::window_on_screen(app),
+        !shell::modal_open(app),
         tx.focused() == guard.focus.as_deref(),
         app.browser.active_location() == guard.folder,
     ]

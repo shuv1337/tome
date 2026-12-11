@@ -102,7 +102,7 @@ impl crate::Tx {
     /// ```
     pub fn open_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
         let path = check(path.as_ref())?;
-        self.open_paths.push(PathRequest { path, action: PathAction::Open });
+        self.cold_mut().open_paths.push(PathRequest { path, action: PathAction::Open });
         Ok(())
     }
 
@@ -124,7 +124,7 @@ impl crate::Tx {
     /// ```
     pub fn reveal_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
         let path = check(path.as_ref())?;
-        self.open_paths.push(PathRequest { path, action: PathAction::Reveal });
+        self.cold_mut().open_paths.push(PathRequest { path, action: PathAction::Reveal });
         Ok(())
     }
 }
@@ -386,7 +386,6 @@ fn run_windows(request: &PathRequest) -> Result<(), OpenPathError> {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
     use std::sync::{OnceLock, mpsc};
     static WORKER: OnceLock<Result<mpsc::Sender<PathRequest>, String>> = OnceLock::new();
@@ -413,7 +412,6 @@ fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 fn build_macos_file_url(path: &str, is_dir: bool) -> objc2::rc::Retained<objc2_foundation::NSURL> {
     use objc2_foundation::{NSString, NSURL};
     // `fileURLWithPath:isDirectory:` skips the synchronous `stat()` that `fileURLWithPath:` does.

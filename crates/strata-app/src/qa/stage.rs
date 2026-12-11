@@ -43,7 +43,7 @@ fn above<'a>(
         .filter_map(|index| elements.get(index))
 }
 
-fn label_bounds(elements: &[ElementInfo], element: &ElementInfo, app: &App) -> Rect {
+fn label_bounds(elements: &[ElementInfo], element: &ElementInfo) -> Rect {
     let mut bounds = rect(element);
     let chain: Vec<&ElementInfo> = above(elements, element).collect();
     let Some(row_pos) = chain.iter().position(|outer| {
@@ -62,8 +62,7 @@ fn label_bounds(elements: &[ElementInfo], element: &ElementInfo, app: &App) -> R
         .take(row_pos)
         .find(|outer| outer.key.as_deref() == Some("cell-name"))
     {
-        let pad = f64::from(strata_kit::slots::list::cell_pad(&app.look));
-        f64::from(cell.rect[0] + cell.rect[2]) - pad
+        f64::from(cell.rect[0] + cell.rect[2])
     } else if row_pos >= 2 {
         let content = chain[row_pos - 2];
         f64::from(content.rect[0] + content.rect[2])
@@ -77,7 +76,7 @@ fn label_bounds(elements: &[ElementInfo], element: &ElementInfo, app: &App) -> R
 }
 
 /// Drawn label and icon geometry per browser entry, for pointer targeting only.
-fn entry_parts(elements: &[ElementInfo], app: &App) -> HashMap<EntryId, EntryParts> {
+fn entry_parts(elements: &[ElementInfo]) -> HashMap<EntryId, EntryParts> {
     let mut parts: HashMap<EntryId, EntryParts> = HashMap::new();
     for element in elements.iter().filter(|element| !element.exiting) {
         match element.key.as_deref() {
@@ -87,7 +86,7 @@ fn entry_parts(elements: &[ElementInfo], app: &App) -> HashMap<EntryId, EntryPar
                         .entry(id)
                         .or_default()
                         .label
-                        .get_or_insert_with(|| label_bounds(elements, element, app));
+                        .get_or_insert_with(|| label_bounds(elements, element));
                 }
             }
             Some(ICON) => {
@@ -189,7 +188,7 @@ pub(super) fn drawn(elements: &[ElementInfo], app: &App) -> Drawn {
             list: probe.roles.0,
             entry: probe.roles.1,
         }),
-        parts: entry_parts(elements, app),
+        parts: entry_parts(elements),
         outlined: crate::filter::outlined(app),
         edit_range: elements
             .iter()
@@ -217,6 +216,8 @@ pub(super) struct Stage {
     host: Offscreen,
     /// The tree as of the last turn, read when first asked for.
     seen: Option<Rc<Snapshot>>,
+    /// Whether `turn()` settles Rune animations immediately (true by default for QA scenarios).
+    auto_settle: bool,
 }
 
 impl Stage {
@@ -225,7 +226,12 @@ impl Stage {
             root_key,
             host,
             seen: None,
+            auto_settle: true,
         }
+    }
+
+    pub(super) fn set_auto_settle(&mut self, auto_settle: bool) {
+        self.auto_settle = auto_settle;
     }
 
     pub(super) fn app(&self) -> &App {
@@ -256,22 +262,35 @@ impl Stage {
     }
 
     pub(super) fn turn(&mut self) -> bool {
+        if !self.auto_settle {
+            // While virtual-clock animations are active (`env.animations = true`), keep pumping
+            // ready GLib callbacks and queued state at dt = 0 without advancing virtual time or
+            // treating `animating` as infinite work.
+            return self.host().turn_virtual_zero();
+        }
         let host = self.host();
         let worked = host.turn();
         if worked {
-            host.runtime().settle_all();
+            host.settle_all();
         }
         worked
     }
 
     pub(super) fn settle(&mut self) {
         let deadline = Instant::now() + SETTLE_LIMIT;
+        if !self.auto_settle {
+            self.host().step_virtual(0.0);
+        }
         while self.turn() && Instant::now() < deadline {}
     }
 
     /// Blocks until GLib has work, a Rune timer is due, or `limit` has passed.
     pub(super) fn wait(&mut self, limit: Duration) {
-        self.host().wait(limit);
+        if self.auto_settle {
+            self.host().wait(limit);
+        } else {
+            self.host().wait_glib(limit);
+        }
     }
 
     /// Lets the application run for `time`.

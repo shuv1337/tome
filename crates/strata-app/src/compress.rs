@@ -24,9 +24,10 @@ use crate::{
     conflict_dialog::{
         self, ConflictActions, ConflictChoice, ConflictFocus, ConflictPrompt, compact_display_path,
     },
+    error_dialog::{self, Error},
     launch, menus, shell,
     slots::{Later, Part, Place, Setup},
-    tenxer,
+    tenxer, transfer,
 };
 
 /// One open or closing Compress dialog.
@@ -38,6 +39,7 @@ struct Form {
     subtitle: String,
     name: TextEdit,
     name_error: Option<&'static str>,
+    name_error_attempt: u64,
     format: ArchiveFormat,
     password_protected: bool,
     password: TextEdit,
@@ -68,6 +70,7 @@ impl Form {
             subtitle,
             name,
             name_error: None,
+            name_error_attempt: 0,
             format: ArchiveFormat::Zip,
             password_protected: false,
             password: TextEdit::new("").secure(),
@@ -318,6 +321,7 @@ fn submit(app: &mut App, tx: &mut Tx) {
     let archive_name = normalized_archive_name(&form.name.text, format);
     if let Err(message) = validate_basename(&archive_name) {
         form.name_error = Some(message);
+        form.name_error_attempt += 1;
         let end = form.name.text.len();
         form.name.anchor = 0;
         form.name.focus = end;
@@ -391,6 +395,19 @@ fn start_compression(
 }
 
 fn run_compression(app: &mut App, pending: PendingCompression, conflict: TransferConflict) {
+    // The name probe is asynchronous: starting now would replace a move begun meanwhile.
+    let tab = shell::tabs::shown_tab(app);
+    transfer::dock_foreground_if_backgroundable(app, tab);
+    if app.browser.has_foreground_operation() {
+        error_dialog::show(
+            app,
+            Error::new(
+                tr("Another operation is active"),
+                tr("Wait for the running operation to finish, then try again."),
+            ),
+        );
+        return;
+    }
     archive::prepare_compression(app, pending.destination.clone());
     shell::publish(app);
     app.browser.compress(
@@ -419,6 +436,7 @@ fn ask_to_replace_archive(app: &mut App, pending: PendingCompression, final_name
             replace: true,
             keep_both: true,
             merge: false,
+            discard: false,
             focus: ConflictFocus::Replace,
         },
     };
@@ -426,7 +444,7 @@ fn ask_to_replace_archive(app: &mut App, pending: PendingCompression, final_name
         let conflict = match choice {
             ConflictChoice::Replace => TransferConflict::ReplaceExisting,
             ConflictChoice::KeepBoth => TransferConflict::KeepBoth,
-            ConflictChoice::Merge | ConflictChoice::Skip => return,
+            ConflictChoice::Merge | ConflictChoice::Skip | ConflictChoice::Discard => return,
         };
         run_compression(app, pending.clone(), conflict);
     });

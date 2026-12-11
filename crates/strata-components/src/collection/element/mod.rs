@@ -27,7 +27,7 @@ use rune::{
 };
 use strata_kit::look::Look;
 
-pub use a11y::{Announcement, Roles, default_announcement};
+pub use a11y::{Announcement, Roles};
 pub use keys::{
     ICON, LABEL, ROWS, STATUS, STUCK, VIEWPORT, entry_path, header_key, part_path, row_key,
     row_path, viewport_path,
@@ -50,6 +50,7 @@ use crate::contract::{
     CollectionGeometry, Dnd, DropAction, DropHover, DropOffer, DropZone, Dropped, EntryId,
     EntrySource, Point, Rect,
 };
+use crate::scroll::BarLook;
 
 const REENTER: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -90,6 +91,7 @@ pub(crate) struct Config<S> {
     roles: Roles,
     row_height: RowHeightFn<S>,
     row_gap_y: f32,
+    row_insets: Option<(f32, f32)>,
     lines: Rc<dyn Lines>,
     group_style: GroupStyleFn,
     dnd: Dnd<S>,
@@ -108,8 +110,11 @@ pub(crate) struct Config<S> {
     header: Option<PartFn<S>>,
     viewport_fill: Option<rune::Color>,
     viewport_bottom_pad: f32,
+    top_pad: f32,
+    vertical_bar: Option<BarLook>,
     overlay: Option<PartFn<S>>,
     empty: Option<PartFn<S>>,
+    empty_covers_header: bool,
     /// Every part [`Collection::edge`] added, in order.
     edge: Vec<PartFn<S>>,
     on_intent: Option<IntentFn<S>>,
@@ -135,6 +140,18 @@ impl<S> Config<S> {
     /// The row height for `s`.
     fn row_height_of(&self, s: &S) -> f32 {
         (self.row_height)(s, (self.look)(s))
+    }
+
+    /// A row's leading inset and its highlight's inner side padding.
+    fn insets(&self, look: &Look) -> (f32, f32) {
+        self.row_insets.unwrap_or((
+            strata_kit::slots::collection::row_inset(look),
+            look.space.xs,
+        ))
+    }
+
+    fn trailing_inset(&self, look: &Look, bar_shown: bool) -> f32 {
+        trailing_inset(look, self.insets(look).0, self.vertical_bar, bar_shown)
     }
 }
 
@@ -165,6 +182,7 @@ impl<S: 'static> Collection<S> {
                 roles: Roles::LISTBOX,
                 row_height: Rc::new(|_, l| l.row.list),
                 row_gap_y: 0.0,
+                row_insets: None,
                 lines: Rc::new(OnePerLine),
                 group_style: Rc::new(GroupStyle::from_look),
                 dnd: Dnd::rune(),
@@ -182,8 +200,11 @@ impl<S: 'static> Collection<S> {
                 header: None,
                 viewport_fill: None,
                 viewport_bottom_pad: 0.0,
+                top_pad: 0.0,
+                vertical_bar: None,
                 overlay: None,
                 empty: None,
+                empty_covers_header: false,
                 edge: Vec::new(),
                 on_intent: None,
                 on_press: None,
@@ -282,6 +303,13 @@ impl<S: 'static> Collection<S> {
         self
     }
 
+    /// A row's leading inset and its highlight's inner side padding, in place of
+    /// `collection.row.inset` and `space.xs`.
+    pub fn row_insets(mut self, lead: f32, pad: f32) -> Self {
+        self.cfg.row_insets = Some((lead.max(0.0), pad.max(0.0)));
+        self
+    }
+
     /// Takes drops: on a folder-like row (`Some(id)`) or the background (`None`, the folder shown).
     pub fn on_drop(
         mut self,
@@ -297,7 +325,7 @@ impl<S: 'static> Collection<S> {
         self
     }
 
-    /// The label part (matched text, say). By default, the name in `ty.ui_compact`.
+    /// The label part (matched text, say). By default, the name in `ty.ui_compact`, middle-ellipsized.
     pub fn label(mut self, slot: Slot<S>) -> Self {
         self.cfg.label = Some(slot);
         self
@@ -349,6 +377,20 @@ impl<S: 'static> Collection<S> {
         self
     }
 
+    /// Blank space above the first line, inside the scrolled content, for a list of one entry
+    /// per line, such as a Columns column.
+    pub fn top_pad(mut self, pad: f32) -> Self {
+        self.cfg.top_pad = pad.max(0.0);
+        self
+    }
+
+    /// Reserves trailing horizontal inset on single-column rows whenever the vertical viewport
+    /// overflows enough for `bar` to show, keeping row highlights clear of an inset scrollbar.
+    pub fn vertical_bar_clearance(mut self, bar: BarLook) -> Self {
+        self.cfg.vertical_bar = Some(bar);
+        self
+    }
+
     /// A part above the viewport.
     pub fn header(mut self, f: impl Fn(&S) -> Option<El> + 'static) -> Self {
         self.cfg.header = Some(Rc::new(f));
@@ -376,6 +418,12 @@ impl<S: 'static> Collection<S> {
     /// What an empty collection shows, pinned over the viewport below any header.
     pub fn empty(mut self, f: impl Fn(&S) -> Option<El> + 'static) -> Self {
         self.cfg.empty = Some(Rc::new(f));
+        self
+    }
+
+    /// The `Collection::empty` part, when shown, replaces the header too.
+    pub fn empty_covers_header(mut self, on: bool) -> Self {
+        self.cfg.empty_covers_header = on;
         self
     }
 
@@ -477,7 +525,7 @@ impl<S: 'static> Collection<S> {
         self
     }
 
-    /// The status line's wording for a selection change: `default_announcement` by default.
+    /// The status line's wording for a selection change; empty unless supplied by the host.
     pub fn announce(mut self, f: impl Fn(&S, &Announcement) -> String + 'static) -> Self {
         self.cfg.announce = Some(Rc::new(f));
         self
@@ -547,13 +595,12 @@ impl<S: 'static> Collection<S> {
     pub fn build(self, s: &S) -> El {
         let cfg = Rc::new(self.cfg);
         let (src, st) = (cfg.get)(s);
+        if cfg.rest.is_some() {
+            st.note_rest_build(src);
+        }
         let look = (cfg.look)(s);
         let len = src.len();
-        let per = if st.viewport.w > 0.0 {
-            cfg.lines.per_line(st.viewport.w).max(1)
-        } else {
-            st.per_line.get().max(1)
-        };
+        let per = per_line(&cfg, st.viewport.w, st.per_line.get());
         st.per_line.set(per);
         let map = LineMap::new(per, Some(&st.groups), len);
         let lines = map.count(len);
@@ -562,26 +609,37 @@ impl<S: 'static> Collection<S> {
             .top_line
             .get()
             .and_then(|line| map.group_at_line(line))
-            .or_else(|| map.top_group(st.scroll.get(), row_height))
+            .or_else(|| map.top_group(st.scroll.get() - cfg.top_pad, row_height))
             .filter(|_| len > 0);
         st.stuck_shown.set(shown);
+        let bar_shown = cfg.vertical_bar.is_some_and(|bar| {
+            let content_h = lines as f32 * row_height + cfg.top_pad;
+            let shown = vertical_bar_shown(content_h, st.viewport.h, bar);
+            st.v_bar_shown.set(shown);
+            shown
+        });
+        let row_trailing_inset = cfg.trailing_inset(look, bar_shown);
         let frame = row::Frame {
             look_key: row::look_key(look),
             config_key: row::config_key(&cfg),
             row_height,
             row_gap_y: cfg.row_gap_y,
+            row_trailing_inset,
             per_line: per,
             inset: if per > 1 { cfg.lines.inset() } else { 0.0 },
             len,
             grouped: map.groups().is_some(),
             hover_live: st.hover_live,
-            cursor_shown: st.keyboard && st.active,
+            focused: st.active && st.focused,
+            context_selection: st.context_selection,
+            cursor_shown: st.cursor_shown(),
             drop: st.drop,
             renaming: cfg
                 .rename
                 .as_ref()
                 .filter(|_| !cfg.read_only)
                 .and_then(|(f, _)| f(s)),
+            rest_reload_held: st.rest_reload_held,
         };
 
         let key_cfg = cfg.clone();
@@ -591,6 +649,7 @@ impl<S: 'static> Collection<S> {
         let rows = col()
             .key(ROWS)
             .w_full()
+            .pt(cfg.top_pad)
             .growth(GrowthSpec::default())
             .instant_changes()
             .virtual_rows(
@@ -613,6 +672,7 @@ impl<S: 'static> Collection<S> {
         let stuck = shown.map(|shown| Stuck {
             map: map.clone(),
             h: row_height,
+            top: cfg.top_pad,
             push: st.stuck_offset.clone(),
             shown,
         });
@@ -651,106 +711,45 @@ impl<S: 'static> Collection<S> {
                 }
             })
             .on_layout_tx(move |s: &mut S, r, tx| route::on_layout(&layout_cfg, s, r, tx));
-        let viewport = match cfg.on_wheel.clone() {
-            Some(f) => viewport.on_wheel(move |s: &mut S, e, tx| f(s, e, tx)),
-            None => viewport,
-        }
-        .child(rows);
+        let wheel_cfg = cfg.clone();
+        let viewport = viewport
+            .on_wheel(move |s: &mut S, e, tx| {
+                if let Some(f) = &wheel_cfg.on_wheel
+                    && f(s, e, tx)
+                {
+                    return true;
+                }
+                if (wheel_cfg.get_mut)(s).1.suppress_hover() {
+                    tx.invalidate_memos_by_prefix(&*wheel_cfg.key);
+                }
+                let st = (wheel_cfg.get)(s).1;
+                if st.rest_reload_held.is_some() || st.rest_moved_in_pending {
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+                false
+            })
+            .child(rows);
 
-        let drag_cfg = cfg.clone();
-        let secondary_cfg = cfg.clone();
-        let key_cfg = cfg.clone();
-        let move_cfg = cfg.clone();
-        let a11y_cfg = cfg.clone();
-        let mut root = col()
-            .key(cfg.key.to_string())
-            .role(cfg.roles.container)
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .clip_soft(0.0)
-            .pointer_buttons([PointerButton::Middle])
-            .on_drag(move |s: &mut S, d, tx| route::on_drag(&drag_cfg, s, d, tx))
-            .on_secondary_press_local(move |s: &mut S, e, tx| {
-                route::on_secondary(&secondary_cfg, s, e, tx)
-            })
-            .on_pointer_move_local(move |s: &mut S, p, tx| {
-                route::on_pointer_move(&move_cfg, s, p, tx)
-            })
-            .on_a11y_action(move |s: &mut S, key, action, tx| {
-                route::on_a11y_action(&a11y_cfg, s, key, action, tx)
-            });
-        if cfg.rest.is_some() {
-            let leave_cfg = cfg.clone();
-            root = root
-                .hover_delays(std::time::Duration::ZERO, REENTER)
-                .on_hover_change(move |s: &mut S, inside, tx| {
-                    route::on_hover(&leave_cfg, s, inside, tx)
-                });
-        }
-        if !cfg.keys_by_host {
-            root = root
-                .focusable(true)
-                .on_key(move |s: &mut S, e, tx| route::on_key(&key_cfg, s, e, tx) != KeyTaken::No);
-        }
-        if let Some(name) = &cfg.name {
-            root = root.label(name.clone());
-        }
-        if let Some(description) = &cfg.description {
-            root = root.description(description.clone());
-        }
-        let vanished = |i: usize| {
-            cfg.marks
-                .as_ref()
-                .is_some_and(|f| f(s, src.id_at(i)).vanished)
-        };
-        if !cfg.keys_by_host
-            && let Some(index) = st.selection.cursor_index(src)
-            && !vanished(index)
-        {
-            root = root.active_descendant(keys::entry_path(&cfg.key, src, index, per));
-        }
-        if let Some(header) = cfg.header.as_ref().and_then(|f| f(s)) {
-            let header_cfg = cfg.clone();
-            root = root.child(
-                col()
-                    .w_full()
-                    .on_layout_tx(move |s: &mut S, r, tx| {
-                        (header_cfg.get_mut)(s).1.header.set(Rect::from(r));
-                        tx.live_only();
-                    })
-                    .child(header),
-            );
-        } else {
-            // No header now: a press where one was is outside the collection again.
-            st.header.set(Rect::default());
-        }
-        let mut over = col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .clip_soft(0.0)
-            .child(viewport);
+        let (header, empty) = header_and_empty(&cfg, s, len);
+        let mut list = build_list_container(&cfg, s, per, header.is_some()).child(viewport);
         if let Some(fill) = cfg.viewport_fill {
-            over = over.fill(fill);
+            list = list.fill(fill);
         }
         if cfg.viewport_bottom_pad > 0.0 {
-            over = over.pb(cfg.viewport_bottom_pad);
+            list = list.pb(cfg.viewport_bottom_pad);
         }
-        if len == 0
-            && let Some(empty) = cfg.empty.as_ref().and_then(|f| f(s))
-        {
-            over = over.child(pinned(empty));
+        if let Some(empty) = empty {
+            list = list.child(pinned(empty));
         }
         if let Some(part) = stuck_part {
             let part = col()
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .h(row_height)
+                .h(row_height + cfg.top_pad)
                 .clip_soft(0.0)
                 .a11y_hidden()
                 .inert()
                 .child(part);
-            over = over.child(part);
+            list = list.child(part);
         }
         if let Some(band) = st
             .controllers
@@ -762,48 +761,200 @@ impl<S: 'static> Collection<S> {
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
                 .live_offset(&st.scroll_layer)
                 .child(band);
-            over = over.child(pinned(content).inert());
+            list = list.child(pinned(content).inert());
         }
         if let Some(overlay) = cfg.overlay.as_ref().and_then(|f| f(s)) {
-            over = over.child(pinned(overlay).inert());
+            list = list.child(pinned(overlay).inert());
         }
         for edge in cfg.edge.iter().filter_map(|f| f(s)) {
-            over = over.child(crate::scroll::anchor(0.0, 0.0, edge));
+            list = list.child(crate::scroll::anchor(0.0, 0.0, edge));
         }
-        root = root.child(over);
-        let announcement = st.announcement();
-        let line = match &cfg.announce {
-            Some(f) => f(s, &announcement),
-            None => default_announcement(&announcement),
-        };
-        root = root.child(a11y::status(&line));
         if let Some(on_drop) = &cfg.on_drop
             && !cfg.read_only
         {
-            root = cfg.dnd.drop_zone_keyed(
-                root,
+            list = cfg.dnd.drop_zone_keyed(
+                list,
                 cfg.key.to_string(),
                 background_zone(&cfg, on_drop.clone()),
             );
         }
-        root
+        let list = attach_pointer_handlers(list, &cfg);
+        let announcement = st.announcement();
+        let line = match &cfg.announce {
+            Some(f) => f(s, &announcement),
+            None => String::new(),
+        };
+        let status = a11y::status(&line);
+        match header {
+            Some(header) => wrap_with_header(&cfg, header, list, status),
+            None => {
+                // No header now: a press where one was is outside the collection again.
+                st.header.set(Rect::default());
+                match status {
+                    Some(status) => list.child(status),
+                    None => list,
+                }
+            }
+        }
+    }
+}
+
+fn header_and_empty<S>(cfg: &Config<S>, s: &S, len: usize) -> (Option<El>, Option<El>) {
+    let empty = cfg.empty.as_ref().filter(|_| len == 0).and_then(|f| f(s));
+    if empty.is_some() && cfg.empty_covers_header {
+        // An empty header keeps the list's place in the tree, and with it the focus.
+        return (Some(col()), empty);
+    }
+    (cfg.header.as_ref().and_then(|f| f(s)), empty)
+}
+
+fn attach_pointer_handlers<S: 'static>(el: El, cfg: &Rc<Config<S>>) -> El {
+    let drag_cfg = cfg.clone();
+    let secondary_cfg = cfg.clone();
+    let move_cfg = cfg.clone();
+    let mut el = el
+        .pointer_buttons([PointerButton::Middle])
+        .on_drag(move |s: &mut S, d, tx| route::on_drag(&drag_cfg, s, d, tx))
+        .on_secondary_press_local(move |s: &mut S, e, tx| {
+            route::on_secondary(&secondary_cfg, s, e, tx)
+        })
+        .on_pointer_move_local(move |s: &mut S, p, tx| route::on_pointer_move(&move_cfg, s, p, tx));
+    if cfg.rest.is_some() {
+        let leave_cfg = cfg.clone();
+        el = el
+            .hover_delays(std::time::Duration::ZERO, REENTER)
+            .on_hover_change(move |s: &mut S, inside, tx| {
+                route::on_hover(&leave_cfg, s, inside, tx)
+            });
+    }
+    el
+}
+
+fn build_list_container<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    s: &S,
+    per: usize,
+    has_header: bool,
+) -> El {
+    let (src, st) = (cfg.get)(s);
+    let a11y_cfg = cfg.clone();
+    let mut list = col()
+        .key(cfg.key.to_string())
+        .role(cfg.roles.container)
+        .w_full()
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .on_a11y_action(move |s: &mut S, key, action, tx| {
+            route::on_a11y_action(&a11y_cfg, s, key, action, tx)
+        });
+    list = if has_header {
+        list.grow(1.0)
+    } else {
+        list.h_full()
+    };
+    if !cfg.keys_by_host {
+        let focus_cfg = cfg.clone();
+        let key_cfg = cfg.clone();
+        // The cursor row shows focus; a ring on the clipped list showed only its top edge.
+        list = list
+            .focusable(true)
+            .no_focus_ring()
+            .on_focus_change(move |s: &mut S, focused, tx| {
+                route::on_focus_change(&focus_cfg, s, focused, tx);
+            })
+            .on_key(move |s: &mut S, e, tx| route::on_key(&key_cfg, s, e, tx) != KeyTaken::No);
+    }
+    if let Some(name) = &cfg.name {
+        list = list.label(name.clone());
+    }
+    if let Some(description) = &cfg.description {
+        list = list.description(description.clone());
+    }
+    let vanished = |i: usize| {
+        cfg.marks
+            .as_ref()
+            .is_some_and(|f| f(s, src.id_at(i)).vanished)
+    };
+    if !cfg.keys_by_host
+        && let Some(index) = st.selection.cursor_index(src)
+        && !vanished(index)
+    {
+        list = list.active_descendant(keys::entry_path(&cfg.key, src, index, per));
+    }
+    list
+}
+
+fn wrap_with_header<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    header: El,
+    list: El,
+    status: Option<El>,
+) -> El {
+    let header_cfg = cfg.clone();
+    let drag_cfg = cfg.clone();
+    let header_box = col()
+        .w_full()
+        .on_drag(move |s: &mut S, d, tx| route::on_drag(&drag_cfg, s, d, tx))
+        .on_layout_tx(move |s: &mut S, r, tx| {
+            (header_cfg.get_mut)(s).1.header.set(Rect::from(r));
+            tx.live_only();
+        })
+        .child(header);
+    // Keep header and status outside the semantic list/listbox/grid container while
+    // header_box still routes blank-header presses/drags through `route::on_drag`.
+    let mut frame = col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .child(header_box)
+        .child(list);
+    if let Some(status) = status {
+        frame = frame.child(status);
+    }
+    frame
+}
+
+/// Entries per line: from the viewport once it is laid out, else the last count.
+fn per_line<S>(cfg: &Config<S>, viewport_w: f32, last: usize) -> usize {
+    if viewport_w > 0.0 {
+        cfg.lines.per_line(viewport_w).max(1)
+    } else {
+        last.max(1)
+    }
+}
+
+pub(super) fn vertical_bar_shown(content_h: f32, viewport_h: f32, bar: BarLook) -> bool {
+    let trough = (viewport_h - bar.start).max(0.0);
+    let track = trough - 2.0 * bar.ends;
+    (content_h - viewport_h) > 0.5 && track >= bar.min_length
+}
+
+/// Trailing horizontal inset for a single-column row, reserving space for `bar` when shown.
+pub fn row_trailing_inset(look: &Look, bar: Option<BarLook>, shown: bool) -> f32 {
+    let base = strata_kit::slots::collection::row_inset(look);
+    trailing_inset(look, base, bar, shown)
+}
+
+fn trailing_inset(look: &Look, base: f32, bar: Option<BarLook>, shown: bool) -> f32 {
+    match bar.filter(|_| shown) {
+        Some(bar) => (bar.edge + bar.thickness + look.space.xs).max(base),
+        None => base,
     }
 }
 
 struct Stuck {
     map: LineMap,
     h: f32,
+    /// The blank above the first line: until it scrolls away the header sits on its line.
+    top: f32,
     push: Live<[f32; 2]>,
     shown: usize,
 }
 
 impl Stuck {
     fn follow(&self, offset: f32) {
-        let dy = if self.map.top_group(offset, self.h) == Some(self.shown) {
-            self.map.stuck_extent(offset, self.h) - self.h
-        } else {
-            -self.h
-        };
+        let dy = self.map.stuck_shift(offset, self.top, self.h, self.shown);
         self.push.set([0.0, dy]);
     }
 }
@@ -842,19 +993,24 @@ fn background_zone<S: 'static>(cfg: &Rc<Config<S>>, on_drop: row::DropFn<S>) -> 
     })
     .on_move(move |s: &mut S, point, tx| {
         let st = (edge.get_mut)(s).1;
-        if st.drop_refused == Some(DropOver::Background) && !st.drop_refused_files {
+        if st.drop_refused == Some(DropOver::Background) && !st.drop_files {
             tx.live_only();
             return;
         }
         match &edge.on_drag_over {
-            Some(f) => {
+            Some(f) if st.drop_files => {
                 if !f(s, Some(Point::new(point.window_x, point.window_y)), tx) {
                     tx.live_only();
                 }
             }
+            Some(_) => tx.live_only(),
             None => route::drop_edge_scroll(&edge, s, point, false, tx),
         }
     })
+}
+
+fn offer_has_uris(offer: &crate::contract::DropOffer) -> bool {
+    offer.uris.is_some() || offer.offers(crate::contract::URI_LIST)
 }
 
 pub(super) fn note_drop_hover<S: 'static>(
@@ -868,6 +1024,7 @@ pub(super) fn note_drop_hover<S: 'static>(
     let mine = |d: Option<DropOver>| d == Some(over);
     match hover {
         DropHover::Accepting => {
+            st.drop_files = offer.is_some_and(offer_has_uris);
             if mine(st.drop_refused) {
                 st.drop_refused = None;
             }
@@ -882,10 +1039,7 @@ pub(super) fn note_drop_hover<S: 'static>(
             }
             st.drop_refused = match hover {
                 DropHover::Rejecting => {
-                    st.drop_refused_files = offer.is_some_and(|o| {
-                        o.uris.is_some()
-                            || o.mime_types.iter().any(|m| m == crate::contract::URI_LIST)
-                    });
+                    st.drop_files = offer.is_some_and(offer_has_uris);
                     Some(over)
                 }
                 _ if mine(st.drop_refused) => None,
@@ -907,12 +1061,15 @@ pub(super) fn drag_over_hover<S: 'static>(
     let at = match hover {
         DropHover::Left => None,
         DropHover::Accepting | DropHover::Rejecting => {
-            let at = tx.drop_point().map(|p| Point::new(p.window_x, p.window_y));
-            let refused = hover == DropHover::Rejecting;
-            if refused && (at.is_none() || !(cfg.get)(s).1.drop_refused_files) {
-                return;
+            if !(cfg.get)(s).1.drop_files {
+                None
+            } else {
+                let at = tx.drop_point().map(|p| Point::new(p.window_x, p.window_y));
+                if hover == DropHover::Rejecting && at.is_none() {
+                    return;
+                }
+                at
             }
-            at
         }
     };
     f(s, at, tx);

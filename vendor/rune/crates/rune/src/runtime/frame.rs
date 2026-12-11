@@ -19,16 +19,16 @@ pub(in crate::runtime) struct EndOfFrameRequests {
 impl EndOfFrameRequests {
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
         Self {
-            open_urls: std::mem::take(&mut tx.open_urls),
-            open_paths: std::mem::take(&mut tx.open_paths),
-            haptics: std::mem::take(&mut tx.haptics),
+            open_urls: tx.take_cold(|cold| &mut cold.open_urls),
+            open_paths: tx.take_cold(|cold| &mut cold.open_paths),
+            haptics: tx.take_cold(|cold| &mut cold.haptics),
         }
     }
 
     pub(in crate::runtime) fn extend_from(&mut self, tx: &mut Tx) {
-        self.open_urls.extend(std::mem::take(&mut tx.open_urls));
-        self.open_paths.extend(std::mem::take(&mut tx.open_paths));
-        self.haptics.extend(std::mem::take(&mut tx.haptics));
+        self.open_urls.extend(tx.take_cold(|cold| &mut cold.open_urls));
+        self.open_paths.extend(tx.take_cold(|cold| &mut cold.open_paths));
+        self.haptics.extend(tx.take_cold(|cold| &mut cold.haptics));
     }
 
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
@@ -38,9 +38,11 @@ impl EndOfFrameRequests {
     }
 
     pub(in crate::runtime) fn restore_into(self, tx: &mut Tx) {
-        tx.open_urls.extend(self.open_urls);
-        tx.open_paths.extend(self.open_paths);
-        tx.haptics.extend(self.haptics);
+        if self.open_urls.is_empty() && self.open_paths.is_empty() && self.haptics.is_empty() { return; }
+        let cold = tx.cold_mut();
+        cold.open_urls.extend(self.open_urls);
+        cold.open_paths.extend(self.open_paths);
+        cold.haptics.extend(self.haptics);
     }
 }
 
@@ -98,49 +100,18 @@ impl RuntimeCore {
         self.commit.dirty = true;
     }
 
-    /// Drops uploaded image atlas pages and every `Pixels` reference kept in the last committed
-    /// tree and memo cache, marking the view dirty so the next frame rebuilds and re-uploads any
-    /// image the view still shows.
-    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    pub(crate) fn drop_images(&mut self) {
-        let mut dropped = self.images.clear();
-        let has_tree_pixels = self.tree.nodes.iter().any(|n| {
-            n.vis.cold.get().is_some_and(|v| v.pixels.is_some())
-                || n.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
-        });
-        if has_tree_pixels {
-            // Clear memos first so `Cold` / `SharedBox` refcounts drop to 1 before mutating in place.
-            self.commit.clear_memo();
-            for node in &mut self.tree.nodes {
-                if node.vis.cold.get().is_some_and(|v| v.pixels.is_some())
-                    && let Some(vis) = node.vis.cold.get_mut_if_some()
-                {
-                    vis.pixels = None;
-                }
-                if node.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
-                    && let Some(text) = node.text.as_mut()
-                    && let Some(cold) = text.cold.get_mut_if_some()
-                {
-                    for pill in &mut cold.pills {
-                        pill.image = None;
-                        if let Some(bare) = pill.bare.as_mut() {
-                            bare.image = None;
-                        }
-                    }
-                }
-            }
-            dropped = true;
-        }
-        if dropped {
-            self.commit.clear_memo();
-            self.commit.dirty = true;
-        }
-    }
-
     /// Lands every track before the next frame: growth, reveals and follow-the-end (guarantee 8,
-    /// for returning to a window or session).
+    /// for returning to a session).
     pub fn settle_all(&mut self) {
         self.commit.request_settle();
+        self.commit.dirty = true;
+    }
+
+    /// Lands running motion, growth and reveals before the next frame when a window or overlay
+    /// uncovers, unhides or restores, keeping any scrolled-up `stick_bottom` viewport at the
+    /// reader's position instead of re-pinning it to the bottom.
+    pub(crate) fn settle_reveal(&mut self) {
+        self.commit.request_reveal_settle();
         self.commit.dirty = true;
     }
 
@@ -162,7 +133,7 @@ impl RuntimeCore {
     /// Returns whether it built; the first frame then has nothing left to build.
     pub(crate) fn build_for_show(&mut self, app: &mut dyn AppDriver) -> bool {
         if !self.host.content_sizing.fits_any() || self.commit.commits == 0 || !self.stale() { return false; }
-        self.settle_all();
+        self.settle_reveal();
         self.hidden_timer_frame(app);
         true
     }
@@ -244,7 +215,7 @@ impl RuntimeCore {
     /// Whether the app has a latched or pending programmatic focus request.
     fn has_focus_request(&self) -> bool {
         self.kbd.focus_request.is_some()
-            || self.frame.pending.focus_to.is_some()
+            || self.frame.pending.cold().is_some_and(|cold| cold.focus_to.is_some())
             || self.frame.pending.blur
     }
 
@@ -302,7 +273,7 @@ impl RuntimeCore {
 
     /// `elapsed` advances the logical clock when no wall clock drives it; `catch_up` steps
     /// running motion before the commit and `dt` steps all motion after it.
-    pub(super) fn frame_step(&mut self, app: &mut dyn AppDriver, elapsed: f64, catch_up: f64, dt: f64) -> bool {
+    pub(super) fn frame_step(&mut self, app: &mut dyn AppDriver, elapsed: f64, mut catch_up: f64, mut dt: f64) -> bool {
         // Each queued action runs with its own input's arrival time; nothing else has one.
         let _input = crate::input::time::scope(None);
         self.interaction_frame_begins();
@@ -326,8 +297,14 @@ impl RuntimeCore {
         let shaped0 = self.text.shaped;
         self.settled = false;
         self.motion.clear_landing_holds();
-        // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock.
+        // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock
+        // and animation time so the two compare one instant.
+        let check_t = self.paint.take_cycle_check_t();
         self.clock = self.paint.take_cycle_check_clock().unwrap_or_else(|| self.wall_clock().unwrap_or(self.clock + elapsed));
+        if let Some(target_t) = check_t && self.time_scale > 0.0 {
+            catch_up = 0.0;
+            dt = (target_t - self.t).max(0.0) / f64::from(self.time_scale);
+        }
         if self.wall_start.is_none() {
             crate::video::headless_frame(self.clock);
             // Fake recorders publish this frame's level to bound meters, drawn this frame.
@@ -337,11 +314,13 @@ impl RuntimeCore {
         if let Some((deadline, animation_time)) = self.motion.loop_wake()
             && !self.animating
         {
-            // Native shells cap dt after idle. Advance the sleeping part of the
-            // delay before new handlers retarget, without double-stepping manual time.
-            let elapsed = animation_time - (deadline - self.clock).max(0.0) * self.time_scale as f64;
-            self.t += (elapsed - self.t - (catch_up + dt) * self.time_scale as f64).max(0.0);
-            self.scene.set_time(self.t);
+            if check_t.is_none() {
+                // Native shells cap dt after idle. Advance the sleeping part of the
+                // delay before new handlers retarget, without double-stepping manual time.
+                let elapsed = animation_time - (deadline - self.clock).max(0.0) * self.time_scale as f64;
+                self.t += (elapsed - self.t - (catch_up + dt) * self.time_scale as f64).max(0.0);
+                self.scene.set_time(self.t);
+            }
             if self.clock >= deadline { self.motion.clear_loop_wake(); }
         }
         // Bring old tracks, growth and scroll to this frame's time before a poll or update
@@ -351,7 +330,8 @@ impl RuntimeCore {
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due > 0 || due_touch, live_woke);
+        let due_help = self.pointer.help_wait_due(self.clock);
+        self.frame.idle_frame_begins(self.animating, polled || due > 0 || due_touch || due_help, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
@@ -361,7 +341,11 @@ impl RuntimeCore {
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, _marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
-        if let Some(at) = wake { self.schedule_wakes([std::time::Duration::from_secs_f64((at - self.clock).max(0.0))]); }
+        if let Some(at) = wake
+            && let Some(delay) = Tx::wake_delay(at, self.clock)
+        {
+            self.schedule_wakes([delay]);
+        }
         self.frame.set_poll_capped(false);
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
@@ -456,7 +440,8 @@ impl RuntimeCore {
         let mut end_of_frame = EndOfFrameRequests::take_from(&mut tx);
         self.latch_requests(app, &mut tx);
         // A handler asked for a menu: the hover it takes ends in this commit, not a frame later.
-        if self.release_pointer_for_popup() {
+        // An open in-window fallback menu takes clicks on its items, so it keeps the pointer.
+        if !self.host.popup_fallback.is_active() && self.release_pointer_for_popup() {
             let mut popup_handler_ran = false;
             for queued in std::mem::take(&mut self.frame.queue) {
                 if !matches!(queued.action, Action::HoverChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
@@ -497,8 +482,7 @@ impl RuntimeCore {
         self.commit.set_read_moved(read_moved);
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() { self.commit.relayout = true; }
         let settling = self.commit.is_settling();
-        let has_scroll_request = !tx.scroll_to.is_empty() || !tx.scroll_bottom.is_empty()
-            || !tx.scroll_pages.is_empty() || !tx.scroll_offsets.is_empty() || self.edit.caret_follow;
+        let has_scroll_request = tx.scroll_asked() || self.edit.caret_follow;
         let shifted = !(self.commit.dirty || self.commit.relayout || settling) && self.virtual_window_changed();
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
@@ -510,8 +494,10 @@ impl RuntimeCore {
             if self.commit.relayout && !ran && !self.commit.dirty {
                 if self.commit.is_viewport_stepped() { tx.window_step = true } else { tx.relayout = true }
             }
-            if settling {
-                tx.commit = Commit::Settle;
+            match self.commit.pending_settle() {
+                commit::PendingSettle::PinBottom => tx.commit = Commit::Settle,
+                commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
+                commit::PendingSettle::None => {}
             }
             self.settled = tx.commit.lands();
             self.commit.set_state_unchanged(!ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0);
@@ -545,10 +531,10 @@ impl RuntimeCore {
         if std::mem::take(&mut tx.request_poll) {
             self.schedule_wakes([std::time::Duration::ZERO]);
         }
-        tx.keep_on_screen.clear();
+        if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
         self.queue_reveal_selected(&mut tx, pointer_hover);
         #[cfg(debug_assertions)]
-        let instant_scroll = tx.scroll_offsets.iter().find(|r| tx.commit.snaps() || r.glide.is_none()).map(|r| r.key.clone());
+        let instant_scroll = tx.cold().and_then(|cold| cold.scroll_offsets.iter().find(|r| tx.commit.snaps() || r.glide.is_none()).map(|r| r.key.clone()));
         self.edit.caret_follow_check = None;
         let follow = std::mem::take(&mut self.edit.caret_follow);
         let commits_before_scroll = self.commit.commits;
@@ -557,7 +543,10 @@ impl RuntimeCore {
             self.drive_pending_caret(app);
         }
         #[cfg(target_os = "linux")]
-        self.note_primary_selection(app);
+        {
+            self.note_primary_selection(app);
+            self.serve_primary(app);
+        }
         if defer_shift && self.commit.commits == commits_before_scroll && self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx::default());
         }
@@ -584,14 +573,16 @@ impl RuntimeCore {
             let scrolling = self.scrolling();
             self.commit.watch_frame(view_commits0, scrolling, instant_scroll.as_deref());
         }
-        if let Some(request) = tx.select.take() {
-            let from_change = std::mem::take(&mut tx.select_from_change);
+        if let Some(request) = tx.take_cold(|cold| &mut cold.select) {
+            let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
             self.apply_select_request(app, request, from_change);
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.
         let changes = self.selection_changes(app);
         self.frame.queue.extend(changes);
-        self.update_interaction(None);
+        if self.needs_frame_interaction() {
+            self.update_interaction(None);
+        }
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }
         // Poll and input can publish after the initial wake read without committing. When no
@@ -600,10 +591,10 @@ impl RuntimeCore {
         // any publication after the take still wakes the next frame. With `has_pixel_aspect`,
         // retain the wake so a picture whose size changed after `pixel_aspect_changed` still gets
         // next frame's layout.
-        if !self.tree.has_pixel_aspect { live_woke |= self.take_live_wake(); }
+        if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() { live_woke |= self.take_live_wake(); }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
-        if let Some(trace) = tx.trace.take() {
+        if let Some(trace) = tx.take_cold(|cold| &mut cold.trace) {
             for event in trace.events { self.trace_event(event); }
             for (name, kind, value) in trace.channels { self.trace_channel(name, kind, value); }
         }
@@ -649,7 +640,7 @@ impl RuntimeCore {
         handler_ran: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) -> bool {
-        if !std::mem::take(&mut tx.cancel_pointer) { return false; }
+        if !tx.take_cold(|cold| &mut cold.cancel_pointer) { return false; }
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
         self.cancel_pointer();
@@ -672,7 +663,7 @@ impl RuntimeCore {
             }
             self.run_pick_reads(app, tx);
         }
-        if std::mem::take(&mut tx.cancel_pointer) { self.cancel_pointer(); }
+        if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
         had_drag && !self.pointer.pressing()
     }
 
@@ -684,7 +675,11 @@ impl RuntimeCore {
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
         self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tx);
-        tx.settle();
+        match self.commit.pending_settle() {
+            commit::PendingSettle::PinBottom => tx.settle(),
+            commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
+            commit::PendingSettle::None => {}
+        }
         self.settled |= tx.commit.lands();
         self.capture_keeps(tx);
         // `settle_all` marks the tree dirty too, and this commit carries that change.
@@ -697,12 +692,10 @@ impl RuntimeCore {
         tx.commit = Commit::Animate;
         tx.unprompted = false;
         tx.asked_motion = false;
-        tx.live_growth.clear();
-        tx.tail_rooms.clear();
+        tx.clear_commit_asks();
         tx.motion = None;
         tx.color_motion = None;
         tx.follow_edge = false;
-        tx.unclipped_flights = false;
         *why = 0;
     }
 

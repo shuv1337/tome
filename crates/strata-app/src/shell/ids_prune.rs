@@ -31,7 +31,7 @@ fn prune_now(app: &App) {
 fn can_prune(app: &App) -> bool {
     let over_threshold = app.window.ids.len() > PRUNE_THRESHOLD;
     let idle = app.window.events.is_empty() && !app.window.tabs.has_held_updates();
-    over_threshold && idle && !crate::dnd::is_dragging(app)
+    over_threshold && idle && !crate::dnd::is_dragging(app) && !crate::dnd::has_incoming_drag(app)
 }
 
 fn collect_live_ids(app: &App, keep: &mut HashSet<EntryId>) {
@@ -41,6 +41,7 @@ fn collect_live_ids(app: &App, keep: &mut HashSet<EntryId>) {
     app.list.single.pane.collect_ids(keep);
     app.filter.pane.collect_ids(keep);
     app.peek.collect_ids(keep);
+    app.palette.collect_ids(keep);
     app.window.here.restore.collect_ids(keep);
     // Parked tabs.
     app.window.tabs.collect_parked_ids(keep);

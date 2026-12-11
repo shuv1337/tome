@@ -31,6 +31,7 @@ pub(crate) struct Added {
     /// Whether the browser groups its folder by file type, and under which preferences.
     pub(crate) grouping: Option<ViewPreferences>,
     pub(crate) reveal: bool,
+    pub(crate) not_responding: bool,
 }
 
 /// A column whose folder moved, with everything it shows read again.
@@ -40,6 +41,7 @@ pub(crate) struct Moved {
     pub(crate) rows: Vec<Row>,
     pub(crate) marks: Marks,
     pub(crate) grouping: Option<ViewPreferences>,
+    pub(crate) not_responding: bool,
 }
 
 /// Where the browser put the cursor, for the child column that follows it.
@@ -76,12 +78,21 @@ pub(crate) enum Change {
     Loaded {
         depth: usize,
         load: Load,
+        truncated: bool,
         marks: Marks,
         grouping: Option<ViewPreferences>,
+    },
+    /// A column is about to clear and read its folder again; views capture its position first.
+    Reloading {
+        depth: usize,
     },
     Busy {
         depth: usize,
         busy: bool,
+    },
+    NotResponding {
+        depth: usize,
+        stalled: bool,
     },
     Hidden {
         show_hidden: bool,
@@ -91,9 +102,10 @@ pub(crate) enum Change {
     Selection {
         depth: usize,
         marks: Marks,
-        active: Option<usize>,
         /// The browser asks for the cursor's row to be shown.
         reveal: bool,
+        /// Explicit selection/reveal (`SelectionSetChanged { take_focus: true }`) that overrides a pending restore.
+        explicit: bool,
         landed: Option<Landed>,
     },
     Moved {
@@ -137,7 +149,7 @@ pub(crate) fn replay(browser: &Browser, ids: &Ids) -> Read {
         reader.replay_column(depth, snapshot);
     }
     if let Some(active) = browser.active_depth() {
-        reader.selection(active, true, None);
+        reader.selection(active, true, false, None);
     }
     Read {
         changes: reader.changes,
@@ -248,23 +260,24 @@ impl Reader<'_> {
         });
     }
 
-    fn loaded(&mut self, depth: usize, load: Load) {
+    fn loaded(&mut self, depth: usize, load: Load, truncated: bool) {
         let marks = self.marks(depth);
         let grouping = self.grouping(depth);
         self.changes.push(Change::Loaded {
             depth,
             load,
+            truncated,
             marks,
             grouping,
         });
     }
 
-    fn selection(&mut self, depth: usize, reveal: bool, landed: Option<Landed>) {
+    fn selection(&mut self, depth: usize, reveal: bool, explicit: bool, landed: Option<Landed>) {
         self.changes.push(Change::Selection {
             depth,
             marks: self.marks(depth),
-            active: self.browser.active_depth(),
             reveal,
+            explicit,
             landed,
         });
     }
@@ -277,12 +290,13 @@ impl Reader<'_> {
             active: self.browser.active_depth() == Some(depth),
             grouping: self.grouping(depth),
             reveal: true,
+            not_responding: snapshot.not_responding,
         }));
         let rows = self.column(depth);
         self.edited(depth, Edit::Replace(rows));
         match snapshot.error {
-            Some(message) => self.loaded(depth, Load::Failed(message)),
-            None if !snapshot.loading => self.loaded(depth, Load::Listed),
+            Some(message) => self.loaded(depth, Load::Failed(message), false),
+            None if !snapshot.loading => self.loaded(depth, Load::Listed, snapshot.truncated),
             None => {}
         }
     }
@@ -293,11 +307,16 @@ impl Reader<'_> {
             let Some(location) = self.browser.location_at(depth) else {
                 break;
             };
+            let not_responding = self
+                .browser
+                .column_snapshot(depth)
+                .is_some_and(|snapshot| snapshot.not_responding);
             columns.push(Moved {
                 location,
                 rows: self.column(depth),
                 marks: self.marks(depth),
                 grouping: self.grouping(depth),
+                not_responding,
             });
         }
         self.changes.push(Change::Relocated {
@@ -341,16 +360,19 @@ impl Reader<'_> {
                 });
             }
             BrowserEvent::ColumnAdded { depth, location } => {
+                let snapshot = self.browser.column_snapshot(*depth);
                 self.changes.push(Change::Added(Added {
                     depth: *depth,
                     location: location.clone(),
                     show_hidden: self.show_hidden(*depth),
                     active: self.browser.active_depth() == Some(*depth),
                     grouping: self.grouping(*depth),
-                    reveal: self
-                        .browser
-                        .column_snapshot(*depth)
+                    reveal: snapshot
+                        .as_ref()
                         .is_some_and(|snapshot| snapshot.reveal_pending),
+                    not_responding: snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.not_responding),
                 }));
             }
             BrowserEvent::ColumnsRelocated { from_depth } => self.relocated(*from_depth),
@@ -430,15 +452,29 @@ impl Reader<'_> {
                     busy: false,
                 });
             }
+            BrowserEvent::ColumnReloading { depth } => {
+                self.changes.push(Change::Reloading { depth: *depth });
+            }
             // The column has been emptied and its folder is being read again.
             BrowserEvent::ColumnReloaded { depth } => {
-                self.loaded(*depth, Load::Loading);
+                self.loaded(*depth, Load::Loading, false);
                 let rows = self.column(*depth);
                 self.edited(*depth, Edit::Replace(rows));
             }
-            BrowserEvent::LoadFinished { depth, .. } => self.loaded(*depth, Load::Listed),
+            BrowserEvent::ColumnNotResponding {
+                depth,
+                not_responding,
+            } => {
+                self.changes.push(Change::NotResponding {
+                    depth: *depth,
+                    stalled: *not_responding,
+                });
+            }
+            BrowserEvent::LoadFinished { depth, truncated } => {
+                self.loaded(*depth, Load::Listed, *truncated);
+            }
             BrowserEvent::LoadFailed { depth, message, .. } => {
-                self.loaded(*depth, Load::Failed(message.clone()));
+                self.loaded(*depth, Load::Failed(message.clone()), false);
             }
             _ => return false,
         }
@@ -458,15 +494,28 @@ impl Reader<'_> {
                         position,
                         by_removal: *triggered_by_removal,
                     });
-                self.selection(*depth, position.is_some(), landed);
+                self.selection(*depth, position.is_some(), false, landed);
             }
             BrowserEvent::SelectionSetChanged {
                 depth, take_focus, ..
             } => {
-                let reveal = *take_focus || self.browser.active_depth() == Some(*depth);
-                self.selection(*depth, reveal, None);
+                // Progressive camera batches re-emit SelectionSetChanged as
+                // newly arriving photos shift indices; revealing on every batch
+                // would pull a scrolled viewport back to the selected photo.
+                let camera_loading = self
+                    .browser
+                    .column_snapshot(*depth)
+                    .is_some_and(|snapshot| {
+                        snapshot.loading && snapshot.location.is_camera_photo_root()
+                    });
+                let reveal =
+                    *take_focus || (self.browser.active_depth() == Some(*depth) && !camera_loading);
+                self.selection(*depth, reveal, *take_focus, None);
             }
             _ => {}
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

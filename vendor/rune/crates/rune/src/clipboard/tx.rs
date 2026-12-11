@@ -4,6 +4,16 @@ use crate::Tx;
 
 pub(crate) type ReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx)>;
 pub(crate) type CopyImageFn = Box<dyn FnOnce(crate::states::States<'_>, Result<(), crate::CopyImageError>, &mut Tx)>;
+/// A `Tx::offer_primary_selection` text, read when something asks for the primary selection.
+#[derive(Clone)]
+pub(crate) struct PrimaryProvider(Rc<dyn Fn(crate::states::States<'_>) -> Option<String>>);
+impl PrimaryProvider {
+    #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+    pub(crate) fn text(&self, states: crate::states::States<'_>) -> Option<String> { (self.0)(states) }
+}
+impl std::fmt::Debug for PrimaryProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PrimaryProvider") }
+}
 
 /// A `Tx::read_clipboard` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
 #[derive(Clone)]
@@ -27,16 +37,70 @@ impl std::fmt::Debug for CopyImageCallback {
 
 impl Tx {
     fn set_copy(&mut self, write: crate::ClipboardWrite, cb: Option<CopyImageCallback>) {
-        if let Some(old) = self.copy_image_callback.take() {
-            self.superseded_copy_images.push(old);
+        let cold = self.cold_mut();
+        if let Some(old) = cold.copy_image_callback.take() {
+            cold.superseded_copy_images.push(old);
         }
-        self.copy = Some(write);
-        self.copy_image_callback = cb;
+        cold.copy = Some(write);
+        cold.copy_image_callback = cb;
+    }
+
+    fn map_copy_result(result: Result<(), crate::CopyImageError>) -> Result<(), crate::CopyError> {
+        result.map_err(|err| match err {
+            crate::CopyImageError::Superseded => crate::CopyError::Superseded,
+            crate::CopyImageError::Failed(msg) => crate::CopyError::Failed(msg),
+            other => crate::CopyError::Failed(other.to_string()),
+        })
+    }
+
+    /// Offers the app's own selection as Linux's primary selection (Wayland's
+    /// `zwp_primary_selection_v1`, or X11's `PRIMARY`), for a middle click in another app to
+    /// paste. Rune already offers what the pointer or keyboard selects in its own fields and
+    /// selectable text; call this when a selection the app keeps itself (text drawn on a
+    /// canvas, a document page) ends, as the pointer comes up. `text` runs only when something
+    /// asks for the selection, on the UI thread with the app's state as it is then, so a large
+    /// selection costs nothing until it's pasted; empty text gives nothing. On X11, whose
+    /// fallback takes the text up front, it runs once when the selection is taken. The
+    /// clipboard is left alone, and macOS, Windows and the web, which have no primary
+    /// selection, ignore it.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Doc { picked: Vec<String> }
+    /// # fn _selected(tx: &mut Tx) {
+    /// tx.offer_primary_selection(|doc: &Doc| doc.picked.join(" "));
+    /// # }
+    /// ```
+    pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
+        let provider = PrimaryProvider(Rc::new(move |states| states.cast::<S>().map(|s| text(s))));
+        self.cold_mut().primary_selection = Some(provider);
     }
 
     /// Request a clipboard write from the shell after this handler finishes.
     pub fn copy(&mut self, text: impl Into<String>) {
         self.set_copy(crate::ClipboardWrite::new(crate::ClipboardContent::new(text)), None);
+    }
+
+    /// Like [`Tx::copy`], and calls `on_result` on a later frame with `Ok(())` once the OS or
+    /// browser clipboard accepts the write, or `Err(CopyError)` when superseded by a newer
+    /// clipboard write or rejected by the OS/browser clipboard.
+    ///
+    /// On Linux (X11/Wayland), `Ok(())` confirms the clipboard backend accepted the payload; it
+    /// does not guarantee durable selection ownership if another application claims it later.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct App { copied: bool }
+    /// # fn _copy(tx: &mut Tx) {
+    /// tx.copy_then("Ship it", |s: &mut App, res, _| s.copied = res.is_ok());
+    /// # }
+    /// ```
+    pub fn copy_then<S: 'static>(
+        &mut self,
+        text: impl Into<String>,
+        on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
+    ) {
+        self.copy_rich_then(crate::ClipboardContent::new(text), on_result);
     }
 
     /// Copy several forms at once: plain text for every app, HTML and RTF for apps that paste
@@ -56,6 +120,44 @@ impl Tx {
     /// ```
     pub fn copy_rich(&mut self, content: crate::ClipboardContent) {
         self.set_copy(crate::ClipboardWrite::new(content), None);
+    }
+
+    /// Copies `text`, with `html` as its formatting when there is any, as a browser does
+    /// ([`Tx::copy_rich`]), else as plain text ([`Tx::copy`]).
+    pub(crate) fn copy_text_or_html(&mut self, text: String, html: Option<String>) {
+        match html {
+            Some(html) => self.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
+            None => self.copy(text),
+        }
+    }
+
+    /// Like [`Tx::copy_rich`], and calls `on_result` on a later frame with `Ok(())` once the OS
+    /// or browser clipboard accepts the write, or `Err(CopyError)` when superseded by a newer
+    /// clipboard write or rejected by the OS/browser clipboard.
+    ///
+    /// On Linux (X11/Wayland), `Ok(())` confirms the clipboard backend accepted the payload; it
+    /// does not guarantee durable selection ownership if another application claims it later.
+    ///
+    /// ```
+    /// # use rune::{ClipboardContent, Tx};
+    /// # struct App { copy_error: Option<String> }
+    /// # fn _copy(tx: &mut Tx) {
+    /// let content = ClipboardContent::new("Ship it").with_html("<b>Ship</b> it");
+    /// tx.copy_rich_then(content, |s: &mut App, res, _| {
+    ///     s.copy_error = res.err().map(|e| e.to_string());
+    /// });
+    /// # }
+    /// ```
+    pub fn copy_rich_then<S: 'static>(
+        &mut self,
+        content: crate::ClipboardContent,
+        on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
+    ) {
+        let f: CopyImageFn = Box::new(move |s, result, tx| {
+            if let Some(s) = s.cast::<S>() { on_result(s, Self::map_copy_result(result), tx); }
+        });
+        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
+        self.set_copy(crate::ClipboardWrite::new(content), Some(cb));
     }
 
     /// Copy an image an [`ImageCache`](crate::ImageCache) decoded as PNG, encoded off the event
@@ -135,12 +237,13 @@ impl Tx {
     /// Clear the secret Rune copied last, from any window, if the clipboard still holds it
     /// (on lock, say). A secret copy asked for earlier in this handler is dropped.
     pub fn clear_secret_clipboard(&mut self) {
-        if self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
-        self.clear_secret = true;
+        let cold = self.cold_mut();
+        if cold.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { cold.copy = None; }
+        cold.clear_secret = true;
     }
 
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
-    pub fn request_paste(&mut self) { self.paste = true; }
+    pub fn request_paste(&mut self) { self.cold_mut().paste = true; }
 
     /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
     /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
@@ -158,6 +261,6 @@ impl Tx {
         let f: ReadFn = Box::new(move |s, content, tx| {
             if let Some(s) = s.cast::<S>() { f(s, content, tx); }
         });
-        self.clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.cold_mut().clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
     }
 }

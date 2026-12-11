@@ -11,7 +11,10 @@ use strata_fs::app::Browser;
 use strata_kit::look::Look;
 
 use super::Columns;
-use crate::{filter::HitsUpdate, listing::Column};
+use crate::{
+    filter::HitsUpdate,
+    listing::{Column, RowFilter},
+};
 
 impl Columns {
     /// The column that holds the keyboard cursor in the strip.
@@ -36,6 +39,16 @@ impl Columns {
     /// Column `depth`'s folder rows, results or not: what the filter's placeholder counts.
     pub(crate) fn listing(&self, depth: usize) -> Option<&Column> {
         self.listings.columns.get(depth)
+    }
+
+    /// What column `depth` currently shows (filter hits if active, otherwise the folder's rows).
+    pub(crate) fn shown(&self, depth: usize) -> Option<&Column> {
+        self.listings.shown(depth)
+    }
+
+    /// Number of currently open columns.
+    pub(crate) fn column_count(&self) -> usize {
+        self.listings.columns.len()
     }
 
     pub(crate) fn mirror_no_landing(&self) {
@@ -84,10 +97,11 @@ impl Columns {
         }
         let revealed = self.relocate_hit(depth, &update);
         self.listings.show_hits(depth, update.hits);
-        if update.clear
-            && let Some(state) = self.state.column_mut(depth)
-        {
-            let _ = state.collection.selection.clear();
+        if let Some(state) = self.state.column_mut(depth) {
+            state.collection.cancel_restore();
+            if update.clear {
+                let _ = state.collection.selection.clear();
+            }
         }
         self.sync(depth, tx);
         self.note(depth);
@@ -123,6 +137,28 @@ impl Columns {
         let marks = crate::events::marks(browser, depth, &self.ids);
         self.adopt(depth, &marks);
         self.caught_up();
+    }
+
+    /// Narrows column `depth`'s loaded rows in place, keeping selection on rows that still match.
+    pub(crate) fn set_in_place_filter(
+        &mut self,
+        depth: usize,
+        filter: Option<RowFilter>,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(column) = self.listings.columns.get_mut(depth) else {
+            return false;
+        };
+        if !column.set_filter(filter) {
+            return false;
+        }
+        let cleared = !self.listings.columns[depth].has_filter();
+        self.sync(depth, tx);
+        self.note(depth);
+        if cleared {
+            self.caught_up();
+        }
+        true
     }
 
     pub(crate) fn take_hits(&mut self, depth: usize) -> Option<(Column, Position)> {
@@ -182,7 +218,23 @@ impl Columns {
             .selection
             .move_cursor(shown, index, AnchorRule::Keep);
         state.collection.note_selection(shown);
+        state.collection.keyboard_moved();
         state.collection.reveal(&key, shown, index, tx);
+    }
+
+    /// Records keyboard navigation on column `depth` so its cursor outline renders.
+    pub(crate) fn keyboard_moved(&mut self, depth: usize) {
+        if let Some(state) = self.state.column_mut(depth) {
+            state.collection.keyboard_moved();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collection(
+        &self,
+        depth: usize,
+    ) -> Option<&strata_components::collection::element::CollectionState> {
+        Some(&self.state.column(depth)?.collection)
     }
 
     fn note(&mut self, depth: usize) {

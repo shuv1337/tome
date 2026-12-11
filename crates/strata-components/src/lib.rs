@@ -17,6 +17,8 @@ pub mod footer;
 pub mod header;
 /// Virtualized icons grid view.
 pub mod icons_grid;
+/// View-scoped key-preview hook for modal overlays.
+pub mod key_preview;
 /// Virtualized tabular list view.
 pub mod list_table;
 pub mod location_bar;
@@ -32,7 +34,11 @@ pub mod scroll;
 pub mod search_palette;
 pub mod sheet_grid;
 pub mod sidebar;
+/// Inert view-shaped loading skeletons.
+pub mod skeleton;
 pub mod tabs;
 /// Thumbnail loading and rendering store.
 pub mod thumbnails;
+/// Soft-wrapping helpers for hover tooltips with long unbroken tokens.
+pub mod tooltip;
 pub mod viewers;

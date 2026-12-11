@@ -3,6 +3,7 @@
 # command at a time, with a private HOME, fixture, and optional session bus.
 #   ./scripts/qa-drive.sh start [--tree JSON|@FILE] [--pref KEY=VALUE]... [--env NAME=VALUE]... [--bus]
 #   ./scripts/qa-drive.sh send JSON...           one reply line per command, in order
+#   ./scripts/qa-drive.sh screenshot [FILE.png] [--scale N]  capture a PNG into target/qa-drive/screenshots/
 #   ./scripts/qa-drive.sh restart [--pref KEY=VALUE]... [--env NAME=VALUE]...
 #   ./scripts/qa-drive.sh exec SHELL-COMMAND     run in the fixture ($FIXTURE), with the session's HOME, XDG, bus
 #   ./scripts/qa-drive.sh log                    the application's log
@@ -43,7 +44,7 @@ session_bus_config='<!DOCTYPE busconfig PUBLIC
 '
 
 usage() {
-  sed -n '2,14s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+  sed -n '2,15s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
 }
 
 inside() {
@@ -133,7 +134,7 @@ case "${1:-}" in
     mkdir -p "$HOME" "$CARGO_HOME" "$shared"
     # An empty cache takes the crates the image holds; a used one is left alone.
     (cd /workspace && python3 scripts/dependency_seed.py) >&2
-    if ! cargo test --locked --features qa,invariant-checks --test qa --no-run > "$shared/build.log" 2>&1; then
+    if ! cargo build --locked --features qa,invariant-checks --bin strata > "$shared/build.log" 2>&1; then
       tail -n 40 "$shared/build.log" >&2
       exit 1
     fi
@@ -198,6 +199,25 @@ PYTHON
       printf '%s\n' "$reply"
     done
     exit
+    ;;
+  _screenshot)
+    inside "$1"
+    shift
+    mkdir -p "$shared/screenshots"
+    spec="$(prepare screenshot "$shared/screenshots" "$@")" || exit 2
+    filename="$(sed -n 1p <<< "$spec")"
+    command="$(sed -n 2p <<< "$spec")"
+    reply="$(bash /workspace/scripts/qa-drive.sh _send "$command")" || exit $?
+    python3 - "$reply" <<'PYTHON' || exit 1
+import json, sys
+reply = json.loads(sys.argv[1])
+if reply.get("ok") is True:
+    sys.exit(0)
+error = reply.get("error") or json.dumps(reply, ensure_ascii=False)
+sys.exit(f"screenshot failed: {error}")
+PYTHON
+    printf 'target/qa-drive/screenshots/%s\n' "$filename"
+    exit 0
     ;;
   _restart)
     inside "$1"
@@ -314,8 +334,9 @@ case "${1:-}" in
     run_inside "$name" bash /workspace/scripts/qa-drive.sh _send "$@"
     ;;
   screenshot)
-    echo "qa-drive.sh runs offscreen with no display server; inspect state with: send '{\"query\":\"tree\"}'" >&2
-    exit 1
+    shift
+    need_session
+    run_inside "$name" bash /workspace/scripts/qa-drive.sh _screenshot "$@"
     ;;
   restart)
     shift

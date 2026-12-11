@@ -7,7 +7,7 @@ use strata_components::{
     collection::{
         element::{CollectionState, Intent, RowMarks},
         keyboard::{KeyHandle, NothingToSelect},
-        selection::{Listing, Position, Selection},
+        selection::{AnchorRule, Listing, Position, Selection},
     },
     contract::{Direction, EntryId, EntrySource},
     filter_bar::filter::status as status_line,
@@ -16,13 +16,19 @@ use strata_components::{
 };
 
 use super::{hits::HitsUpdate, place::Where};
-use crate::{App, handover, listing::Column, menus, shell, slots::Worn};
+use crate::{
+    App, handover,
+    listing::{Column, PendingName},
+    menus, shell,
+    slots::Worn,
+};
 
 pub(crate) const SEARCH_RESULTS: &str = "Search results";
 
 /// The results a pane shows in the place of its listing, while it shows them.
 pub(crate) struct PaneHits {
     hits: Option<Column>,
+    pending_rename: Option<PendingName>,
     collection: CollectionState,
     pub(crate) keys_handle: KeyHandle,
     /// The Icons results' grid.
@@ -68,6 +74,7 @@ impl PaneHits {
     pub(crate) fn new() -> Self {
         Self {
             hits: None,
+            pending_rename: None,
             collection: CollectionState::new(),
             keys_handle: KeyHandle::new(),
             grid: IconsGridState::new(),
@@ -91,6 +98,13 @@ impl PaneHits {
         self.hits.is_some()
     }
 
+    pub(crate) fn thumbnail_of(
+        &self,
+        id: EntryId,
+    ) -> Option<strata_components::contract::ThumbKey> {
+        self.hits.as_ref().and_then(|col| col.thumbnail_of(id))
+    }
+
     /// The results and their selection, while they show.
     pub(crate) fn shown_with_selection(&self) -> Option<(&dyn EntrySource, &Selection)> {
         let hits: &dyn EntrySource = self.hits.as_ref()?;
@@ -111,6 +125,10 @@ impl PaneHits {
 
     pub(crate) fn in_band(&self) -> bool {
         self.collection.selection.in_band()
+    }
+
+    pub(crate) fn ended_band(&self) -> bool {
+        self.collection.selection.ended_band()
     }
 
     /// The results' rows, while they show: read for hover tooltips and QA invariants.
@@ -142,10 +160,18 @@ impl PaneHits {
         }
     }
 
-    pub(crate) fn show(&mut self, place: Where, update: HitsUpdate, tx: &mut Tx) {
+    pub(crate) fn set_pending_rename(&mut self, pending: Option<PendingName>) {
+        self.pending_rename = pending.clone();
+        if let Some(hits) = &mut self.hits {
+            hits.set_pending_rename(pending);
+        }
+    }
+
+    pub(crate) fn show(&mut self, place: Where, mut update: HitsUpdate, tx: &mut Tx) {
         let scope = place.view_key();
         let first = self.hits.is_none();
         let revealed = (!first).then(|| self.relocate_before(&update)).flatten();
+        update.hits.set_pending_rename(self.pending_rename.clone());
         self.swaps = self.swaps.wrapping_add(1);
         let hits = self.hits.insert(update.hits);
         if first {
@@ -236,6 +262,24 @@ impl PaneHits {
         self.collection.note_selection(hits);
         self.collection.reveal(scope, hits, index, tx);
     }
+
+    /// Selects every currently shown result hit without touching the underlying listing.
+    pub(crate) fn select_all(&mut self) {
+        let Some(hits) = &self.hits else {
+            return;
+        };
+        let Some(last) = hits.len().checked_sub(1) else {
+            return;
+        };
+        let selection = &mut self.collection.selection;
+        let anchor = match selection.anchor() {
+            Some(_) => AnchorRule::Keep,
+            None => AnchorRule::Move,
+        };
+        let _ = selection.select_all(hits);
+        let _ = selection.move_cursor(hits, last, anchor);
+        self.collection.note_selection(hits);
+    }
 }
 
 /// The pane the filter is open in, while it is open in the view shown.
@@ -283,7 +327,7 @@ pub(crate) fn marks(app: &App, id: EntryId) -> RowMarks {
 
 pub(crate) fn status(app: &App) -> Option<El> {
     let said = super::status(app)?;
-    Some(status_line(&app.look, "filter-status", said))
+    Some(status_line(&app.look, super::status::STATUS_KEY, said))
 }
 
 pub(crate) fn heard(app: &mut App, intent: Intent, tx: &mut Tx) {
@@ -308,15 +352,7 @@ pub(crate) fn heard(app: &mut App, intent: Intent, tx: &mut Tx) {
             // A slow second click on a result's name.
             Intent::BeginRename { id } => crate::rename::begin_on(app, depth, id, tx),
             Intent::Edge(Direction::Left) => {
-                if !shell::preferences(app).tenxer_mode
-                    || !app
-                        .filter
-                        .open_in
-                        .as_ref()
-                        .is_some_and(|open| open.place == Where::List)
-                {
-                    shell::leave_view_at_start(app, tx);
-                }
+                shell::leave_view_at_start(app, tx);
             }
             Intent::Other(other) if other.downcast_ref::<NothingToSelect>().is_some() => {
                 crate::tenxer::flash_nothing_to_select(app, tx);
@@ -362,10 +398,8 @@ pub(crate) fn relative_path_of(app: &App, id: EntryId) -> Option<&std::path::Pat
         return None;
     }
     let open = app.filter.open_in.as_ref()?;
-    let root = open.folder.native_path()?;
     let entry = app.filter.found.get(&id)?;
-    let path = entry.location.native_path()?;
-    Some(path.strip_prefix(root).unwrap_or(path))
+    super::hits::relative_path(&open.folder, &entry.location)
 }
 
 pub(crate) fn path_of(app: &App, id: EntryId) -> Option<String> {

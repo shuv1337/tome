@@ -1,29 +1,44 @@
 // SPDX-License-Identifier: MIT
 
+use crate::settings_dialog::fonts;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant};
+use rune::{
+    Align, Color, Cursor, El, LiveRegion, ScrollSpec, TextStyle, Tx, col, el, icon, row, text,
+};
 use strata_components::controls::number_field::NumberField;
 use strata_core::i18n::tr;
-use strata_desktop::settings::{
-    CornerRoundness, FileIconColors, InterfaceRenderer, OmarchyVariant, Preferences,
-    ScrollbarHoverWidth, TextSize, normalized_font_family,
+use strata_desktop::{
+    keys::{
+        self, Binding, Keys, Shown,
+        bindings::{TEXT_LARGER, TEXT_RESET, TEXT_SMALLER},
+    },
+    settings::{
+        CornerRoundness, FileIconColors, OmarchyVariant, Preferences, ScrollbarHoverWidth, TextSize,
+    },
 };
 use strata_kit::{
-    fonts::FAMILY,
     icons::IconName,
     look::Look,
-    theme::{Colors, Theme},
+    theme::{Colors, Source, Theme},
 };
 
 use super::controls::{
     ChoiceOption, ChoiceSpec, PageCtx, RowSpec, SearchField, bounded_scroll_with_bar, card_surface,
-    choice_menu, first_section_heading, group_card, number_field, option_row, panel_border,
-    search_field, section_heading, segmented_toggles, settings_bar_look, switch_row,
+    choice_menu, first_section_heading, group_card, number_field, option_row, option_row_narrow,
+    option_row_narrow_hinted, panel_border, search_field, section_heading, segmented_toggles,
+    settings_bar_look, switch_row,
 };
+use super::responsive::ResponsiveLayout;
 use super::slider_field::{SliderField, slider_field_access};
+use super::theme_editor;
 use crate::{App, buttons, shell};
+
+pub(super) const THEME_CATALOG_EMPTY_KEY: &str = "settings-theme-catalog-empty";
+pub(super) const THEME_CATALOG_SCROLL_KEY: &str = "settings-theme-catalog-scroll";
+pub(super) const YOUR_THEMES_HEADING_KEY: &str = "settings-your-themes-heading";
+pub(super) const BUILTIN_THEMES_HEADING_KEY: &str = "settings-builtin-themes-heading";
+const THEME_CATALOG_HEIGHT: f32 = 336.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ThemeFilter {
@@ -80,9 +95,7 @@ pub(super) fn build(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El> {
     let blocks: Vec<Option<El>> = vec![
         first_section_heading(ctx, "theme-source", "THEME"),
         theme_source_section(ctx, menu_layer),
-        theme_library_section(ctx),
-        section_heading(ctx, "rendering", "RENDERING"),
-        rendering_section(ctx, menu_layer),
+        theme_library_section(ctx, menu_layer),
         section_heading(ctx, "text-group", "TEXT"),
         text_section(ctx, menu_layer),
         section_heading(ctx, "shape", "SHAPE"),
@@ -149,6 +162,8 @@ fn follow_system_row(ctx: PageCtx<'_>, follows_system: bool) -> Option<El> {
         ),
         follows_system,
         |app, on, tx| {
+            theme_editor::discard_for_switch(app);
+            shell::saved(app).clear_theme_preview();
             let mode = if on { "system" } else { "theme" };
             shell::saved(app).change(|s| s.mode = mode.to_owned());
             shell::follow_look_tx(app, tx);
@@ -170,6 +185,8 @@ fn follow_omarchy_rows(
         ),
         follows_omarchy,
         |app, on, tx| {
+            theme_editor::discard_for_switch(app);
+            shell::saved(app).clear_theme_preview();
             let mode = if on { "omarchy" } else { "theme" };
             shell::saved(app).change(|s| s.mode = mode.to_owned());
             shell::follow_look_tx(app, tx);
@@ -260,7 +277,7 @@ fn current_theme_row(
     let preview = row()
         .gap(app.look.space.md)
         .items_center()
-        .child(theme_swatch(&app.look, &resolved.colors))
+        .child(theme_swatch(&app.look, &resolved.colors, false))
         .child(
             text(resolved.name)
                 .font(app.look.kit.ty.ui)
@@ -273,7 +290,7 @@ fn current_theme_row(
     )
 }
 
-fn theme_library_section(ctx: PageCtx<'_>) -> Option<El> {
+fn theme_library_section(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> Option<El> {
     let app = ctx.app;
     if !ctx.search.shows_row(app, "themes") {
         return None;
@@ -286,75 +303,194 @@ fn theme_library_section(ctx: PageCtx<'_>) -> Option<El> {
     let filter = app.settings_dialog.theme_filter;
 
     let look = &app.look;
-    let divider = look
-        .kit
-        .alpha(look.kit.c.std_border, look.kit.c.std_border.a * 0.45);
-    let cards: Vec<El> = themes
-        .library()
-        .themes()
-        .iter()
-        .filter(|theme| theme_matches(theme, filter, &query))
-        .enumerate()
-        .map(|(idx, theme)| {
-            let selected = !follows_omarchy && theme.id == effective_id;
-            let card = theme_card(app, theme, (selected, follows_omarchy));
-            if idx > 0 {
-                col()
-                    .w_full()
-                    .border_sides([1.0, 0.0, 0.0, 0.0], divider)
-                    .child(card)
-            } else {
-                card
-            }
-        })
-        .collect();
-    let scroller = theme_catalog_scroller(app, cards);
-    let footer = text(tr("Custom themes live in ~/.config/strata/themes"))
-        .font(look.kit.ty.small)
-        .color(look.kit.c.text_muted)
-        .px(4.0);
+    let cards = build_catalog_cards(app, (filter, &query), (&effective_id, follows_omarchy));
+    let radius = look.round(10.0);
+    let catalog = col()
+        .w_full()
+        .min_w(0.0)
+        .radius(radius)
+        .clip_soft(radius)
+        .fill(card_surface(look))
+        .border(1.0, panel_border(look))
+        .border_layout()
+        .child(theme_catalog_scroller(app, cards))
+        .child(theme_editor::library_footer(ctx, follows_omarchy))
+        .children(theme_editor::editor(ctx, follows_omarchy, menu_layer));
+    let top = if ctx.layout.compact_content {
+        24.0
+    } else {
+        30.0
+    };
     let mut section = col()
         .w_full()
-        .pt(24.0)
+        .pt(top)
         .gap(10.0)
         .child(library_toolbar(ctx))
-        .child(scroller)
-        .child(footer);
+        .child(catalog);
     if follows_omarchy {
         section = section.inert().layer_opacity(0.45);
     }
     ctx.search.row(app, look, "themes", section)
 }
 
+fn build_catalog_cards(
+    app: &App,
+    (filter, query): (ThemeFilter, &str),
+    (effective_id, follows_omarchy): (&str, bool),
+) -> Vec<El> {
+    let look = &app.look;
+    let divider = look
+        .kit
+        .alpha(look.kit.c.std_border, look.kit.c.std_border.a * 0.45);
+    let matching: Vec<&Theme> = shell::themes(app)
+        .library()
+        .themes()
+        .iter()
+        .filter(|theme| theme_matches(theme, filter, query))
+        .collect();
+    let (custom, bundled): (Vec<&Theme>, Vec<&Theme>) = matching
+        .into_iter()
+        .partition(|theme| theme.source == Source::Custom);
+    let mut rows = Vec::new();
+    if !custom.is_empty() {
+        push_catalog_row(
+            &mut rows,
+            catalog_group_heading(look, YOUR_THEMES_HEADING_KEY, "Your themes"),
+            divider,
+        );
+        for theme in custom {
+            let selected = !follows_omarchy && theme.id == effective_id;
+            let row_el = custom_theme_row(app, theme, (selected, follows_omarchy));
+            push_catalog_row(&mut rows, row_el, divider);
+        }
+        if !bundled.is_empty() {
+            push_catalog_row(
+                &mut rows,
+                catalog_group_heading(look, BUILTIN_THEMES_HEADING_KEY, "Built-in themes"),
+                divider,
+            );
+        }
+    }
+    for theme in bundled {
+        let selected = !follows_omarchy && theme.id == effective_id;
+        push_catalog_row(
+            &mut rows,
+            theme_card(
+                app,
+                theme,
+                ThemeCardState {
+                    selected,
+                    disabled: follows_omarchy,
+                    paint_selected_fill: true,
+                },
+            ),
+            divider,
+        );
+    }
+    rows
+}
+
+fn catalog_group_heading(look: &Look, key: &str, title: &str) -> El {
+    row().key(key).w_full().px(18.0).pt(12.0).pb(6.0).child(
+        text(tr(title))
+            .font(fonts::heading(look))
+            .color(look.kit.c.text_muted),
+    )
+}
+
+fn push_catalog_row(rows: &mut Vec<El>, item: El, divider: Color) {
+    if rows.is_empty() {
+        rows.push(item);
+    } else {
+        rows.push(
+            col()
+                .w_full()
+                .border_sides([1.0, 0.0, 0.0, 0.0], divider)
+                .border_layout()
+                .child(item),
+        );
+    }
+}
+
+fn custom_theme_row(app: &App, theme: &Theme, (selected, disabled): (bool, bool)) -> El {
+    let look = &app.look;
+    let fill = if selected {
+        look.kit.alpha(look.kit.c.bg_accent, 0.10)
+    } else {
+        Color::TRANSPARENT
+    };
+    row()
+        .key(format!("settings-theme-custom-row-{}", theme.id))
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .fill(fill)
+        .child(
+            theme_card(
+                app,
+                theme,
+                ThemeCardState {
+                    selected,
+                    disabled,
+                    paint_selected_fill: false,
+                },
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(
+            row()
+                .pr(14.0)
+                .items_center()
+                .child(theme_editor::custom_card_actions(look, theme, disabled)),
+        )
+}
+
 fn theme_catalog_scroller(app: &App, cards: Vec<El>) -> El {
     let look = &app.look;
     let theme_bar = &app.settings_dialog.theme_bar;
-    let inner = col().w_full().min_w(0.0).pb(look.space.xs).children(cards);
+    let inner = if cards.is_empty() {
+        col().w_full().min_w(0.0).child(theme_catalog_empty(look))
+    } else {
+        col().w_full().min_w(0.0).pb(look.space.xs).children(cards)
+    };
     let viewport = col()
-        .key("settings-theme-catalog-scroll")
+        .key(THEME_CATALOG_SCROLL_KEY)
         .w_full()
-        .max_h(336.0)
-        .shrink()
-        .min_h(0.0)
+        .h(THEME_CATALOG_HEIGHT)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .on_scroll_offset(theme_bar.watch())
         .child(inner);
-    let radius = look.round(10.0);
     bounded_scroll_with_bar(
         viewport,
         theme_bar,
-        (
-            "settings-theme-catalog-scrollbar",
-            "settings-theme-catalog-scroll",
-        ),
+        ("settings-theme-catalog-scrollbar", THEME_CATALOG_SCROLL_KEY),
         settings_bar_look(look, 3.0, 6.0),
     )
-    .radius(radius)
-    .clip_soft(radius)
-    .fill(card_surface(look))
-    .border(1.0, panel_border(look))
+}
+
+fn theme_catalog_empty(look: &Look) -> El {
+    let message = tr("No matching themes");
+    col()
+        .key(THEME_CATALOG_EMPTY_KEY)
+        .role("status")
+        .live_region(LiveRegion::Polite)
+        .label(message.clone())
+        .w_full()
+        .min_w(0.0)
+        .px(look.space.lg)
+        .py(look.space.xl)
+        .items_center()
+        .child(
+            text(message)
+                .font(look.kit.ty.ui)
+                .color(look.kit.c.text_muted)
+                .align(Align::Center)
+                .wrap()
+                .a11y_hidden(),
+        )
 }
 
 fn library_toolbar(ctx: PageCtx<'_>) -> El {
@@ -374,39 +510,26 @@ fn library_toolbar(ctx: PageCtx<'_>) -> El {
     );
     let filters = theme_filter_toggles(look, app.settings_dialog.theme_filter);
     let heading = text(tr("THEME LIBRARY"))
-        .font(look.ty.heading)
-        .color(look.kit.c.text_muted);
-    if !compact {
-        return row()
-            .w_full()
-            .gap(look.space.md)
-            .items_center()
-            .child(heading.grow(1.0))
-            .child(search_box)
-            .child(filters);
-    }
-    let controls = if ctx.layout.narrow_controls {
+        .font(fonts::heading(look))
+        .color(look.kit.c.text_muted)
+        .px(4.0);
+    if compact {
         col()
             .w_full()
             .min_w(0.0)
-            .gap(look.space.sm)
+            .gap(10.0)
+            .child(heading)
             .child(search_box)
             .child(filters.w_full().min_w(0.0))
     } else {
         row()
             .w_full()
-            .min_w(0.0)
-            .gap(look.space.sm)
+            .gap(10.0)
             .items_center()
-            .child(col().grow(1.0).min_w(0.0).child(search_box))
+            .child(heading.grow(1.0))
+            .child(search_box)
             .child(filters)
-    };
-    col()
-        .w_full()
-        .min_w(0.0)
-        .gap(look.space.sm)
-        .child(heading.px(4.0))
-        .child(controls)
+    }
 }
 
 fn theme_filter_toggles(look: &Look, current: ThemeFilter) -> El {
@@ -445,64 +568,84 @@ fn theme_matches(theme: &Theme, filter: ThemeFilter, query: &str) -> bool {
     mode_ok && name_ok
 }
 
-fn theme_card(app: &App, theme: &Theme, (selected, disabled): (bool, bool)) -> El {
+#[derive(Clone, Copy)]
+struct ThemeCardState {
+    selected: bool,
+    disabled: bool,
+    paint_selected_fill: bool,
+}
+
+fn theme_card(app: &App, theme: &Theme, state: ThemeCardState) -> El {
     let look = &app.look;
     let kit = &look.kit;
     let c = &kit.c;
     let id = theme.id.clone();
     let name = theme.name.clone();
-    let swatch = theme_swatch(look, &theme.colors);
+    let swatch = theme_swatch(look, &theme.colors, state.selected);
     let kind_text = tr(if theme.is_light() { "LIGHT" } else { "DARK" });
     let check = look.icon(IconName::Check);
-    let fill = if selected {
+    let fill = if state.selected && state.paint_selected_fill {
         kit.alpha(c.bg_accent, 0.10)
     } else {
         Color::TRANSPARENT
     };
-    let mut right = row().gap(12.0).items_center().child(
+    let kind_font = TextStyle {
+        tracking: 1.0,
+        ..fonts::caption(look)
+    };
+    let mut right = row().gap(16.0).items_center().child(
         text(kind_text)
-            .font(kit.ty.small)
+            .font(kind_font)
             .color(c.text_muted)
             .a11y_hidden(),
     );
-    if selected {
-        right = right.child(icon(check, 14.0).color(c.icon_accent).a11y_hidden());
+    let layout = ResponsiveLayout::for_app(app);
+    if !layout.compact_content {
+        right = right.pr(44.0);
+    }
+    if state.selected {
+        right = right.child(
+            icon(check, fonts::icon_size(look, 14.0))
+                .color(c.icon_accent)
+                .a11y_hidden(),
+        );
     }
     let mut card = row()
         .role("button")
         .label(name.clone())
-        .checked(selected)
+        .checked(state.selected)
         .w_full()
-        .px(18.0)
-        .py(14.0)
+        .padding(layout.row_padding())
         .gap(16.0)
         .items_center()
         .fill(fill)
         .focus_ring(2.0, -2.0, c.border_focus)
-        .focusable(!disabled)
-        .disabled(disabled)
+        .focusable(!state.disabled)
+        .disabled(state.disabled)
         .child(swatch)
         .child(
             text(name)
-                .font(kit.ty.ui_medium)
+                .font(fonts::text(look))
                 .color(c.text_base)
                 .grow(1.0)
                 .a11y_hidden(),
         )
         .child(right);
-    if !disabled {
-        card = card
-            .cursor(Cursor::Pointer)
-            .hover(kit.alpha(c.bg_accent, 0.10))
-            .press(c.pressed)
-            .on_press_tx(move |app: &mut App, tx: &mut Tx| select_theme_id(app, &id, tx));
+    if !state.disabled {
+        card = card.cursor(Cursor::Pointer);
+        // GTK lights a card as it lights a selected one, and adds nothing to a selected one.
+        if !state.selected {
+            card = card.hover_fill(kit.alpha(c.bg_accent, 0.10));
+        }
+        card = card.on_press_tx(move |app: &mut App, tx: &mut Tx| select_theme_id(app, &id, tx));
     }
     buttons::on_return(format!("settings-theme-card-{}", theme.id), card)
 }
 
 fn select_theme_id(app: &mut App, id: &str, tx: &mut Tx) {
-    let keep_system =
-        shell::themes(app).system_available() && shell::preferences(app).mode == "system";
+    theme_editor::discard_for_switch(app);
+    shell::saved(app).clear_theme_preview();
+    let keep_system = shell::preferences(app).mode == "system";
     let mode = if keep_system { "system" } else { "theme" };
     let chosen = id.to_owned();
     shell::saved(app).change(|s| {
@@ -512,7 +655,14 @@ fn select_theme_id(app: &mut App, id: &str, tx: &mut Tx) {
     shell::follow_look_tx(app, tx);
 }
 
-fn theme_swatch(look: &Look, colors: &Colors) -> El {
+/// A theme's own colours behind this dialog's border; the chosen theme's is ringed.
+fn theme_swatch(look: &Look, colors: &Colors, selected: bool) -> El {
+    let kit = &look.kit;
+    let (width, border) = if selected {
+        (2.0, kit.c.border_focus)
+    } else {
+        (1.0, kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.6))
+    };
     let pill_r = look.round(999.0).min(5.0);
     let pills = [
         (colors.accent, 14.0),
@@ -523,78 +673,20 @@ fn theme_swatch(look: &Look, colors: &Colors) -> El {
     .into_iter()
     .map(|(c, w)| el().size(w, 10.0).radius(pill_r).fill(c.color()));
     row()
-        .size(80.0, 28.0)
-        .px(8.0)
+        .size(82.0, 30.0)
+        .px(9.0)
         .gap(4.0)
         .items_center()
         .radius(look.round(6.0))
         .fill(colors.background.color())
-        .border(1.0, colors.border.color())
+        .border(width, border)
         .a11y_hidden()
         .children(pills)
 }
 
-fn rendering_section(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> Option<El> {
-    let app = ctx.app;
-    let prefs = shell::preferences(app);
-    let choices = [
-        ("GTK default", InterfaceRenderer::System),
-        ("Cairo", InterfaceRenderer::Cairo),
-    ];
-    let current = choices
-        .iter()
-        .find_map(|&(l, r)| (r == prefs.interface_renderer).then(|| tr(l)))
-        .unwrap_or_else(|| tr("GTK default"));
-    let menu = choice_menu(
-        ctx,
-        ChoiceSpec {
-            id: "interface-renderer",
-            title: "Interface renderer",
-            current,
-            disabled: false,
-            options: choices
-                .into_iter()
-                .map(|(label, renderer)| {
-                    ChoiceOption::new(
-                        tr(label),
-                        prefs.interface_renderer == renderer,
-                        move |app, _| shell::saved(app).change(|s| s.interface_renderer = renderer),
-                    )
-                })
-                .collect(),
-        },
-        menu_layer,
-    );
-    let mut controls = if ctx.layout.compact_content {
-        col().w_full().min_w(0.0).gap(app.look.space.xs).child(menu)
-    } else {
-        col().gap(app.look.space.xs).items_end().child(menu)
-    };
-    if shell::interface_renderer_restart_required(app) {
-        let restart = Button::new(tr("Restart now"))
-            .variant(ButtonVariant::Submit)
-            .on_press_tx(super::restart_process)
-            .build(&app.look.kit)
-            .label(tr("Restart to apply interface renderer"));
-        controls = controls.child(buttons::on_return("settings-renderer-restart", restart));
-    }
-    group_card(
-        &app.look,
-        vec![option_row(
-            ctx,
-            RowSpec::new(
-                "renderer",
-                "Interface renderer",
-                "Cairo avoids text artifacts on some displays. Restart to apply changes; GSK_RENDERER overrides this choice.",
-            ),
-            controls,
-        )],
-    )
-}
-
 fn text_section(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> Option<El> {
     let app = ctx.app;
-    let font_menu = interface_font_menu(ctx, menu_layer);
+    let font_picker = super::font_picker::build(ctx, menu_layer);
     group_card(
         &app.look,
         vec![
@@ -605,69 +697,84 @@ fn text_section(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> Option<El> {
                     "Interface font",
                     "The typeface for menus, file lists, and dialogs. File previews keep a monospace font.",
                 ),
-                font_menu,
+                font_picker,
             ),
-            option_row(
+            option_row_narrow_hinted(
                 ctx,
                 RowSpec::new(
                     "text",
                     "Text size",
                     "Logical pixels, 8–48. Display scaling applies on top.",
                 ),
+                text_size_keys(&app.look),
                 text_size_field().build(app, &app.look),
             ),
         ],
     )
 }
 
-fn interface_font_menu(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> El {
-    let app = ctx.app;
-    let current_font = shell::preferences(app).interface_font.as_deref();
-    let current_label = current_font.map_or_else(|| tr("Default"), str::to_owned);
-    let mut families: Vec<Option<String>> = vec![None, Some(FAMILY.to_owned())];
-    for candidate in [
-        "Inter",
-        "Cantarell",
-        "Noto Sans",
-        "DejaVu Sans",
-        "Liberation Sans",
-    ] {
-        families.push(Some(candidate.to_owned()));
+/// The keys that change the text size, with modifiers they all share shown once.
+fn text_size_keys(look: &Look) -> El {
+    let bindings: Vec<Binding> = [TEXT_LARGER, TEXT_SMALLER, TEXT_RESET]
+        .into_iter()
+        .filter_map(|command| command.primary())
+        .collect();
+    let shared = bindings
+        .first()
+        .map(|first| first.modifiers())
+        .filter(|modifiers| {
+            !modifiers.is_empty()
+                && bindings
+                    .iter()
+                    .all(|binding| binding.modifiers() == *modifiers)
+        });
+    let mut caps: Vec<El> = shared
+        .map(|modifiers| keycap(look, keys::modifiers_label(modifiers)))
+        .into_iter()
+        .collect();
+    for (index, binding) in bindings.into_iter().enumerate() {
+        if index > 0 {
+            caps.push(
+                text("/")
+                    .font(fonts::caption(look))
+                    .color(look.kit.c.text_muted),
+            );
+        }
+        let shown = if shared.is_some() {
+            Binding::plain(binding.key())
+        } else {
+            binding
+        };
+        caps.push(keycap(look, keys::label(&Keys::One(Shown::Binding(shown)))));
     }
-    if let Some(custom) = current_font
-        && !families.iter().any(|f| f.as_deref() == Some(custom))
-    {
-        families.insert(1, Some(custom.to_owned()));
-    }
-    choice_menu(
-        ctx,
-        ChoiceSpec {
-            id: "interface-font",
-            title: "Interface font",
-            current: current_label,
-            disabled: false,
-            options: families
-                .into_iter()
-                .map(|family| {
-                    let label = family.clone().unwrap_or_else(|| tr("Default"));
-                    let selected = current_font == family.as_deref();
-                    ChoiceOption::new(label, selected, move |app, tx| {
-                        let next = normalized_font_family(family.clone());
-                        shell::saved(app).change(|s| s.interface_font = next);
-                        shell::follow_look_tx(app, tx);
-                    })
-                })
-                .collect(),
-        },
-        menu_layer,
-    )
+    row()
+        .flex_wrap()
+        .gap(6.0)
+        .items_center()
+        .a11y_hidden()
+        .children(caps)
+}
+
+fn keycap(look: &Look, label: String) -> El {
+    let kit = &look.kit;
+    let font = TextStyle {
+        weight: 600.0,
+        ..fonts::caption(look)
+    };
+    row()
+        .px(7.0)
+        .py(3.0)
+        .radius(look.round(5.0))
+        .fill(look.fill.muted)
+        .border(1.0, kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.8))
+        .child(text(label).font(font).color(kit.c.text_base))
 }
 
 fn shape_section(ctx: PageCtx<'_>) -> Option<El> {
     let app = ctx.app;
     group_card(
         &app.look,
-        vec![option_row(
+        vec![option_row_narrow(
             ctx,
             RowSpec::new(
                 "roundness",

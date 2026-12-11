@@ -4,7 +4,8 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{
-    Chord, ChordKey, ChordMod, El, Key, KeyEvent, KeyPlatform, LiveRegion, Tx, col, el, row, text,
+    Chord, ChordKey, ChordMod, El, Key, KeyEvent, KeyPlatform, LiveRegion, Mods, Tx, col, el, row,
+    text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Popover};
 use strata_kit::icons::IconName;
@@ -239,9 +240,36 @@ impl<S: 'static> IconPicker<S> {
         description: Option<&str>,
         layer: &mut Vec<El>,
     ) -> El {
+        row().child(self.trigger(s, look, (label, description), layer, |b| b))
+    }
+
+    /// [`Self::button`] stretched across its row, its trigger restyled by `style`.
+    pub fn wide_button(
+        &self,
+        s: &S,
+        look: &Look,
+        (label, description): (&str, Option<&str>),
+        layer: &mut Vec<El>,
+        style: impl FnOnce(El) -> El,
+    ) -> El {
+        row().w_full().child(
+            self.trigger(s, look, (label, description), layer, style)
+                .w_full(),
+        )
+    }
+
+    fn trigger(
+        &self,
+        s: &S,
+        look: &Look,
+        (label, description): (&str, Option<&str>),
+        layer: &mut Vec<El>,
+        style: impl FnOnce(El) -> El,
+    ) -> El {
         let k = &look.kit;
         let m = Metrics::of(look);
         let open = (self.get)(s).is_open();
+        let get = self.get;
         let get_mut = self.get_mut;
         let closer = self.clone();
         let mut button = Button::new(label.to_owned())
@@ -254,13 +282,22 @@ impl<S: 'static> IconPicker<S> {
                 }
             })
             .build(k)
-            .key(self.button_key());
+            .key(self.button_key())
+            .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                if ev.key != Key::Down || ev.mods != Mods::default() || get(s).is_open() {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    get_mut(s).open();
+                }
+                true
+            });
         if let Some(d) = description {
             button = button.description(d.to_owned());
         }
         let pad = look.space.lg;
         let mut popover = Popover::new(self.popover_key())
-            .trigger(button)
+            .trigger(style(button))
             .label(self.words.popover.clone())
             .padding(pad)
             .open(open);
@@ -270,14 +307,15 @@ impl<S: 'static> IconPicker<S> {
                 (((POPOVER_MAX_W - 2.0 * pad - 2.0 * m.pad) / m.cell).floor() as usize).max(1);
             let columns = self.columns.min(fit);
             let dismiss = self.clone();
-            let body = self
-                .body(s, look, &m, columns)
-                .role("none")
-                .modal_tx(true, move |s: &mut S, tx: &mut Tx| dismiss.close(s, tx))
-                .modal_wheel_outside(true);
+            let body = crate::key_preview::attach_modal_key_preview(
+                self.body(s, look, &m, columns)
+                    .role("none")
+                    .modal_tx(true, move |s: &mut S, tx: &mut Tx| dismiss.close(s, tx))
+                    .modal_wheel_outside(true),
+            );
             popover = popover.child(body);
         }
-        row().child(popover.build(k, layer))
+        popover.build(k, layer)
     }
 
     /// Call from the host's poll every frame: runs the grid's controllers.

@@ -15,8 +15,6 @@
 //! kept until the Vulkan surface is destroyed; `wsi_wl_surface_create_swapchain` in 26, kept
 //! until the swap chain is).
 
-#![allow(unsafe_code)]
-
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -131,6 +129,14 @@ impl Frames {
             Frames::X11(frames) => frames.exposed(wait),
             #[cfg(test)]
             Frames::Fake(_) => false,
+        }
+    }
+
+    /// Commits pending double-buffered surface state (such as `xdg_toplevel` size limits)
+    /// without attaching a new buffer (Wayland); no-op elsewhere.
+    pub(crate) fn commit(&self) {
+        if let Frames::Wayland(frames) = self {
+            frames.commit();
         }
     }
 

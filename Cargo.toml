@@ -36,7 +36,7 @@ glib-build-tools = "0.22.8"
 hex = "0.4.3"
 html5gum = { version = "0.9.2", default-features = false }
 ignore = "0.4.23"
-image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 kamadak-exif = "0.6.1"
 landlock = "0.4.7"
 libc = "0.2"
@@ -82,13 +82,13 @@ strata-test-support = { version = "0.0.0", path = "crates/strata-test-support" }
 
 # The Rune side.
 # Rune is pre-release and not on crates.io. Every Rune crate pins the same `dev` rev; move
-# them together, on purpose (docs/rune/plan.md §0).
+# them together, on purpose (AGENTS.md, "Rune").
 # Rune's defaults minus `embedded-fonts` (strata-kit supplies JetBrains Mono; tests enable it),
 # `wayland-csd-title` (Strata windows are borderless with custom chrome), the macOS-only
 # `metal-backend`, `hunspell`, and `ogg-audio` (MPL-2.0 decoders).
-rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322", default-features = false, features = ["accessibility", "dbus", "svg"] }
-rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
-rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1", default-features = false, features = ["accessibility", "dbus", "svg"] }
+rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
 
 strata-app = { version = "0.0.1", path = "crates/strata-app", default-features = false }
 strata-components = { version = "0.0.1", path = "crates/strata-components" }
@@ -119,6 +119,7 @@ zbus = { version = "6", default-features = false }
 name = "strata"
 version = "1.2.2"
 edition.workspace = true
+rust-version.workspace = true
 description = "A fast, keyboard-first file manager for Linux"
 authors.workspace = true
 license.workspace = true
@@ -134,6 +135,8 @@ default = ["rar"]
 rar = ["strata-app/rar"]
 # The scripted `--qa` launch mode. Never in releases.
 qa = ["strata-app/qa"]
+# Forward Rune's native headless CLI tooling (`strata --rune ...`). Never in releases.
+rune-tooling = ["strata-app/rune-tooling"]
 # Exact but slow consistency checks; tests and QA builds turn them on.
 invariant-checks = ["strata-app/invariant-checks"]
 # Test hooks and test-only items of the workspace crates.
@@ -166,6 +169,11 @@ path = "tests/qa.rs"
 required-features = ["qa"]
 harness = false
 
+# Built without debug info so linking test binaries against Rune + wgpu stays well below
+# multi-gigabyte memory spikes and all dev/clippy/test commands share one cache fingerprint.
+[profile.dev]
+debug = 0
+
 [profile.release]
 # Whole-program optimization for the hot listing/sort/insert paths. Build
 # time only: no runtime behavior change. (Stripping stays in the packaging
@@ -177,11 +185,8 @@ codegen-units = 1
 # workspace sets it.
 [profile.perf]
 inherits = "release"
-opt-level = 3
 codegen-units = 16
 lto = false
-debug = false
-incremental = false
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -202,7 +207,7 @@ undocumented_unsafe_blocks = "deny"
 unimplemented = "warn"
 unwrap_used = "warn"
 
-# Tome vendors `crates/rune` with local patches (vendor/rune/README.md).
+# Tome vendors `crates/rune` for local patches (vendor/rune/README.md).
 # The patch URL must match the git URL on `rune`, `rune-kit`, and `rune-fx` above verbatim.
 [patch."https://github.com/anomalyco/rune"]
 rune = { path = "vendor/rune/crates/rune" }
@@ -210,11 +215,12 @@ rune = { path = "vendor/rune/crates/rune" }
 # Patches Rune's root Cargo.toml carries ("Depending on Rune" in crates/rune/README.md).
 # Cargo does not inherit a dependency's [patch] table; move these revs with `rune` above.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f1b079ccad541008073e73d0987b876f4c99c322" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }

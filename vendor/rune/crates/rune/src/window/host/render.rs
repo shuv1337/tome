@@ -238,7 +238,7 @@ pub(super) fn prepare_window_render(
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
-    let target_format = if host.app.rt().srgb_blend() { l.config.format.remove_srgb_suffix() } else { l.config.format };
+    let target_format = crate::window::blend_target(l.config.format, host.app.rt().srgb_blend());
     let view = drawable.texture.create_view(&wgpu::TextureViewDescriptor {
         format: (target_format != l.config.format).then_some(target_format),
         ..Default::default()
@@ -262,7 +262,7 @@ pub(super) fn prepare_window_render(
                 let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
                 let native = &mut l.native;
-                let layers = native.video_layers.frame(&rt.surfaces, native.mode.handover(), premultiplied, punch_ready);
+                let layers = native.video_layers.frame(&rt.surfaces, &rt.instances, native.mode.handover(), premultiplied, punch_ready);
                 renderer.set_punched_surfaces(layers.punched);
                 layers_again = layers.again;
             }
@@ -298,21 +298,16 @@ pub(super) fn prepare_window_render(
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
-        #[cfg(target_os = "windows")]
-        let armed = {
-            let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
-                Ok(()) => true,
-                Err(why) => { profile.set_loop_why(why); false }
-            });
-            looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
-                match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
-                    Ok(rects) => Some((p, rects)),
-                    Err(why) => { profile.set_loop_why(why); None }
-                }
-            })
-        };
-        #[cfg(not(target_os = "windows"))]
-        let armed: Option<(&[u32], Vec<[i32; 4]>)> = None;
+        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
+            Ok(()) => true,
+            Err(why) => { profile.set_loop_why(why); false }
+        });
+        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
+            match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
+                Ok(rects) => Some((p, rects)),
+                Err(why) => { profile.set_loop_why(why); None }
+            }
+        });
         if let Some((p, present)) = armed {
             l.damage.patched(&rt.instances, p);
             Some(present)
@@ -388,6 +383,7 @@ pub(super) fn render_window_frame(
 }
 
 #[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn submit_and_present_window(
     host: &mut Host,
     prepared: PreparedWindowFrame,
@@ -484,6 +480,7 @@ pub(super) fn submit_and_present_window(
             (l.config.width, l.config.height),
             rt.window_scale(),
             rt.paint.wayland_material_blurs(),
+            rt.paint.has_materials(),
             false,
         );
     }
@@ -588,7 +585,7 @@ pub(super) fn submit_and_present_window(
     // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
     if finalize_present_retries(gpu.is_lost(), &mut l.surface_retries) {
         #[cfg(target_os = "windows")]
-        l.native.video_layers.drawn(|key| renderer.surface_drew_isolated(key));
+        l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         crate::window::frame_presented();
         crate::render::gpu_events::presented();
         #[cfg(target_os = "macos")]

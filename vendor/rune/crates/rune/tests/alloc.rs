@@ -80,6 +80,7 @@ fn static_faded_container_planning_allocates_nothing() {
     assert_eq!(allocs() - before, 0, "static faded ancestor scope planning");
 }
 
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn view(body: &String, _: &mut Cx<String>) -> El {
     col().w_full().h(400.0).scroll(ScrollSpec { stick_bottom: true }).child(
         col().w_full().virtualize(80.0).growth(GrowthSpec::default()).child(
@@ -170,6 +171,32 @@ fn scroll_edge_fades_allocate_nothing_per_frame() {
 }
 
 #[test]
+fn gliding_scroll_with_cold_parents_twins_inh_cold_and_allocates_nothing_steady() {
+    use rune::{Color, el};
+    // Rows with fills AND children populate `InhCold::snap_parent`. Once the first scroll frame
+    // grows `inh_cold`, `keep_swap` must twin the alternating buffer on the very next frame so
+    // steady-state gliding frames allocate nothing.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..40).map(|i| {
+            col().key(format!("row{i}")).w_full().h(20.0).fill(Color::WHITE)
+                .child(el().key(format!("dot{i}")).size(8.0, 8.0))
+        });
+        col().w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(col().w_full().children(rows))
+    }
+    let mut rt = Runtime::new((), view, (200.0, 300.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.fling(100.0, 100.0, -1500.0);
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    let mut steady = 0usize;
+    for f in 0..30 {
+        let f0 = allocs();
+        assert!(rt.frame(1.0 / 120.0), "still gliding");
+        if f >= 2 { steady += allocs() - f0; }
+    }
+    assert_eq!(steady, 0, "gliding scroll with InhCold parents allocates nothing per steady-state frame");
+}
+
+#[test]
 fn a_cached_ink_probe_allocates_nothing() {
     // Initialize fonts before ink records its cache epoch, and keep other test threads'
     // text systems from invalidating that epoch while we measure cache hits.
@@ -221,7 +248,7 @@ fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
     let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0, 0.0, 0.0, 1.0]);
     let mut direct = vec![0u8; size.0 as usize * size.1 as usize * 4];
     paint(&scene, &mut Target::new(&mut direct, size.0, size.1), 1).expect("direct CPU paint");
-    assert!(direct.chunks_exact(4).any(|p| p[0] > 0), "CPU painter drew text from 256 KiB atlas");
+    assert!(direct.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "CPU painter drew text from 256 KiB atlas");
 
     let encoded = record::encode(&scene);
     let decoded = record::Recording::decode(&encoded).expect("RCB1 recording decodes shorter atlas page");
@@ -257,7 +284,7 @@ fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
     let dscene = Scene::new(&dense_rt.instances, &dense_rt.text.atlas, &dense_rt.images, dsize, [0.0, 0.0, 0.0, 1.0]);
     let mut dout = vec![0u8; dsize.0 as usize * dsize.1 as usize * 4];
     paint(&dscene, &mut Target::new(&mut dout, dsize.0, dsize.1), 1).expect("dense CPU paint");
-    assert!(dout.chunks_exact(4).any(|p| p[0] > 0), "CPU painter drew text after atlas growth");
+    assert!(dout.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "CPU painter drew text after atlas growth");
 }
 
 #[test]
@@ -383,4 +410,93 @@ fn content_sized_fit_overlay_steady_frame_allocates_nothing() {
         let _ = rt.frame(1.0 / 60.0);
     }
     assert_eq!(allocs() - before, 0, "steady frames of a content-sized overlay must allocate nothing");
+}
+
+#[test]
+fn sixty_hud_updates_allocate_nothing_and_keep_the_same_slot() {
+    use rune::{Pixels, el};
+    fn view(p: &Pixels, _: &mut Cx<Pixels>) -> El { el().size(112.0, 64.0).pixels(p) }
+    let pixels = Pixels::new();
+    pixels.set(224, 128, vec![0; 224 * 128 * 4]);
+    let mut rt = Runtime::new(pixels.clone(), view, (112.0, 64.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let slot = rt.images.place(&pixels, [224.0, 128.0]).unwrap();
+    let page = rt.images.pages[0].data.as_ptr();
+    let buffers: Vec<_> = (0..60).map(|n| vec![n; 224 * 128 * 4]).collect();
+    let mut stable = true;
+    let before = allocs();
+    for buffer in buffers {
+        pixels.set(224, 128, buffer);
+        stable &= rt.images.place(&pixels, [224.0, 128.0]) == Some(slot);
+        rt.images.end_frame();
+    }
+    assert_eq!(allocs() - before, 0);
+    assert!(stable && !slot.premultiplied, "streaming never selects a mip");
+    assert_eq!(rt.images.pages[0].data.as_ptr(), page);
+}
+
+#[test]
+fn sixty_replace_and_with_rgba_updates_allocate_nothing() {
+    use rune::{Pixels, el};
+    fn view(p: &Pixels, _: &mut Cx<Pixels>) -> El { el().size(112.0, 64.0).pixels(p) }
+    let pixels = Pixels::new();
+    let len = 224 * 128 * 4;
+    let first = pixels.replace(224, 128, vec![0; len]);
+    assert!(first.is_empty());
+    let mut spare = vec![1u8; len];
+    let mut rt = Runtime::new(pixels.clone(), view, (112.0, 64.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let slot = rt.images.place(&pixels, [224.0, 128.0]).unwrap();
+    let page = rt.images.pages[0].data.as_ptr();
+    let mut stable = true;
+    let mut last_byte = 0u8;
+    let before = allocs();
+    for n in 2..62u8 {
+        spare.fill(n);
+        let returned = pixels.replace(224, 128, spare);
+        last_byte = pixels.with_rgba(|w, h, bytes| {
+            debug_assert_eq!((w, h), (224, 128));
+            bytes[0]
+        }).unwrap();
+        spare = returned;
+        stable &= rt.images.place(&pixels, [224.0, 128.0]) == Some(slot);
+        rt.images.end_frame();
+    }
+    assert_eq!(allocs() - before, 0);
+    assert_eq!(last_byte, 61);
+    assert!(stable && !slot.premultiplied);
+    assert_eq!(rt.images.pages[0].data.as_ptr(), page);
+}
+
+#[test]
+fn image_cache_rgba_into_wakes_runtime_and_downscales_with_mips() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use rune::{ImageCache, Pixels, el};
+    fn view(p: &Pixels, _: &mut Cx<Pixels>) -> El { el().size(37.0, 37.0).pixels(p) }
+
+    let pixels = Pixels::new();
+    let mut rt = Runtime::new(pixels.clone(), view, (37.0, 37.0), Env::new(true, 1.0));
+    let live_wakes = Arc::new(AtomicUsize::new(0));
+    let live_wakes_c = live_wakes.clone();
+    rt.set_live_waker(Arc::new(move || { live_wakes_c.fetch_add(1, Ordering::SeqCst); }));
+    rt.frame(0.0);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || { tx.send(()).ok(); }));
+    let board: Vec<u8> = (0..256u32 * 256)
+        .flat_map(|i| {
+            let v = if (i % 256 + i / 256) % 2 == 0 { 0 } else { 255 };
+            [v, v, v, 255]
+        })
+        .collect();
+    cache.rgba_into(&pixels, 256, 256, board);
+    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+
+    assert_eq!(live_wakes.load(Ordering::SeqCst), 1, "rgba_into wakes the runtime showing target Pixels");
+    assert!(rt.live_pending());
+    rt.frame(0.01);
+    let placed = rt.images.place(&pixels, [37.0, 37.0]).unwrap();
+    assert!(placed.premultiplied);
+    assert_eq!((placed.rect[2], placed.rect[3]), (64, 64));
 }

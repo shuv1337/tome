@@ -13,7 +13,7 @@ use strata_kit::look::Look;
 use super::super::state::{ColorChange, ColorPickerState, Part, percent};
 use super::super::swatch::SwatchRow;
 use super::super::value::{Hsv, Srgba};
-use super::{ColorPicker, Metrics, escape_key};
+use super::{ColorPicker, Metrics, enter_key, escape_key};
 use crate::contract::Point;
 
 fn hue_stops() -> [(f32, Color); 7] {
@@ -61,10 +61,14 @@ fn paint(look: &Look, m: Metrics, w: f32, h: f32, radius: f32, color: Srgba) -> 
     )
 }
 
-pub(super) fn swatch_paint(look: &Look, m: Metrics, color: Srgba) -> El {
-    paint(look, m, m.dot * 1.5, m.knob, look.kit.radius.sm, color)
-        .border(1.0, look.kit.c.border_base)
-        .a11y_hidden()
+pub(super) fn swatch_paint(
+    look: &Look,
+    m: Metrics,
+    color: Srgba,
+    [w, h]: [f32; 2],
+    radius: f32,
+) -> El {
+    paint(look, m, w, h, radius, color).a11y_hidden()
 }
 
 impl<S: 'static> ColorPicker<S> {
@@ -114,7 +118,7 @@ impl<S: 'static> ColorPicker<S> {
         let mut plane = el()
             .key(key.clone())
             .role("slider")
-            .label(words.plane)
+            .label(words.plane.as_ref())
             .a11y_value((words.plane_value)(percent(hsv.s), percent(hsv.v)))
             .w_full()
             .h(m.plane_h)
@@ -136,6 +140,9 @@ impl<S: 'static> ColorPicker<S> {
             .cursor(Cursor::Crosshair)
             .on_drag(drag)
             .on_key(move |s: &mut S, e: &KeyEvent, tx: &mut Tx| {
+                if enter_key(e) {
+                    return w.confirm(s, tx);
+                }
                 let mods = e.mods;
                 if mods.shift || mods.ctrl || mods.cmd || mods.logo {
                     return false;
@@ -189,8 +196,8 @@ impl<S: 'static> ColorPicker<S> {
         let tw = (width - 2.0 * m.margin).max(0.0);
         let words = &self.words;
         let (name, key) = match part {
-            Part::Alpha => (words.alpha, format!("{}-alpha", self.key)),
-            _ => (words.hue, format!("{}-hue", self.key)),
+            Part::Alpha => (words.alpha.as_ref(), format!("{}-alpha", self.key)),
+            _ => (words.hue.as_ref(), format!("{}-hue", self.key)),
         };
         let radius = m.track / 2.0;
         let track_y = (m.strip_h - m.track) / 2.0;
@@ -256,10 +263,11 @@ impl<S: 'static> ColorPicker<S> {
         if self.disabled {
             return strip.disabled(true);
         }
-        let (w1, w2) = (self.wire(), self.wire());
+        let (w1, w2, w3) = (self.wire(), self.wire(), self.wire());
         strip
             .cursor(Cursor::Pointer)
             .on_drag(self.drag_handler(part, m))
+            .on_key(move |s: &mut S, e: &KeyEvent, tx: &mut Tx| enter_key(e) && w3.confirm(s, tx))
             .on_step(move |s: &mut S, steps: i32, tx: &mut Tx| {
                 tx.instant();
                 w1.pending(s, tx);
@@ -291,7 +299,7 @@ impl<S: 'static> ColorPicker<S> {
         let mut field = text_input(&st.edit, font)
             .single_line()
             .key(format!("{}-hex", self.key))
-            .label(self.words.hex)
+            .label(self.words.hex.as_ref())
             .w_full()
             .align(Align::Start)
             .color(ink)
@@ -309,10 +317,18 @@ impl<S: 'static> ColorPicker<S> {
                     if escape_key(e) {
                         return w.st(s).revert_text() || w.escape(s, tx);
                     }
-                    if e.key != Key::Enter || e.mods != rune::Mods::default() {
+                    if !enter_key(e) {
                         return false;
                     }
-                    let moved = w.st(s).commit_text();
+                    let st = w.st(s);
+                    if !st.has_valid_hex() {
+                        st.edited();
+                        return true;
+                    }
+                    if st.is_open() {
+                        return w.confirm(s, tx);
+                    }
+                    let moved = st.commit_text();
                     w.commit(s, moved, tx);
                     true
                 });

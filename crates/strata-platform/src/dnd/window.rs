@@ -4,10 +4,10 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rune::{AppHandle, Drag, DragOutcome, El, Pick, Picked, Tx, WindowHandle};
+use rune::{AppHandle, Drag, DragOutcome, El, Mods, Pick, Picked, Tx, WindowHandle};
 
 use super::api::{
     AskReply, DragAction, DragItem, DragSource, DropData, DropOffer, DropPoint, DropTarget, EndFn,
@@ -19,6 +19,22 @@ use super::negotiate;
 use super::registry::Registry;
 use super::session::{self, Decision, Guard, Landing, Step};
 use crate::transfer::{ReadError, mime};
+
+/// Marker attached via [`El::data`] by [`pass_through`] so DnD hit-testing looks through
+/// decorative overlays whose [`El::inert`] flag is not filtered by `Pick::new().transparent(true)`.
+#[derive(Clone, Copy, Debug)]
+struct PassThrough;
+
+/// Marks `el` and its descendants as transparent to [`Dnd`] drop-target hit-testing.
+pub fn pass_through(el: El) -> El {
+    el.data(PassThrough)
+}
+
+/// The topmost element in a `Tx::elements_at_with` stack that is not inside a [`pass_through`]
+/// subtree.
+pub fn top_target(picked: &[Picked]) -> Option<&Picked> {
+    picked.iter().find(|p| p.data::<PassThrough>().is_none())
+}
 
 pub struct Dnd<S: 'static>(Rc<Core<S>>);
 
@@ -42,16 +58,39 @@ struct InDrag {
     landing: Landing,
     at: (f32, f32),
     peeks: HashSet<String>,
+    peek_dirty: bool,
 }
 
 /// Each type a drop read, as the reads finish.
 type Results = Arc<Mutex<Vec<(String, Result<Vec<u8>, ReadError>)>>>;
+
+/// Refuses an in-flight drop offer if dropped before being handed over or finished.
+struct FinishGuard(Option<Rc<dyn InPort>>);
+
+impl FinishGuard {
+    fn new(port: Rc<dyn InPort>) -> Self {
+        Self(Some(port))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if let Some(port) = self.0.take() {
+            port.finish(None);
+        }
+    }
+}
 
 /// A drop whose reads are running.
 struct Pending<S> {
     target: DropTarget<S>,
     data: DropData,
     reader: Reader,
+    guard: FinishGuard,
 }
 
 /// What reads a drop's types: the drag's port, and the reads' results as they come in.
@@ -104,6 +143,7 @@ impl Reader {
 }
 
 pub(crate) struct Core<S: 'static> {
+    id: u64,
     key: RefCell<Option<String>>,
     poster: RefCell<Option<Poster>>,
     registry: RefCell<Registry<S>>,
@@ -118,7 +158,16 @@ pub(crate) struct Core<S: 'static> {
     #[cfg(test)]
     out: Cell<Option<u64>>,
     /// Test switches for strata-platform's own tests ([`Dnd::test_route`]).
+    #[cfg(any(test, feature = "test-support"))]
     test: Cell<hub::TestRoute>,
+}
+
+impl<S: 'static> Drop for Core<S> {
+    fn drop(&mut self) {
+        self.abandon_incoming();
+        let key = self.key.get_mut().take();
+        hub::detach(self.id, key.as_deref());
+    }
 }
 
 impl<S: 'static> Sink for Core<S> {
@@ -134,10 +183,10 @@ impl<S: 'static> Sink for Core<S> {
     }
 }
 
-/// Runs `job` for window `key`, on the UI thread, in its update. True if app code ran.
-fn run<S: 'static>(key: &str, job: Job, s: &mut S, tx: &mut Tx) -> bool {
+/// Runs `job` for handle `id`, on the UI thread, in its update. True if app code ran.
+fn run<S: 'static>(id: u64, job: Job, s: &mut S, tx: &mut Tx) -> bool {
     hub::route();
-    let Some(core) = hub::core::<Core<S>>(key) else {
+    let Some(core) = hub::core::<Core<S>>(id) else {
         return false;
     };
     core.run_job(job, s, tx)
@@ -154,7 +203,7 @@ impl<S: 'static> Core<S> {
                 serial,
                 mime,
                 bytes,
-            } => core.peeked(serial, mime, bytes, s, tx),
+            } => core.peeked(serial, mime, bytes, tx),
             Job::Icon { id, image } => {
                 hub::icon_ready(id, image);
                 false
@@ -165,7 +214,9 @@ impl<S: 'static> Core<S> {
 
 impl<S: 'static> Dnd<S> {
     pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Dnd(Rc::new(Core {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             key: RefCell::new(None),
             poster: RefCell::new(None),
             registry: RefCell::new(Registry::default()),
@@ -177,10 +228,12 @@ impl<S: 'static> Dnd<S> {
             seq: Cell::new(0),
             #[cfg(test)]
             out: Cell::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             test: Cell::new(hub::TestRoute::default()),
         }))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn test_route(self, route: hub::TestRoute) -> Self {
         self.0.test.set(route);
@@ -188,21 +241,38 @@ impl<S: 'static> Dnd<S> {
     }
 
     pub fn attach(&self, window: &WindowHandle, app: &AppHandle<S>) -> Result<Status, Error> {
+        let id = self.0.id;
         let key = window.key().to_owned();
         let handle = app.clone();
-        let k = key.clone();
         let poster: Poster = Arc::new(move |job: Job| {
-            let k = k.clone();
-            handle.update_if(move |s, tx| run::<S>(&k, job, s, tx));
+            handle.update_if(move |s, tx| run::<S>(id, job, s, tx));
         });
-        *self.0.key.borrow_mut() = Some(key);
-        *self.0.poster.borrow_mut() = Some(poster.clone());
         let sink: Rc<dyn Sink> = self.0.clone();
         let core: Rc<dyn Any> = self.0.clone();
-        let status = hub::attach(window, sink, core, poster.clone(), self.0.test.get())?;
+        let status = hub::attach(hub::Attach {
+            window,
+            id,
+            sink: Rc::downgrade(&sink),
+            core: Rc::downgrade(&core),
+            poster: poster.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            test: self.0.test.get(),
+        })?;
+        *self.0.key.borrow_mut() = Some(key);
+        *self.0.poster.borrow_mut() = Some(poster.clone());
         // Anything heard while binding waits for a pump.
         poster(Job::Pump);
         Ok(status)
+    }
+
+    /// Detaches this window from the drag-and-drop hub and transfer substrate.
+    pub fn detach(&self) -> bool {
+        let key = self.0.key.borrow_mut().take();
+        *self.0.poster.borrow_mut() = None;
+        self.0.abandon_incoming();
+        self.0.ends.borrow_mut().clear();
+        self.0.registry.borrow_mut().clear();
+        hub::detach(self.0.id, key.as_deref())
     }
 
     /// What drag and drop can do here, once attached.
@@ -287,12 +357,67 @@ impl<S: 'static> Dnd<S> {
         hub::cancel_drag();
     }
 
+    /// Updates live keyboard modifiers for an active Wayland drag and re-evaluates its target.
+    pub fn set_mods(&self, mods: Mods, tx: &mut Tx) {
+        hub::set_mods(self.0.id, mods);
+        self.0.apply_mods(mods, tx);
+    }
+
+    /// Re-evaluates the active drag's drop target and status at its last pointer position.
+    pub fn repick(&self, tx: &mut Tx) {
+        self.0.pick(tx);
+    }
+
+    /// Whether a drag is currently hovering over this window.
+    pub fn has_incoming_drag(&self) -> bool {
+        self.0.drag.borrow().is_some()
+    }
+
+    /// What the drag currently hovering over this window offers, if any.
+    pub fn incoming_offer(&self) -> Option<DropOffer> {
+        self.0.drag.borrow().as_ref().map(|d| d.offer.clone())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn enter_for_test(
+        &self,
+        offer: DropOffer,
+        at: (f32, f32),
+        s: &mut S,
+        tx: &mut Tx,
+    ) -> TestStatusLog {
+        let statuses = Arc::new(Mutex::new(Vec::new()));
+        let port = Rc::new(TestStatusPort {
+            statuses: statuses.clone(),
+        });
+        let peeks = offer.peeked.iter().map(|(m, _)| m.clone()).collect();
+        let _ = self.0.end_hover(s, tx);
+        *self.0.drag.borrow_mut() = Some(InDrag {
+            port,
+            offer,
+            local: None,
+            landing: Landing::Nowhere,
+            at,
+            peeks,
+            peek_dirty: false,
+        });
+        self.0.pick(tx);
+        statuses
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn leave_for_test(&self, s: &mut S, tx: &mut Tx) -> bool {
+        self.0.end_hover(s, tx)
+    }
+
     fn begin(&self, tx: &mut Tx, item: DragItem, end: Option<EndFn<S>>) -> Result<(), Error> {
-        #[cfg(test)]
-        let key = self.0.key.borrow().clone().unwrap_or_default();
         #[cfg(not(test))]
-        let key = self.0.key.borrow().clone().ok_or(Error::NotAttached)?;
-        let (id, release) = hub::start_drag(&key, item, tx.mods())?;
+        if self.0.key.borrow().is_none() {
+            return Err(Error::NotAttached);
+        }
+        let (id, release) = hub::start_drag(self.0.id, item, tx.mods())?;
         if let Some(end) = end {
             self.0.ends.borrow_mut().insert(id, end);
         }
@@ -303,61 +428,24 @@ impl<S: 'static> Dnd<S> {
         }
         Ok(())
     }
-
-    /// For the headless tests: `r` is routed to this window, as the hub would.
-    #[cfg(test)]
-    pub(crate) fn route_for_test(&self, r: Routed, s: &mut S, tx: &mut Tx) {
-        self.0.queue.borrow_mut().push_back(r);
-        self.0.drain(s, tx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_poster_for_test(&self, poster: Poster) {
-        *self.0.poster.borrow_mut() = Some(poster);
-    }
-
-    /// For the headless tests: runs a posted job, as the window's update would.
-    #[cfg(test)]
-    pub(crate) fn run_job_for_test(&self, job: Job, s: &mut S, tx: &mut Tx) -> bool {
-        self.0.run_job(job, s, tx)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn drop_on_for_test(&self, drop: TestDrop, s: &mut S, tx: &mut Tx) -> bool {
-        let TestDrop { port, mimes, key } = drop;
-        let offer = DropOffer {
-            mimes,
-            actions: super::api::Actions::COPY,
-            local: false,
-            mods: None,
-            serial: hub::next_id(),
-            peeked: Vec::new(),
-        };
-        *self.0.drag.borrow_mut() = Some(InDrag {
-            port,
-            offer,
-            local: None,
-            landing: Landing::Accepting {
-                key,
-                action: DragAction::Copy,
-                accept: String::new(),
-            },
-            at: (0.0, 0.0),
-            peeks: HashSet::new(),
-        });
-        self.0.dropped(s, tx)
-    }
-
-    /// For the headless tests: the drag this window started, if any.
-    #[cfg(test)]
-    pub(crate) fn drag_id_for_test(&self) -> Option<u64> {
-        self.0.out.get()
-    }
 }
 
 impl<S: 'static> Core<S> {
-    fn key(&self) -> String {
-        self.key.borrow().clone().unwrap_or_default()
+    /// Finishes and drops every incoming offer this window still owns (in-flight drops,
+    /// active hover, or queued enters) before detaching from the platform substrate.
+    fn abandon_incoming(&self) {
+        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        let drag = self.drag.borrow_mut().take();
+        let queue = std::mem::take(&mut *self.queue.borrow_mut());
+        drop(pending);
+        if let Some(d) = drag {
+            d.port.finish(None);
+        }
+        for item in queue {
+            if let Routed::In(InEvent::Enter { port, .. }) = item {
+                port.finish(None);
+            }
+        }
     }
 
     /// Handles what was routed to this window. True if app code ran.
@@ -412,6 +500,7 @@ impl<S: 'static> Core<S> {
                     landing: Landing::Nowhere,
                     at: (x as f32, y as f32),
                     peeks: HashSet::new(),
+                    peek_dirty: false,
                 });
                 self.pick(tx);
                 changed
@@ -433,9 +522,29 @@ impl<S: 'static> Core<S> {
                 self.pick(tx);
                 false
             }
+            InEvent::Modifiers(mods) => {
+                self.apply_mods(mods, tx);
+                false
+            }
             // After a drop the drag is taken already: the leave that follows it is no news.
             InEvent::Leave | InEvent::Failed => self.end_hover(s, tx),
             InEvent::Drop => self.dropped(s, tx),
+        }
+    }
+
+    fn apply_mods(self: &Rc<Self>, mods: Mods, tx: &mut Tx) {
+        let changed = {
+            let mut drag = self.drag.borrow_mut();
+            match drag.as_mut() {
+                Some(d) if !d.port.tracks_mods() && d.offer.mods != Some(mods) => {
+                    d.offer.mods = Some(mods);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.pick(tx);
         }
     }
 
@@ -446,14 +555,15 @@ impl<S: 'static> Core<S> {
         };
         let seq = self.seq.get() + 1;
         self.seq.set(seq);
-        let key = self.key();
-        tx.element_at_with(
+        let core = Rc::downgrade(self);
+        tx.elements_at_with(
             x,
             y,
             Pick::new().transparent(true),
-            move |s: &mut S, picked: Option<Picked>, tx: &mut Tx| {
-                if let Some(core) = hub::core::<Core<S>>(&key) {
-                    core.landed(seq, picked.as_ref().map(Picked::path), s, tx);
+            move |s: &mut S, picked: Vec<Picked>, tx: &mut Tx| {
+                if let Some(core) = core.upgrade() {
+                    let path = top_target(&picked).map(Picked::path);
+                    core.landed(seq, path, s, tx);
                 }
             },
         );
@@ -463,7 +573,7 @@ impl<S: 'static> Core<S> {
         if seq != self.seq.get() {
             return;
         }
-        let (landing, old, offer, port, at) = {
+        let (landing, old, peek_dirty, offer, port, at) = {
             let drag = self.drag.borrow();
             let Some(d) = drag.as_ref() else {
                 return;
@@ -482,6 +592,7 @@ impl<S: 'static> Core<S> {
             (
                 landing,
                 d.landing.clone(),
+                d.peek_dirty,
                 d.offer.clone(),
                 d.port.clone(),
                 d.at,
@@ -491,9 +602,10 @@ impl<S: 'static> Core<S> {
             Landing::Accepting { action, accept, .. } => port.status(Some(accept), Some(*action)),
             _ => port.status(None, None),
         }
-        if old != landing {
+        if old != landing || peek_dirty {
             if let Some(d) = self.drag.borrow_mut().as_mut() {
                 d.landing = landing.clone();
+                d.peek_dirty = false;
             }
             if old.key() != landing.key()
                 && let Some(t) = old.key().and_then(|k| self.target(k))
@@ -568,25 +680,18 @@ impl<S: 'static> Core<S> {
         }
     }
 
-    fn peeked(&self, serial: u64, mime: String, bytes: Vec<u8>, s: &mut S, tx: &mut Tx) -> bool {
-        let (key, hover, offer) = {
+    fn peeked(self: &Rc<Self>, serial: u64, mime: String, bytes: Vec<u8>, tx: &mut Tx) -> bool {
+        {
             let mut drag = self.drag.borrow_mut();
             let Some(d) = drag.as_mut().filter(|d| d.offer.serial == serial) else {
                 return false;
             };
+            d.peeks.insert(mime.clone());
             d.offer.peeked.push((mime, bytes));
-            let Some(key) = d.landing.key().map(str::to_owned) else {
-                return false;
-            };
-            (key, d.landing.hover(), d.offer.clone())
-        };
-        match self.target(&key).and_then(|t| t.on_hover) {
-            Some(f) => {
-                f(s, hover, &offer, tx);
-                true
-            }
-            None => false,
+            d.peek_dirty = true;
         }
+        self.pick(tx);
+        false
     }
 
     /// The drag left, ended or failed: its target hears it leave.
@@ -666,6 +771,7 @@ impl<S: 'static> Core<S> {
             target,
             data,
             reader: reader.clone(),
+            guard: FinishGuard::new(d.port),
         };
         self.pending.borrow_mut().insert(id, pending);
         if reads.is_empty() {
@@ -692,12 +798,18 @@ impl<S: 'static> Core<S> {
 
     /// The target hears drop `p`, every read in, and the source its end.
     fn hand_over(p: Pending<S>, s: &mut S, tx: &mut Tx) -> bool {
-        let port = &p.reader.port;
-        let mut data = p.data;
+        let Pending {
+            target,
+            mut data,
+            reader,
+            mut guard,
+        } = p;
+        let port = &reader.port;
         if data.action == DragAction::Ask {
-            if let Some(f) = &p.target.on_ask {
+            if let Some(f) = &target.on_ask {
                 let port = port.clone();
                 let reply = AskReply(Some(Box::new(move |a| port.finish(a))));
+                guard.disarm();
                 f(s, data, reply, tx);
                 return true;
             }
@@ -705,23 +817,17 @@ impl<S: 'static> Core<S> {
             match negotiate::drop_action(None, session::allowed(&data.offer), data.offer.mods) {
                 Some(a) => data.action = a,
                 None => {
-                    port.finish(None);
+                    drop(guard);
                     return false;
                 }
             }
         }
         let action = data.action;
-        (p.target.on_drop)(s, data, tx);
+        (target.on_drop)(s, data, tx);
+        guard.disarm();
         port.finish(Some(action));
         true
     }
-}
-
-#[cfg(test)]
-pub(crate) struct TestDrop {
-    pub(crate) port: Rc<dyn InPort>,
-    pub(crate) mimes: Vec<String>,
-    pub(crate) key: String,
 }
 
 fn next_read(next: &NextReadFn, data: &DropData) -> Option<String> {
@@ -731,3 +837,35 @@ fn next_read(next: &NextReadFn, data: &DropData) -> Option<String> {
     let unread = !read.chain(failed).any(|m| *m == mime);
     (unread && data.offer.mimes.contains(&mime)).then_some(mime)
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub type TestStatusLog = Arc<Mutex<Vec<(Option<String>, Option<DragAction>)>>>;
+
+#[cfg(any(test, feature = "test-support"))]
+struct TestStatusPort {
+    statuses: TestStatusLog,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl InPort for TestStatusPort {
+    fn status(&self, accept: Option<&str>, action: Option<DragAction>) {
+        self.statuses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((accept.map(str::to_owned), action));
+    }
+
+    fn read(&self, _mime: &str, done: Box<dyn FnOnce(Result<Vec<u8>, ReadError>) + Send>) {
+        done(Err(ReadError::NotOffered));
+    }
+
+    fn dropped_action(&self, chosen: DragAction) -> DragAction {
+        chosen
+    }
+
+    fn finish(&self, _action: Option<DragAction>) {}
+}
+
+#[cfg(test)]
+mod tests;

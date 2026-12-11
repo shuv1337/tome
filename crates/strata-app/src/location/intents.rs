@@ -6,14 +6,13 @@ use strata_components::{
     location_bar::{LocationIntent, Polled, Via},
 };
 use strata_core::model::Location;
-use strata_fs::{
-    app::typed_location_uri,
-    services::{LocationValidationError, sanitize_uri_credentials},
-};
+#[cfg(test)]
+use strata_fs::services::LocationValidationError;
 
 use crate::{
     App,
     commands::{self, On},
+    mount_prompts::operation::credentials_from_location_input,
     open_failed, shell,
 };
 
@@ -103,22 +102,41 @@ fn open_in_new(app: &mut App, id: &str, command: &str, tx: &mut Tx) {
 fn submit(app: &mut App, text: &str, tx: &mut Tx) {
     app.location.state.edit = TextEdit::new("");
     shell::publish(app);
+    let previous = app.browser.active_location();
     let browser = app.browser.clone();
-    let opened =
-        typed(text).and_then(|input| browser.navigate_input_located(&input, None).map(|_| input));
-    app.location.typed = opened.as_ref().ok().cloned();
-    shell::settle(app, tx);
-    give_back(app, tx);
-    if let Err(error) = opened {
-        open_failed::typed_refused(app, &error);
+    let opened = credentials_from_location_input(text).and_then(|(input, credentials)| {
+        browser
+            .navigate_input_located(&input, None)
+            .map(|target| (input, target, credentials))
+    });
+    match opened {
+        Ok((input, target, credentials)) => {
+            let reopened = previous
+                .as_ref()
+                .is_some_and(|active| open_failed::same_location(active, &target));
+            if reopened {
+                open_failed::clear_pending_credentials(app);
+                app.location.typed = None;
+            } else {
+                open_failed::set_pending_credentials(app, target, credentials);
+                app.location.typed = Some(input);
+            }
+            shell::settle(app, tx);
+            give_back(app, tx);
+        }
+        Err(error) => {
+            open_failed::clear_pending_credentials(app);
+            app.location.typed = None;
+            shell::settle(app, tx);
+            give_back(app, tx);
+            open_failed::typed_refused(app, &error);
+        }
     }
 }
 
+#[cfg(test)]
 pub(super) fn typed(text: &str) -> Result<String, LocationValidationError> {
-    let Some(uri) = typed_location_uri(text).filter(|uri| uri.contains("://")) else {
-        return Ok(text.to_owned());
-    };
-    sanitize_uri_credentials(uri).map(|(sanitized, _)| sanitized)
+    credentials_from_location_input(text).map(|(sanitized, _)| sanitized)
 }
 
 /// The keyboard goes back to the shown view (`browser.focus_active()`).

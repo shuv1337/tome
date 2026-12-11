@@ -7,10 +7,10 @@ use rune::{Align, Color, El, SurfaceFit, col, el, row, text};
 use strata_kit::slots::icons as tokens;
 
 use super::Shared;
-use super::caption::Cut;
+use super::caption::{Cut, DrawnCut};
 use super::metrics::TileMetrics;
 use crate::collection::element::{ContentSlot, ICON, LABEL, RowCx, Slot};
-use crate::thumbnails::{Step, THUMB, entry_glyph, icon_opacity};
+use crate::thumbnails::{Step, THUMB, entry_glyph_in, icon_opacity};
 
 /// The key of a tile's details line, under its cell (`row-{id}/details`).
 pub const DETAILS: &str = "details";
@@ -30,8 +30,12 @@ pub(super) struct Built {
 impl Built {
     /// `name` as this build's captions show it.
     pub fn cut<S>(&self, shared: &Shared<S>, s: &S, name: &str) -> Cut {
+        self.drawn_cut(shared, s, name).cut
+    }
+
+    pub(super) fn drawn_cut<S>(&self, shared: &Shared<S>, s: &S, name: &str) -> DrawnCut {
         let parts = (shared.parts)(s);
-        parts.grid.captions.get(
+        parts.grid.captions.get_drawn(
             name,
             self.m.name_font,
             self.caption_w,
@@ -96,14 +100,26 @@ pub(super) fn name_look(rcx: &RowCx<'_>) -> (Option<Color>, Color, Option<Color>
 }
 
 fn placeholder(rcx: &RowCx<'_>, points: f32) -> El {
+    use strata_kit::icons::{IconStrokeContext, stroke_scale};
+
     let look = rcx.look;
     let default_color = tokens::frame_icon(look);
     let glyph = match crate::thumbnails::mark_icon(rcx.state.marks) {
-        Some(mark) => rune::icon(look.icon(mark), points)
-            .key(crate::thumbnails::GLYPH)
-            .color(default_color)
-            .a11y_hidden(),
-        None => entry_glyph(look, rcx.entry, points, default_color),
+        Some(mark) => {
+            let art = look.icon(mark);
+            rune::icon(art, points)
+                .icon_stroke_scale(stroke_scale(art, points, IconStrokeContext::Grid))
+                .key(crate::thumbnails::GLYPH)
+                .color(default_color)
+                .a11y_hidden()
+        }
+        None => entry_glyph_in(
+            look,
+            rcx.entry,
+            points,
+            default_color,
+            IconStrokeContext::Grid,
+        ),
     };
     match icon_opacity(rcx, true) {
         opacity if opacity < 1.0 => glyph.opacity(opacity),
@@ -203,11 +219,13 @@ pub(super) fn label_slot<S: 'static>(shared: &Rc<Shared<S>>, b: Built) -> Slot<S
         move |s: &S, rcx: &RowCx<'_>| {
             let m = &b.m;
             let look = rcx.look;
-            let cut = b.cut(&build_shared, s, rcx.entry.name);
+            let shown_name = rcx.entry.shown_name();
+            let drawn = b.drawn_cut(&build_shared, s, shown_name);
+            let cut = &drawn.cut;
             let (fill, color, hover) = name_look(rcx);
             let matches = rcx.state.marks.name_matches;
-            let spans = matches.onto(rcx.entry.name, &cut.text).spans(look);
-            let mut name = text(cut.text.to_string())
+            let spans = drawn.spans(shown_name, matches, look);
+            let mut name = text(drawn.display.to_string())
                 .spans(spans)
                 .key(LABEL)
                 .a11y_hidden()
@@ -238,20 +256,23 @@ pub(super) fn details_of<S>(shared: &Shared<S>, s: &S, rcx: &RowCx<'_>) -> Optio
     f(s, rcx).map(|d| d.to_string())
 }
 
-/// The hover tooltip text for a tile, none while it renames, drags, or anchors a folder peek.
+/// The hover tooltip text for a tile, none while hover is suppressed or while it renames, drags, or anchors a folder peek.
 fn tile_help<S>(shared: &Shared<S>, b: &Built, s: &S, rcx: &RowCx<'_>) -> Option<String> {
-    if rcx.state.renaming
+    let shown_name = rcx.entry.shown_name();
+    if !rcx.hover_live
+        || rcx.state.renaming
         || rcx.state.marks.peek_anchor
         || rcx.state.marks.dragging
-        || rcx.entry.name.is_empty()
+        || shown_name.is_empty()
     {
         return None;
     }
-    let truncated = b.cut(shared, s, rcx.entry.name).cut;
-    match &shared.tooltip {
+    let truncated = b.cut(shared, s, shown_name).cut;
+    let tip = match &shared.tooltip {
         Some((_, text)) => text(s, rcx, truncated).filter(|t| !t.is_empty()),
-        None => truncated.then(|| rcx.entry.name.to_owned()),
-    }
+        None => truncated.then(|| shown_name.to_owned()),
+    };
+    tip.map(|t| crate::tooltip::wrappable(&t).into_owned())
 }
 
 pub(super) fn content_slot<S: 'static>(shared: &Rc<Shared<S>>, b: Built) -> ContentSlot<S> {
@@ -273,10 +294,17 @@ pub(super) fn content_slot<S: 'static>(shared: &Rc<Shared<S>>, b: Built) -> Cont
             let look = rcx.look;
             let help = tile_help(&build_shared, &b, s, rcx);
             let (frame, label) = match &help {
-                Some(name) => (frame.help(name.clone()), label.help(name.clone())),
+                Some(name) => (
+                    frame
+                        .help(name.clone())
+                        .help_delay(crate::tooltip::ENTRY_DELAY_SECS),
+                    label
+                        .help(name.clone())
+                        .help_delay(crate::tooltip::ENTRY_DELAY_SECS),
+                ),
                 None => (frame, label),
             };
-            let inner = (b.cell_w - 2.0 * (m.margin + m.card_x)).max(0.0);
+            let inner = m.card_inner_width(b.cell_w);
             let mut card = col()
                 .w_full()
                 .h_full()
@@ -305,7 +333,10 @@ pub(super) fn content_slot<S: 'static>(shared: &Rc<Shared<S>>, b: Built) -> Cont
                     .min_w(0.0)
                     .shrink();
                 if let Some(name) = help {
-                    line = line.help(name);
+                    line = line
+                        .help(name)
+                        .help_delay(crate::tooltip::ENTRY_DELAY_SECS)
+                        .description("");
                 }
                 card = card.child(line);
             }

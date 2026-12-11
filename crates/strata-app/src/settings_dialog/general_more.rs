@@ -5,7 +5,6 @@
 use std::path::Path;
 
 use rune::{El, Tx, row};
-use rune_kit::{Button, ButtonVariant};
 use strata_components::controls::number_field::NumberField;
 use strata_core::{
     i18n::tr,
@@ -15,12 +14,13 @@ use strata_desktop::settings::{
     configured_hardware_acceleration, configured_video_preview_backend,
 };
 use strata_fs::services::CrossVolumeDropStrategy;
-use strata_preview::sandbox::{MediaPreviewBackend, browser, polaris_gpu_available};
+use strata_preview::sandbox::{MediaPreviewBackend, polaris_gpu_available};
 
 use super::{
     controls::{
-        ChoiceOption, ChoiceSpec, PageCtx, RowSpec, choice_menu, group_card, number_field,
-        option_row, pref_switch, section_heading, switch_row,
+        ChoiceOption, ChoiceSpec, PageCtx, RowSpec, choice_menu, form_button, form_surface,
+        group_card, number_field, option_row, option_row_narrow, pref_switch, section_heading,
+        switch_row,
     },
     folder_picker,
 };
@@ -49,7 +49,7 @@ pub(super) fn workers_field() -> NumberField<App> {
             )]
             let count = value.round() as usize;
             shell::saved(app).change(|prefs| prefs.thumbnail_workers = count);
-            browser::set_worker_limit(count);
+            crate::thumbnails::set_worker_limit(count);
         },
     )
 }
@@ -64,6 +64,8 @@ pub(super) fn build(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<Option<El
         performance_section(ctx, menu_layer),
         section_heading(ctx, "window-buttons", "WINDOW BUTTONS"),
         window_buttons_section(ctx),
+        section_heading(ctx, "desktop-integration", "DESKTOP INTEGRATION"),
+        super::desktop_integration::section(ctx),
         section_heading(ctx, "startup", "STARTUP"),
         startup_section(ctx),
     ]
@@ -193,7 +195,7 @@ fn performance_section(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> Option<El>
                 shell::sync_freshness(app);
             },
         ),
-        option_row(
+        option_row_narrow(
             ctx,
             RowSpec::new(
                 "thumbnail-workers",
@@ -340,24 +342,30 @@ fn startup_section(ctx: PageCtx<'_>) -> Option<El> {
         || tr("Home directory"),
         |dir| abbreviate_home(Path::new(dir)),
     );
-    let choose = Button::new(default_dir_label)
-        .variant(ButtonVariant::Neutral)
+    let look = &app.look;
+    let choose = form_button(default_dir_label.clone())
         .on_press_tx(choose_default_directory)
-        .build(&app.look.kit)
-        .description(tr("Select default directory"));
-    let reset = Button::new(tr("Reset"))
-        .variant(ButtonVariant::Neutral)
+        .build(&look.kit)
+        .label(tr("Default directory"))
+        .description(default_dir_label);
+    let reset = form_button(tr("Reset"))
         .disabled(prefs.default_directory.is_none())
         .on_press_tx(|app: &mut App, _: &mut Tx| {
             shell::saved(app).change(|s| s.default_directory = None);
         })
-        .build(&app.look.kit)
+        .build(&look.kit)
         .description(tr("Restore the home directory as default"));
     let mut dir_controls = row()
-        .gap(app.look.space.sm)
+        .gap(8.0)
         .items_center()
-        .child(buttons::on_return("settings-default-dir-choose", choose))
-        .child(buttons::on_return("settings-default-dir-reset", reset));
+        .child(buttons::on_return(
+            "settings-default-dir-choose",
+            form_surface(look, choose),
+        ))
+        .child(buttons::on_return(
+            "settings-default-dir-reset",
+            form_surface(look, reset),
+        ));
     if ctx.layout.compact_content {
         dir_controls = dir_controls.w_full().min_w(0.0).flex_wrap();
     }

@@ -1,375 +1,528 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Key, Mods, Tx};
+use std::time::Duration;
+
+use rune::{Key, Mods};
 use strata_core::model::Location;
-
-use super::{
-    disable_auto_preview, focus_view, listed, press, select, space, switch_view, tree_has_name,
-    wait_for_code_preview,
+use strata_fs::services::{
+    DocumentLayout, DocumentUnit, DocumentUnitKind, PreviewContent, SearchItem,
 };
+
+use super::*;
 use crate::{
-    App,
-    commands::{On, Outcome, run},
+    filter,
     host::offscreen::Offscreen,
-    test_support::{PATIENCE, hosted},
+    preview::session,
+    shell,
+    test_support::{PATIENCE, send_key},
 };
 
-const MODULE: &str = "preview::tests::follow";
 const PLACEHOLDER: &str = "No preview for this selection";
 
-fn ctrl() -> Mods {
-    Mods {
-        ctrl: true,
-        ..Mods::default()
-    }
+fn shows_placeholder(h: &Offscreen) -> bool {
+    h.app().preview.current.is_none()
+        && h.app().preview.reserves_empty_preview(h.app())
+        && tree_has_name(&h.tree(), PLACEHOLDER)
 }
-
-fn shows_placeholder(host: &Offscreen) -> bool {
-    host.app().preview.current.is_none()
-        && host.app().preview.reserves_empty_preview(host.app())
-        && tree_has_name(&host.tree(), PLACEHOLDER)
-}
-
-fn previews(host: &Offscreen, location: &Location) -> bool {
-    host.app()
+fn previews(h: &Offscreen, loc: &Location) -> bool {
+    h.app()
         .preview
         .current
         .as_ref()
-        .is_some_and(|entry| &entry.location == location)
+        .is_some_and(|e| &e.location == loc)
 }
-
-fn row_key(node: &serde_json::Value, name: &str) -> Option<String> {
-    if node["role"] == "list-box-option" && node["name"] == name {
-        return node["key"].as_str().map(str::to_owned);
+fn row_key(n: &serde_json::Value, name: &str) -> Option<String> {
+    if n["role"] == "list-box-option" && n["name"] == name {
+        return n["key"].as_str().map(str::to_owned);
     }
-    node["children"]
+    n["children"]
         .as_array()?
         .iter()
-        .find_map(|child| row_key(child, name))
+        .find_map(|c| row_key(c, name))
 }
-
-fn row_centre(host: &mut Offscreen, name: &str) -> (f32, f32) {
-    let key = row_key(&host.tree(), name).expect("the row is in the tree");
-    let elements = host.runtime().elements();
-    let row = elements
-        .iter()
-        .find(|el| !el.exiting && el.key.as_deref() == Some(key.as_str()))
-        .expect("the row is mounted");
-    let [x, y, w, h] = row.visible;
-    (x + w / 2.0, y + h / 2.0)
-}
-
-/// Which button a click presses.
-#[derive(Clone, Copy)]
-enum Button {
-    Primary,
-    Secondary,
-}
-
-fn click_row(host: &mut Offscreen, name: &str, button: Button) {
-    let (x, y) = row_centre(host, name);
-    host.runtime().pointer_move(x, y);
-    match button {
-        Button::Primary => host.runtime().pointer_down(x, y),
-        Button::Secondary => host.runtime().secondary_down(x, y),
+fn click_row(h: &mut Offscreen, name: &str, secondary: bool) {
+    let k = row_key(&h.tree(), name).unwrap();
+    let (cx, cy) = element_center(h, &k);
+    if secondary {
+        h.runtime().pointer_move(cx, cy);
+        secondary_click_at(h, cx, cy);
+    } else {
+        click_at(h, cx, cy);
     }
-    host.turn();
-    match button {
-        Button::Primary => host.runtime().pointer_up(x, y),
-        Button::Secondary => host.runtime().secondary_up(x, y),
-    }
-    while host.turn() {}
 }
 
-#[test]
-fn a_view_switch_keeps_the_placeholder_of_an_enabled_preview() {
-    hosted(
-        MODULE,
-        "a_view_switch_keeps_the_placeholder_of_an_enabled_preview",
-        |mut host| {
-            let _folder = listed(&mut host);
-            disable_auto_preview(&mut host);
-            assert!(
-                host.app()
+hosted_test!(
+    preview_follows_views_columns_filters_and_context_clicks,
+    |h| {
+        let dir = listed(&mut h);
+        disable_auto_preview(&mut h);
+        let (todo, readme) = (
+            Location::local(dir.path().join("todo.txt")),
+            Location::local(dir.path().join("readme.md")),
+        );
+        let (report, notes) = (
+            Location::local(dir.path().join("documents/report.md")),
+            Location::local(dir.path().join("documents/notes.txt")),
+        );
+
+        assert!(
+            h.app()
+                .browser()
+                .focused_entry()
+                .is_some_and(|e| e.display_name == "archive")
+        );
+        switch_view(&mut h, "icons");
+        run_cmd(&mut h, "preview-panel");
+        assert!(shows_placeholder(&h));
+        switch_view(&mut h, "columns");
+        assert!(shows_placeholder(&h));
+
+        select(&mut h, &todo);
+        wait_for_code_preview(&mut h);
+        click_row(&mut h, "archive", false);
+        wait_until(&mut h, shows_placeholder);
+        click_row(&mut h, "documents", false);
+        wait_until(&mut h, |h| {
+            h.app().browser().column_entry_counts(1).is_some()
+        });
+        let rl = report.clone();
+        h.runtime().update(move |a, tx| {
+            (shell::shown_view(a).unwrap().rows.select_only)(a, (1, shell::id_of(a, &rl)), tx)
+        });
+        while h.turn() {}
+        wait_until(&mut h, |h| previews(h, &report));
+        focus_view(&mut h);
+        key(&mut h, Key::Left);
+        wait_until(&mut h, |h| h.app().preview.current.is_none());
+        assert!(!h.app().preview.reserves_empty_preview(h.app()));
+
+        click_row(&mut h, "notes.txt", true);
+        wait_until(&mut h, |h| previews(h, &notes));
+        esc(&mut h);
+        key(&mut h, Key::Left);
+        key(&mut h, Key::Down);
+        wait_until(&mut h, |h| {
+            h.app().preview.current.is_none()
+                && h.app()
                     .browser()
-                    .focused_entry()
-                    .is_some_and(|entry| entry.display_name == "archive"),
-                "the launch selects the first folder"
-            );
+                    .location_at(1)
+                    .is_some_and(|l| l.display_name().ends_with("pictures"))
+        });
+        click_row(&mut h, "todo.txt", true);
+        wait_until(&mut h, |h| previews(h, &todo));
+        esc(&mut h);
 
-            switch_view(&mut host, "icons");
-            host.runtime().update(|app: &mut App, tx: &mut Tx| {
-                assert_eq!(run(app, "preview-panel", On::Focus, tx), Outcome::Ran);
-            });
-            while host.turn() {}
-            assert!(
-                shows_placeholder(&host),
-                "Icons shows the folder's placeholder"
-            );
+        esc(&mut h);
+        set_prefs(&mut h, |s| s.type_to_search = false);
+        select(&mut h, &todo);
+        focus_view(&mut h);
+        press(&mut h, Key::Text("f".into()), CTRL);
+        type_text(&mut h, "readme");
+        wait_until(&mut h, |h| {
+            crate::filter::targets::under_cursor(h.app()).is_none()
+                && crate::filter::status(h.app()).is_none()
+        });
+        h.wait(Duration::from_millis(300));
+        key(&mut h, Key::Down);
+        space(&mut h);
+        wait_until(&mut h, |h| previews(h, &readme));
+        esc(&mut h);
+        wait_until(&mut h, |h| previews(h, &todo));
+    }
+);
 
-            switch_view(&mut host, "columns");
-            assert!(shows_placeholder(&host), "Columns keeps it");
-        },
+hosted_test!(tab_hide_switch_close_idle_cache_and_spare_state, |h| {
+    let dir = listed_with(
+        &mut h,
+        &[
+            ("a-first.png", "a"),
+            ("a-second.png", "b"),
+            ("a-third.md", "c"),
+        ],
     );
-}
+    disable_auto_preview(&mut h);
+    let p = Recorded::default();
+    install(&mut h, &p);
+    let (todo_p, readme_p) = (dir.path().join("todo.txt"), dir.path().join("readme.md"));
+    let todo = Location::local(&todo_p);
+    let txt = |s: &str| PreviewContent::Text {
+        content: s.into(),
+        truncated: false,
+    };
 
-#[test]
-fn clicking_a_folder_in_columns_keeps_the_slot_for_the_placeholder() {
-    hosted(
-        MODULE,
-        "clicking_a_folder_in_columns_keeps_the_slot_for_the_placeholder",
-        |mut host| {
-            let folder = listed(&mut host);
-            disable_auto_preview(&mut host);
-            let todo = Location::local(folder.path().join("todo.txt"));
+    select(&mut h, &todo);
+    focus_view(&mut h);
+    space(&mut h);
+    p.wait_for(&mut h, 0);
+    p.answer_as(0, "text/plain", txt("first"));
+    wait_for_code_preview(&mut h);
+    crate::preview::clear_idle_caches(h.app());
+    assert!(p.clears() == 1 && matches!(h.app().preview.viewer, Viewer::Code(_)));
 
-            select(&mut host, &todo);
-            focus_view(&mut host);
-            space(&mut host);
-            wait_for_code_preview(&mut host);
+    let tab0 = shell::tabs::shown_tab(h.app());
+    let other = Location::local(dir.path().join("documents"));
+    h.runtime().update(move |a, tx| {
+        shell::tabs::open(a, Some(other), 1, tx);
+    });
+    while h.turn() {}
+    assert_eq!(p.evicted(), vec![todo_p.clone()]);
 
-            click_row(&mut host, "archive", Button::Primary);
-            let shown = host.run_until(PATIENCE, shows_placeholder);
-            assert!(shown, "the opened folder's placeholder");
-        },
-    );
-}
+    let mut was_empty = false;
+    h.runtime().update(|a, tx| {
+        shell::tabs::show(a, tab0, tx);
+        was_empty = a.preview.viewer.is_empty();
+    });
+    assert!(was_empty);
+    p.wait_for(&mut h, 1);
+    assert_eq!(p.request(1).entry.location, todo);
+    p.answer_as(1, "text/plain", txt("reloaded"));
+    wait_for_code_preview(&mut h);
 
-#[test]
-fn left_into_the_parent_column_follows_its_open_folder() {
-    hosted(
-        MODULE,
-        "left_into_the_parent_column_follows_its_open_folder",
-        |mut host| {
-            let folder = listed(&mut host);
-            disable_auto_preview(&mut host);
-            let report = Location::local(folder.path().join("documents/report.md"));
+    select(&mut h, &Location::local(&readme_p));
+    p.wait_for(&mut h, 2);
+    assert_eq!(p.evicted(), vec![todo_p.clone(), todo_p.clone()]);
+    p.answer_as(2, "text/markdown", txt("readme"));
+    wait_for_code_preview(&mut h);
+    esc(&mut h);
+    assert_eq!(p.evicted(), vec![todo_p.clone(), todo_p, readme_p]);
 
-            click_row(&mut host, "documents", Button::Primary);
-            let opened = host.run_until(PATIENCE, |host| {
-                host.app().browser().column_entry_counts(1).is_some()
-            });
-            assert!(opened, "the documents column");
-            while host.turn() {}
-            let shown = report.clone();
-            host.runtime().update(move |app: &mut App, tx: &mut Tx| {
-                let id = crate::shell::id_of(app, &shown);
-                let view = crate::shell::shown_view(app).expect("a view");
-                (view.rows.select_only)(app, (1, id), tx);
-            });
-            while host.turn() {}
-            focus_view(&mut host);
-            space(&mut host);
-            let loaded = host.run_until(PATIENCE, |host| previews(host, &report));
-            assert!(loaded, "the report's preview");
-
-            press(&mut host, Key::Left, Mods::default());
-            let followed = host.run_until(PATIENCE, |host| host.app().preview.current.is_none());
-            assert!(followed, "the preview follows the parent's folder");
-            assert!(!host.app().preview.reserves_empty_preview(host.app()));
-        },
-    );
-}
-
-#[test]
-fn closing_a_filter_previews_the_restored_cursor() {
-    hosted(
-        MODULE,
-        "closing_a_filter_previews_the_restored_cursor",
-        |mut host| {
-            let folder = listed(&mut host);
-            disable_auto_preview(&mut host);
-            host.runtime().update(|app: &mut App, _: &mut Tx| {
-                crate::shell::saved(app).change(|settings| settings.type_to_search = false);
-            });
-            let todo = Location::local(folder.path().join("todo.txt"));
-            let readme = Location::local(folder.path().join("readme.md"));
-
-            select(&mut host, &todo);
-            focus_view(&mut host);
-            press(&mut host, Key::Text("f".to_owned()), ctrl());
-            for ch in "readme".chars() {
-                press(&mut host, Key::Text(ch.to_string()), Mods::default());
-            }
-            let found = host.run_until(PATIENCE, |host| {
-                crate::filter::targets::under_cursor(host.app()).is_none()
-                    && crate::filter::status(host.app()).is_none()
-            });
-            assert!(found, "the filter's result");
-            host.wait(std::time::Duration::from_millis(300));
-            press(&mut host, Key::Down, Mods::default());
-            space(&mut host);
-            let hit = host.run_until(PATIENCE, |host| previews(host, &readme));
-            assert!(hit, "the result's preview");
-
-            press(&mut host, Key::Escape, Mods::default());
-            let followed = host.run_until(PATIENCE, |host| previews(host, &todo));
-            assert!(followed, "the restored cursor's preview");
-        },
-    );
-}
-
-#[test]
-fn a_context_menu_on_a_child_column_file_previews_it() {
-    hosted(
-        MODULE,
-        "a_context_menu_on_a_child_column_file_previews_it",
-        |mut host| {
-            let folder = listed(&mut host);
-            disable_auto_preview(&mut host);
-            let todo = Location::local(folder.path().join("todo.txt"));
-            let documents = Location::local(folder.path().join("documents"));
-            let notes = Location::local(folder.path().join("documents/notes.txt"));
-
-            select(&mut host, &todo);
-            focus_view(&mut host);
-            space(&mut host);
-            wait_for_code_preview(&mut host);
-            select(&mut host, &documents);
-            let lent = host.run_until(PATIENCE, |host| {
-                host.app().preview.current.is_none()
-                    && host.app().browser().column_entry_counts(1).is_some()
-            });
-            assert!(lent, "the documents column has the slot");
-            while host.turn() {}
-
-            click_row(&mut host, "notes.txt", Button::Secondary);
-            let followed = host.run_until(PATIENCE, |host| previews(host, &notes));
-            assert!(followed, "the right-clicked file's preview");
-            press(&mut host, Key::Escape, Mods::default());
-
-            // The parent column's file, with the next folder's column open beside it.
-            press(&mut host, Key::Left, Mods::default());
-            press(&mut host, Key::Down, Mods::default());
-            let lent = host.run_until(PATIENCE, |host| {
-                host.app().preview.current.is_none()
-                    && host
-                        .app()
-                        .browser()
-                        .location_at(1)
-                        .is_some_and(|at| at.display_name().ends_with("pictures"))
-            });
-            assert!(lent, "the pictures column has the slot");
-            while host.turn() {}
-            click_row(&mut host, "todo.txt", Button::Secondary);
-            let followed = host.run_until(PATIENCE, |host| previews(host, &todo));
-            assert!(followed, "the parent column's right-clicked file's preview");
-        },
-    );
-}
-
-#[test]
-fn hiding_a_tab_releases_its_preview_viewer_and_showing_it_reloads() {
-    hosted(
-        MODULE,
-        "hiding_a_tab_releases_its_preview_viewer_and_showing_it_reloads",
-        |mut host| {
-            let folder = listed(&mut host);
-            disable_auto_preview(&mut host);
-            let provider = super::provider::Recorded::default();
-            super::provider::install(&mut host, &provider);
-
-            let todo_path = folder.path().join("todo.txt");
-            let todo = Location::local(&todo_path);
-            select(&mut host, &todo);
-            focus_view(&mut host);
-            space(&mut host);
-            provider.wait_for(&mut host, 0);
-            provider.answer_as(
-                0,
-                "text/plain",
-                strata_fs::services::PreviewContent::Text {
-                    content: "first load".into(),
-                    truncated: false,
+    // Quick move off Image and Document viewers lands late reports in spare state cleanly.
+    for (kind, content, [from, to]) in [
+        (
+            "image",
+            PreviewContent::Rasterized {
+                png: png(64, 64),
+                source_size: None,
+            },
+            ["a-first.png", "a-second.png"],
+        ),
+        (
+            "document",
+            PreviewContent::Rendered {
+                document: DocumentLayout {
+                    units: vec![DocumentUnit {
+                        kind: DocumentUnitKind::Paragraph,
+                        copy_text: "R".into(),
+                        text: "R".into(),
+                        spans: Vec::new(),
+                        wrap: true,
+                        first: true,
+                        last: true,
+                    }],
                 },
-            );
-            wait_for_code_preview(&mut host);
+                warnings: Vec::new(),
+            },
+            ["a-third.md", "a-first.png"],
+        ),
+    ] {
+        let asked = p.count();
+        select(&mut h, &Location::local(dir.path().join(from)));
+        focus_view(&mut h);
+        if !h.app().preview.drawer.is_open() {
+            send_key(&mut h, text_key(" ", Mods::default()));
+        }
+        assert!(h.run_until(PATIENCE, |_| p.count() > asked));
+        p.answer(p.count() - 1, content);
+        let shows = |h: &Offscreen| {
+            matches!(
+                (&h.app().preview.viewer, kind),
+                (Viewer::Image(_), "image") | (Viewer::Document(_), "document")
+            )
+        };
+        while !shows(&h) {
+            h.turn();
+        }
+        let next = (0..)
+            .map_while(|i| h.app().browser().entry_at(0, i))
+            .find(|e| e.display_name == to)
+            .unwrap();
+        h.runtime()
+            .update(move |a, tx| session::show(a, next, None, tx));
+        while h.turn() {}
+        assert!(!shows(&h));
+    }
+});
 
-            let first_tab = crate::shell::tabs::shown_tab(host.app());
-            let other_dir = Location::local(folder.path().join("documents"));
-            host.runtime().update(move |app: &mut App, tx: &mut Tx| {
-                crate::shell::tabs::open(app, Some(other_dir), 1, tx);
-            });
-            while host.turn() {}
-            assert_eq!(
-                provider.evicted(),
-                vec![todo_path.clone()],
-                "hiding a tab evicts its current preview from the cache"
-            );
-
-            let mut viewer_empty_on_return = false;
-            host.runtime().update(|app: &mut App, tx: &mut Tx| {
-                crate::shell::tabs::show(app, first_tab, tx);
-                viewer_empty_on_return = app.preview.viewer.is_empty();
-            });
-            assert!(
-                viewer_empty_on_return,
-                "parked tab dropped its viewer before being shown again"
-            );
-            provider.wait_for(&mut host, 1);
-            assert_eq!(provider.request(1).entry.location, todo);
-            provider.answer_as(
-                1,
-                "text/plain",
-                strata_fs::services::PreviewContent::Text {
-                    content: "reloaded".into(),
-                    truncated: false,
-                },
-            );
-            wait_for_code_preview(&mut host);
-        },
-    );
+fn mounted_row(h: &mut Offscreen, dir: &tempfile::TempDir, name: &str) -> [f32; 4] {
+    let k = strata_components::collection::element::row_key(shell::id_of(
+        h.app(),
+        &Location::local(dir.path().join(name)),
+    ));
+    el_rect(h, &k)
+}
+fn hide_on_folder(h: &mut Offscreen, dir: &tempfile::TempDir) {
+    select(h, &Location::local(dir.path().join("notes.txt")));
+    focus_view(h);
+    if !h.app().preview.enabled {
+        space(h);
+    }
+    wait_for_code_preview(h);
+    select(h, &Location::local(dir.path().join("folder")));
+    wait_until(h, |h| !h.app().preview.drawer.is_open());
+    assert!(h.app().preview.enabled);
+}
+fn drag_marquee(h: &mut Offscreen, x: f32, y0: f32, y1: f32, mods: Mods, escape: bool) {
+    if mods != Mods::default() {
+        h.modifiers(mods);
+    }
+    h.runtime().pointer_move(x, y0);
+    h.runtime().pointer_down(x, y0);
+    h.turn();
+    h.runtime().pointer_move(x, y1);
+    while h.turn() {}
+    assert!(!h.app().preview.drawer.is_open());
+    if escape {
+        press(h, Key::Escape, mods);
+    }
+    h.runtime().pointer_up(x, y1);
+    if mods != Mods::default() {
+        h.modifiers(Mods::default());
+    }
+    while h.turn() {}
 }
 
-#[test]
-fn switching_closing_and_resting_evict_preview_caches_without_dropping_visible_viewer() {
-    hosted(
-        MODULE,
-        "switching_closing_and_resting_evict_preview_caches_without_dropping_visible_viewer",
-        |mut host| {
-            let folder = listed(&mut host);
-            disable_auto_preview(&mut host);
-            let provider = super::provider::Recorded::default();
-            super::provider::install(&mut host, &provider);
+hosted_test!(
+    marquee_release_shift_cancel_empty_click_and_untoggle_keep_closed_preview_closed,
+    |h| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        for (n, b) in [
+            ("data.csv", "a,b\n1,2\n"),
+            ("notes.txt", "fox\n"),
+            ("page.md", "# H\n"),
+            ("third.txt", "3\n"),
+        ] {
+            std::fs::write(dir.path().join(n), b).unwrap();
+        }
+        h.app().open(Location::local(dir.path()));
+        wait_until(&mut h, |h| {
+            h.app()
+                .browser()
+                .column_entry_counts(0)
+                .is_some_and(|c| c.total == 5)
+        });
+        disable_auto_preview(&mut h);
+        let (notes_loc, page_loc) = (
+            Location::local(dir.path().join("notes.txt")),
+            Location::local(dir.path().join("page.md")),
+        );
 
-            let todo_path = folder.path().join("todo.txt");
-            let readme_path = folder.path().join("readme.md");
-            select(&mut host, &Location::local(&todo_path));
-            focus_view(&mut host);
-            space(&mut host);
-            provider.wait_for(&mut host, 0);
-            provider.answer_as(
-                0,
-                "text/plain",
-                strata_fs::services::PreviewContent::Text {
-                    content: "todo".into(),
-                    truncated: false,
-                },
+        for mode in ["list", "columns"] {
+            switch_view(&mut h, mode);
+            hide_on_folder(&mut h, &dir);
+            let (third, page) = (
+                mounted_row(&mut h, &dir, "third.txt"),
+                mounted_row(&mut h, &dir, "page.md"),
             );
-            wait_for_code_preview(&mut host);
-
-            // Resting clears idle caches without disturbing the visible viewer.
-            crate::preview::clear_idle_caches(host.app());
-            assert_eq!(provider.clears(), 1);
-            assert!(matches!(host.app().preview.viewer, super::Viewer::Code(_)));
-
-            // Switching to another file evicts the outgoing file.
-            select(&mut host, &Location::local(&readme_path));
-            provider.wait_for(&mut host, 1);
-            assert_eq!(provider.evicted(), vec![todo_path.clone()]);
-            provider.answer_as(
-                1,
-                "text/markdown",
-                strata_fs::services::PreviewContent::Text {
-                    content: "readme".into(),
-                    truncated: false,
-                },
+            let x = if mode == "list" {
+                let vp = h.app().list.single.pane.collection().viewport();
+                vp.x + vp.w - 30.0
+            } else {
+                third[0] + third[2] - 12.0
+            };
+            drag_marquee(
+                &mut h,
+                x,
+                third[1] + third[3] + 60.0,
+                page[1] + page[3] / 2.0,
+                Mods::default(),
+                false,
             );
-            wait_for_code_preview(&mut host);
+            assert!(!h.app().preview.drawer.is_open() && h.app().preview.current.is_none());
+            press(&mut h, Key::Up, SHIFT);
+            let sel: Vec<_> = h
+                .app()
+                .browser()
+                .selected_entries()
+                .into_iter()
+                .map(|e| e.display_name)
+                .collect();
+            assert_eq!(sel, vec!["notes.txt", "page.md", "third.txt"]);
+            wait_until(&mut h, |h| previews(h, &notes_loc));
+        }
 
-            // Closing the preview evicts the active file.
-            press(&mut host, Key::Escape, Mods::default());
-            assert_eq!(provider.evicted(), vec![todo_path, readme_path]);
-        },
+        switch_view(&mut h, "list");
+        hide_on_folder(&mut h, &dir);
+        let vp = h.app().list.single.pane.collection().viewport();
+        let (third, page) = (
+            mounted_row(&mut h, &dir, "third.txt"),
+            mounted_row(&mut h, &dir, "page.md"),
+        );
+        let (bx, by, py) = (
+            vp.x + vp.w - 30.0,
+            third[1] + third[3] + 60.0,
+            page[1] + page[3] / 2.0,
+        );
+
+        drag_marquee(&mut h, bx, by, py, Mods::default(), false);
+        click_at(&mut h, bx, by);
+        assert!(
+            h.app().browser().selected_entries().is_empty() && !h.app().preview.drawer.is_open()
+        );
+
+        drag_marquee(&mut h, bx, by, py, Mods::default(), false);
+        drag_marquee(&mut h, bx, by, py, CTRL, true);
+        assert!(!h.app().preview.drawer.is_open());
+        drag_marquee(&mut h, bx, by, py, CTRL, false);
+        assert!(
+            h.app().browser().selected_entries().is_empty() && !h.app().preview.drawer.is_open()
+        );
+
+        let nr = mounted_row(&mut h, &dir, "notes.txt");
+        click_at(&mut h, nr[0] + 24.0, nr[1] + nr[3] / 2.0);
+        wait_until(&mut h, |h| previews(h, &notes_loc));
+
+        let fr = mounted_row(&mut h, &dir, "folder");
+        h.modifiers(CTRL);
+        click_at(&mut h, fr[0] + 24.0, fr[1] + fr[3] / 2.0);
+        h.modifiers(Mods::default());
+        wait_until(&mut h, |h| !h.app().preview.drawer.is_open());
+
+        let nr = mounted_row(&mut h, &dir, "notes.txt");
+        drag_marquee(
+            &mut h,
+            bx,
+            fr[1] + fr[3] / 2.0,
+            nr[1] + nr[3] / 2.0,
+            SHIFT,
+            false,
+        );
+        assert!(
+            h.app()
+                .browser()
+                .focused_entry()
+                .map(|e| e.display_name)
+                .as_deref()
+                == Some("notes.txt")
+                && h.app().preview.current.is_none()
+        );
+        key(&mut h, Key::Down);
+        wait_until(&mut h, |h| previews(h, &page_loc));
+    }
+);
+
+fn assert_unselected_space_and_field_space(h: &mut Offscreen, notes: &Location, nested: &Location) {
+    select(h, notes);
+    focus_view(h);
+    press(h, Key::Text("f".into()), CTRL);
+    type_text(h, "nested-notes");
+    wait_until(h, |h| {
+        filter::targets::displayed_at(h.app(), 0).is_some_and(|e| {
+            e.len() == 1 && e[0].location == *nested && !filter::has_pending_search(h.app())
+        })
+    });
+    key(h, Key::Down);
+    space(h);
+    wait_until(h, |h| previews(h, nested));
+
+    press(h, Key::Text(" ".into()), CTRL);
+    assert!(filter::targets::selected(h.app()).is_some_and(|s| s.is_empty()));
+    assert!(
+        filter::targets::under_cursor(h.app()).is_some_and(|(_, e)| e.location == *nested)
+            && h.app().preview.enabled
     );
+    space(h);
+    assert!(!h.app().preview.enabled);
+
+    space(h);
+    wait_until(h, |h| previews(h, nested));
+    press(h, Key::Text(" ".into()), SHIFT);
+    assert!(!h.app().preview.enabled);
+
+    press(h, Key::Text("f".into()), CTRL);
+    assert!(filter::targets::selected(h.app()).is_some_and(|s| s.is_empty()));
+    assert!(filter::targets::under_cursor(h.app()).is_some_and(|(_, e)| e.location == *nested));
+    assert_eq!(
+        crate::test_support::view::field(h),
+        Some(("nested-notes".into(), true))
+    );
+    space(h);
+    assert_eq!(
+        crate::test_support::view::field(h),
+        Some(("nested-notes ".into(), true))
+    );
+    assert!(!h.app().preview.enabled);
+    esc(h);
+    wait_until(h, |h| !filter::is_open(h.app()));
 }
+
+fn assert_empty_hits_and_late_batch_race(
+    h: &mut Offscreen,
+    notes: &Location,
+    nested: &Location,
+    nested_path: &std::path::Path,
+) {
+    // Empty search results: Space closes an open preview and never previews the hidden listing.
+    select(h, notes);
+    focus_view(h);
+    space(h);
+    wait_until(h, |h| previews(h, notes));
+    press(h, Key::Text("f".into()), CTRL);
+    type_text(h, "zz-no-match");
+    upd(h, |a, tx| {
+        filter::show_test_hits(a, "zz-no-match", vec![], tx)
+    });
+    focus_view(h);
+    space(h);
+    assert!(!h.app().preview.enabled);
+    space(h);
+    assert!(!h.app().preview.enabled && h.app().preview.current.is_none());
+    esc(h);
+    wait_until(h, |h| !filter::is_open(h.app()));
+
+    // Late-arriving batch for a newly edited query keeps a post-edit pick and allows Space close.
+    focus_view(h);
+    press(h, Key::Text("f".into()), CTRL);
+    type_text(h, "nested-note");
+    let hit = SearchItem::for_test(nested_path.to_path_buf(), false);
+    let prefix = vec![hit.clone()];
+    upd(h, move |a, tx| {
+        filter::show_test_hits(a, "nested-note", prefix, tx)
+    });
+    ch(h, "s");
+    key(h, Key::Down);
+    space(h);
+    wait_until(h, |h| previews(h, nested));
+    upd(h, move |a, tx| {
+        filter::show_test_hits(a, "nested-notes", vec![hit], tx)
+    });
+    assert!(
+        filter::targets::selected(h.app())
+            .is_some_and(|s| s.len() == 1 && s[0].location == *nested)
+    );
+    space(h);
+    assert!(!h.app().preview.enabled);
+    esc(h);
+    wait_until(h, |h| !filter::is_open(h.app()));
+}
+
+hosted_test!(
+    filtered_unselected_space_empty_hits_and_late_batch_race_across_views,
+    |h| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "the quick brown fox\n").unwrap();
+        let nested_path = dir.path().join("folder/nested-notes.txt");
+        std::fs::write(&nested_path, "nested preview fixture\n").unwrap();
+        h.app().open(Location::local(dir.path()));
+        wait_until(&mut h, |h| {
+            h.app()
+                .browser()
+                .column_entry_counts(0)
+                .is_some_and(|c| c.total == 2)
+        });
+        disable_auto_preview(&mut h);
+        set_prefs(&mut h, |s| {
+            s.type_to_search = false;
+            s.filter_include_subfolders = true;
+        });
+        let notes = Location::local(dir.path().join("notes.txt"));
+        let nested = Location::local(&nested_path);
+
+        for mode in ["columns", "list", "icons"] {
+            switch_view(&mut h, mode);
+            assert_unselected_space_and_field_space(&mut h, &notes, &nested);
+            assert_empty_hits_and_late_batch_race(&mut h, &notes, &nested, &nested_path);
+        }
+    }
+);

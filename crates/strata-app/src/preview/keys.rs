@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Key, KeyEvent, Tx};
+use rune::{KeyEvent, Tx};
 use strata_components::contract::EntryId;
 use strata_core::model::FileEntry;
 use strata_desktop::keys::{
     Active, Binding, Key as DesktopKey, KeyPress, Map, Matcher, Modifiers,
-    bindings::{ENTER, ESCAPE, ESCAPE_ANY_SHIFT, FOCUS_PREVIOUS, LEFT, PREVIEW, RIGHT, SPACE},
+    bindings::{
+        DOWN, ENTER, ESCAPE, ESCAPE_ANY_SHIFT, FIND_IN_PREVIEW, FIRST_ITEM, FOCUS_PREVIOUS,
+        LAST_ITEM, LEFT, PREVIEW, RIGHT, SPACE, UP,
+    },
 };
 
 use super::{ContentFocus, archive, session};
@@ -56,11 +59,9 @@ pub(super) const COMMANDS: &[Action<App>] = &[
         .keys(&[
             Keys::at(
                 Stage::FilterAndLocationCommands,
-                &[PREVIEW.in_map(Map::Default)],
+                &[PREVIEW.in_map(Map::Default).ignoring(PREVIEW_IGNORED)],
             )
             .when(on_filtered_result),
-            Keys::at(Stage::DirectCommands, &[PREVIEW.in_map(Map::Tenxer)])
-                .when(in_tenxer_listing_for_preview),
             Keys::at(
                 Stage::ItemNavigation,
                 &[PREVIEW.in_map(Map::Default).ignoring(PREVIEW_IGNORED)],
@@ -77,11 +78,18 @@ pub(super) const COMMANDS: &[Action<App>] = &[
             &[Keys::at(Stage::PreviewPasswordEscape, &[ESCAPE_ANY_SHIFT])
                 .when(password_prompt_focused)],
         ),
-    Action::new("preview-open-archive", open_archive_in_columns).keys(&[Keys {
-        stage: Stage::PreviewNavigation,
-        reads: Reads::Press(opens_archive_key),
-        when: opens_archive_in_columns,
-    }]),
+    Action::new("preview-open-archive", open_archive_in_columns).keys(&[
+        Keys {
+            stage: Stage::PreviewNavigation,
+            reads: Reads::Press(opens_archive_key),
+            when: opens_archive_in_columns,
+        },
+        Keys {
+            stage: Stage::PreviewNavigation,
+            reads: Reads::Press(opens_archive_enter_key),
+            when: opens_archive_on_enter_in_columns,
+        },
+    ]),
     Action::new("preview-enter", enter_preview)
         .command(RIGHT)
         .keys(&[Keys::at(
@@ -96,6 +104,30 @@ pub(super) const COMMANDS: &[Action<App>] = &[
             &[LEFT.ignoring(Modifiers::empty())],
         )
         .when(in_preview_body_outside_find)]),
+    Action::new("preview-archive-first", archive_first)
+        .command(FIRST_ITEM)
+        .keys(&[Keys::at(
+            Stage::PreviewNavigation,
+            &[FIRST_ITEM.ignoring(Modifiers::empty())],
+        )
+        .when(super::in_archive_tree)]),
+    Action::new("preview-archive-last", archive_last)
+        .command(LAST_ITEM)
+        .keys(&[Keys::at(
+            Stage::PreviewNavigation,
+            &[LAST_ITEM.ignoring(Modifiers::empty())],
+        )
+        .when(super::in_archive_tree)]),
+    Action::new("preview-message-open-focus", focus_message_open).keys(&[Keys {
+        stage: Stage::PreviewNavigation,
+        reads: Reads::Press(focuses_message_open_key),
+        when: super::in_message_body,
+    }]),
+    Action::new("preview-message-open-trap", trap_message_open).keys(&[Keys {
+        stage: Stage::PreviewNavigation,
+        reads: Reads::Press(traps_message_open_key),
+        when: super::is_message_open_focused,
+    }]),
     Action::new("preview-divider", focus_divider).keys(&[Keys {
         stage: Stage::FocusNavigation,
         reads: Reads::Press(|press| press.is(DIVIDER_KEY)),
@@ -104,7 +136,7 @@ pub(super) const COMMANDS: &[Action<App>] = &[
 ];
 
 fn on_filtered_result(app: &App, at: &Situation) -> bool {
-    at.in_view() && filter::targets::preview_result(app).is_some()
+    !shell::preferences(app).tenxer_mode && at.in_view() && filter::targets::showing_results(app)
 }
 
 fn password_prompt_focused(app: &App, _: &Situation) -> bool {
@@ -112,7 +144,19 @@ fn password_prompt_focused(app: &App, _: &Situation) -> bool {
 }
 
 fn opens_archive_key(press: &KeyPress) -> bool {
-    press.is(RIGHT) || press.is(ENTER) || press.is(SPACE)
+    press.is(RIGHT) || press.is(SPACE)
+}
+
+fn opens_archive_enter_key(press: &KeyPress) -> bool {
+    press.is(ENTER)
+}
+
+fn focuses_message_open_key(press: &KeyPress) -> bool {
+    press.is(DOWN) || press.is(RIGHT)
+}
+
+fn traps_message_open_key(press: &KeyPress) -> bool {
+    press.is(UP) || press.is(DOWN) || press.is(RIGHT)
 }
 
 fn opens_archive_in_columns(app: &App, at: &Situation) -> bool {
@@ -124,6 +168,10 @@ fn opens_archive_in_columns(app: &App, at: &Situation) -> bool {
             .browser
             .focused_entry()
             .is_some_and(|entry| archive::is_previewable_archive(&entry))
+}
+
+fn opens_archive_on_enter_in_columns(app: &App, at: &Situation) -> bool {
+    !app.browser.is_chooser_mode() && opens_archive_in_columns(app, at)
 }
 
 fn in_preview_outside_find(app: &App, at: &Situation) -> bool {
@@ -164,10 +212,6 @@ fn in_preview_body_outside_find(app: &App, at: &Situation) -> bool {
     in_preview_outside_find(app, at)
         && !at.within("preview-grip")
         && app.preview.viewer.leaves_on_left()
-}
-
-fn in_tenxer_listing_for_preview(app: &App, at: &Situation) -> bool {
-    shell::preferences(app).tenxer_mode && at.in_view()
 }
 
 fn in_listing_for_preview(_: &App, at: &Situation) -> bool {
@@ -228,11 +272,21 @@ fn space_preview(app: &mut App, call: &Call<'_>, tx: &mut Tx) -> Outcome {
         .press
         .is_none_or(|press| press.is(PREVIEW.in_map(Map::Default)));
     shell::publish(app);
-    if let Some(target) = filter::targets::preview_result(app) {
-        return preview_or_enter_filtered(app, target, plain_space, tx);
+    if filter::targets::showing_results(app) {
+        return toggle_filtered_from_space(app, plain_space, tx);
     }
     toggle_focused_from_space(app, plain_space, tx);
     Outcome::Ran
+}
+
+fn toggle_filtered_from_space(app: &mut App, plain_space: bool, tx: &mut Tx) -> Outcome {
+    let Some(target) = filter::targets::focused_or_selected(app) else {
+        if app.preview.enabled {
+            session::close(app, tx);
+        }
+        return Outcome::Ran;
+    };
+    preview_or_enter_filtered(app, target, plain_space, tx)
 }
 
 fn toggle_focused_from_space(app: &mut App, plain_space: bool, tx: &mut Tx) {
@@ -390,6 +444,46 @@ fn leave_preview(app: &mut App, call: &Call<'_>, tx: &mut Tx) -> Outcome {
     Outcome::Ran
 }
 
+fn archive_first(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
+    let _ = super::select_archive_edge(app, false, tx);
+    Outcome::Ran
+}
+
+fn archive_last(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
+    let _ = super::select_archive_edge(app, true, tx);
+    Outcome::Ran
+}
+
+fn focus_message_open(app: &mut App, call: &Call<'_>, tx: &mut Tx) -> Outcome {
+    if let Some(press) = call.press
+        && is_plain_letter_with_type_to_search(app, press)
+    {
+        return Outcome::Declined;
+    }
+    if super::focus_message_open(app, tx) {
+        Outcome::Ran
+    } else {
+        Outcome::Declined
+    }
+}
+
+fn trap_message_open(app: &mut App, call: &Call<'_>, _: &mut Tx) -> Outcome {
+    if let Some(press) = call.press
+        && is_plain_letter_with_type_to_search(app, press)
+    {
+        return Outcome::Declined;
+    }
+    Outcome::Ran
+}
+
+pub(super) fn find_keys_for(tenxer: bool, text_focused: bool) -> fn(&KeyEvent) -> bool {
+    if tenxer && text_focused {
+        tenxer_find_key_in_text
+    } else {
+        find_keys_in(tenxer)
+    }
+}
+
 pub(super) fn find_keys_in(tenxer: bool) -> fn(&KeyEvent) -> bool {
     match tenxer {
         false => default_find_key,
@@ -398,9 +492,13 @@ pub(super) fn find_keys_in(tenxer: bool) -> fn(&KeyEvent) -> bool {
 }
 
 fn default_find_key(ev: &KeyEvent) -> bool {
-    ev.is_command('f') && !ev.mods.shift && !ev.mods.alt
+    crate::commands::read_pressed_logically(ev).is(FIND_IN_PREVIEW.in_map(Map::Default))
 }
 
 fn tenxer_find_key(ev: &KeyEvent) -> bool {
-    matches!(&ev.key, Key::Text(s) if s == "/") && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd
+    crate::commands::read_pressed_logically(ev).is(FIND_IN_PREVIEW.in_map(Map::Tenxer))
+}
+
+fn tenxer_find_key_in_text(ev: &KeyEvent) -> bool {
+    (ev.mods.ctrl || ev.mods.cmd || ev.mods.alt) && tenxer_find_key(ev)
 }

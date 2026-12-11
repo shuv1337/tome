@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::{borrow::Cow, cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
-use rune::{El, Mods, Tx, WheelEvent, col};
+use rune::{Align, El, Mods, Tx, WheelEvent, col};
 use strata_components::{
     collection::{
         element::{Activation, Collection, CollectionState, Describe, Intent, RowMarks},
@@ -15,8 +15,8 @@ use strata_components::{
         Direction, EntryId, EntrySource,
         dnd::{DropAction, DropOffer, Dropped},
     },
-    rename::{By, Initial, Polled},
-    scroll::AutoscrollSettings,
+    rename::{By, Polled},
+    scroll::{Autoscroll, AutoscrollSettings},
 };
 use strata_core::{
     i18n::tr,
@@ -24,17 +24,17 @@ use strata_core::{
 };
 use strata_desktop::settings::Preferences;
 
-use self::first_visit::FirstVisit;
+use self::{first_visit::FirstVisit, focus::NavigationFocus};
 use crate::{
     App,
     commands::{self, On},
     events::{self, Change},
     filter,
-    listing::{Column, Words},
+    listing::{Column, Load, Words},
     menus::{self, Request},
     pane::{Applied, Pane},
     pane_header, rename, shell,
-    slots::{At, Editing, Listener, Rows, Setup, Worn},
+    slots::{At, Editing, Listener, RenameStart, Rows, Setup, Worn},
     surface::{self, Surface},
     tenxer::highlight,
 };
@@ -53,6 +53,8 @@ pub(crate) struct Single {
     surface: Surface,
     /// Another folder shows, until its load ends or the user's input reaches the pane.
     first_visit: FirstVisit,
+    /// Whether an in-flight navigation may hand keyboard focus to the listing on arrival.
+    navigation_focus: NavigationFocus,
     /// Display scale at the last build, for drag preview icons.
     scale: Cell<f32>,
 }
@@ -109,8 +111,9 @@ impl Single {
             words: Words::translated(),
             described,
             entries: tr("Files"),
-            surface: Surface::translated(),
+            surface: Surface::translated(surface::Page::Pane),
             first_visit: FirstVisit::default(),
+            navigation_focus: NavigationFocus::default(),
             scale: Cell::new(1.0),
         }
     }
@@ -126,6 +129,10 @@ impl Single {
     pub(crate) fn in_band(&self) -> bool {
         self.pane.collection().selection.in_band()
     }
+
+    pub(crate) fn ended_band(&self) -> bool {
+        self.pane.collection().selection.ended_band()
+    }
 }
 
 pub(crate) fn sync_worn<V: SinglePane>(app: &mut App) {
@@ -137,9 +144,14 @@ pub(crate) fn sync_worn<V: SinglePane>(app: &mut App) {
 pub(crate) trait SinglePane: 'static {
     const KEY: &'static str;
 
+    /// Horizontal text alignment inside the inline rename editor for a pane `viewport_w` points wide.
+    fn rename_align(app: &App, viewport_w: f32) -> Align;
+
     fn single(app: &App) -> &Single;
 
     fn single_mut(app: &mut App) -> &mut Single;
+
+    fn autoscroll(app: &App) -> &Autoscroll;
 
     fn fills_mut(app: &mut App) -> &mut crate::fills::Fills;
 
@@ -150,6 +162,9 @@ pub(crate) trait SinglePane: 'static {
     fn clicks(settings: &Preferences) -> ClickModes;
 
     fn layout_key(app: &App) -> u64;
+
+    /// The view-shaped loading skeleton shown once a read outlasts [`surface::GRACE`].
+    fn loading_skeleton(app: &App, label: &str) -> El;
 }
 
 fn pane<V: SinglePane>(app: &App) -> &Pane {
@@ -164,24 +179,68 @@ pub(crate) fn title<V: SinglePane>(app: &App) -> String {
         .to_owned()
 }
 
-fn status<V: SinglePane>(app: &App) -> Option<(Cow<'_, str>, bool)> {
+fn in_place_filtered<V: SinglePane>(app: &App) -> bool {
+    pane::<V>(app)
+        .depth()
+        .is_some_and(|depth| filter::shows_in_place(app, depth))
+}
+
+fn surface_status<V: SinglePane>(app: &App) -> Option<surface::Status<'_>> {
     let single = V::single(app);
-    single.surface.status(0, single.pane.listing()?)
+    let listing = single.pane.listing()?;
+    if listing.is_empty()
+        && !listing.is_loading()
+        && single
+            .pane
+            .depth()
+            .is_none_or(|depth| surface::failed(listing, depth).is_none())
+        && crate::motion::defers_empty_state(app, single.pane.depth())
+    {
+        return None;
+    }
+    single.surface.status(0, listing)
 }
 
 fn described<V: SinglePane>(app: &App) -> String {
-    match status::<V>(app) {
-        Some((status, _)) => status.into_owned(),
+    if in_place_filtered::<V>(app)
+        && let Some(said) = filter::status(app)
+    {
+        return said;
+    }
+    match surface_status::<V>(app) {
+        Some(status) => status.description().into_owned(),
         None => V::single(app).entries.clone(),
     }
 }
 
 fn shown_status<V: SinglePane>(app: &App) -> Option<El> {
-    let (said, _) = status::<V>(app).filter(|(_, shown)| *shown)?;
-    let single = V::single(app);
-    let (listing, depth) = (single.pane.listing()?, single.pane.depth()?);
-    let failed = surface::failed(listing, depth);
-    Some(surface::drawn(app, &single.surface, &said, failed))
+    if in_place_filtered::<V>(app)
+        && let Some(el) = filter::pane::status(app)
+    {
+        return Some(el);
+    }
+    match surface_status::<V>(app)? {
+        surface::Status::Pending => None,
+        surface::Status::Loading(label) => Some(V::loading_skeleton(app, label)),
+        surface::Status::Empty(said) => {
+            Some(surface::drawn(app, &V::single(app).surface, said, None))
+        }
+        surface::Status::Failed(said) => {
+            let single = V::single(app);
+            let depth = single.pane.depth()?;
+            Some(surface::drawn(app, &single.surface, &said, Some(depth)))
+        }
+    }
+}
+
+/// GTK's status page replaced the whole table, its headings included.
+fn status_page_shown<V: SinglePane>(app: &App) -> bool {
+    let filtered = in_place_filtered::<V>(app) && filter::pane::status(app).is_some();
+    !filtered
+        && matches!(
+            surface_status::<V>(app),
+            Some(surface::Status::Empty(_) | surface::Status::Failed(_))
+        )
 }
 
 fn source<V: SinglePane>(app: &App) -> (&dyn EntrySource, &CollectionState) {
@@ -235,6 +294,7 @@ pub(crate) fn collection<V: SinglePane>(app: &App) -> Collection<App> {
     )
     .name(title::<V>(app))
     .description(described::<V>(app))
+    .announce(|_: &App, a| crate::footer::selection_announcement(a))
     .settings(live_keys(app, single))
     .settings(live_pointer::<V>(app))
     .settings(autoscroll_settings(app))
@@ -260,6 +320,7 @@ pub(crate) fn collection<V: SinglePane>(app: &App) -> Collection<App> {
     .drop_action(drop_action::<V>)
     .marks(listing_marks::<V>)
     .empty(shown_status::<V>)
+    .empty_covers_header(status_page_shown::<V>(app))
     .on_press(|app: &mut App, _, _| {
         interrupted::<V>(app);
         crate::chooser::clicked_entry_in_chooser(app);
@@ -269,15 +330,16 @@ pub(crate) fn collection<V: SinglePane>(app: &App) -> Collection<App> {
     .on_cursor(|app: &mut App, _, tx| moved(app, tx))
     .on_selection(moved);
     // The editor answers in this view only while its edit names it.
+    let align = V::rename_align(app, pane::<V>(app).collection().viewport().w);
     collection.rename(
         |app: &App| app.rename.state.renaming_in(V::KEY),
-        rename::editor(app).slot(),
+        rename::editor(app).align(align).slot(),
     )
 }
 
 pub(crate) fn results<V: SinglePane>(app: &App) -> Collection<App> {
     let single = V::single(app);
-    commands::in_view(Collection::new(
+    let collection = commands::in_view(Collection::new(
         V::KEY,
         |app: &App| {
             let hits = &app.filter.pane;
@@ -288,6 +350,7 @@ pub(crate) fn results<V: SinglePane>(app: &App) -> Collection<App> {
         |app: &App| app.filter.pane.version(),
     ))
     .name(tr(filter::pane::SEARCH_RESULTS))
+    .announce(|_: &App, a| crate::footer::selection_announcement(a))
     .settings(live_keys(app, single))
     .settings(live_pointer::<V>(app).missing_anchor_stays(true))
     .settings(autoscroll_settings(app))
@@ -307,15 +370,20 @@ pub(crate) fn results<V: SinglePane>(app: &App) -> Collection<App> {
         },
     ))
     .on_drag_phase(|app: &mut App, d, key, tx| crate::dnd::drag_phase(app, d, key, tx))
-    .marks(result_marks)
+    .marks(|app: &App, id| crate::peek::with_marks(app, V::KEY, id, result_marks(app, id)))
     .empty(filter::pane::status)
     .on_intent(filter::pane::heard)
     .on_cursor(|app: &mut App, _, _| filter::picked(app))
-    .on_selection(|app: &mut App, _| filter::picked(app))
-    .rename(
+    .on_selection(|app: &mut App, _| filter::picked(app));
+    let align = V::rename_align(app, app.filter.pane.collection().viewport().w);
+    let collection = collection.rename(
         |app: &App| app.rename.state.renaming_in(V::KEY),
-        rename::editor(app).slot(),
-    )
+        rename::editor(app).align(align).slot(),
+    );
+    match filter::status(app) {
+        Some(said) => collection.description(said),
+        None => collection,
+    }
 }
 
 pub(crate) fn group<V: SinglePane>(app: &App, component: El, actions: Option<El>) -> El {
@@ -333,8 +401,32 @@ pub(crate) fn group<V: SinglePane>(app: &App, component: El, actions: Option<El>
         let filter_band = filter::pane::band(app)
             .map(|band| col().w_full().fill(app.look.kit.c.bg_base).child(band));
         group = group
-            .child(pane_header::bar(app, V::KEY, &title, actions))
+            .child(pane_header::bar(
+                app,
+                pane_header::PaneHeaderSpec {
+                    view: V::KEY,
+                    title: &title,
+                    truncated: pane::<V>(app).listing().is_some_and(Column::is_truncated),
+                    own: actions,
+                },
+            ))
             .children(filter_band);
+    }
+    if let Some(partial) = filter::pane_partial_notice(app) {
+        group = group.child(col().w_full().fill(app.look.kit.c.bg_base).child(partial));
+    }
+    if let Some(notices) = pane::<V>(app).listing().and_then(|listing| {
+        surface::notices(
+            &app.look,
+            &V::single(app).surface,
+            surface::NoticeSlot {
+                scope: V::KEY,
+                listing,
+                administrator: true,
+            },
+        )
+    }) {
+        group = group.child(col().w_full().fill(app.look.kit.c.bg_base).child(notices));
     }
     // What is left under the header: the component fills its parent's height.
     group.child(body::<V>(app).child(component))
@@ -402,6 +494,14 @@ pub(crate) fn listen<V: SinglePane>(setup: &Setup<'_>) -> Option<Listener<App>> 
     let ids = setup.ids.clone();
     Some(Box::new(move |event, browser, heard| {
         match event {
+            strata_fs::app::BrowserEvent::NavigationStarting { history } => {
+                let history = *history;
+                heard.then(move |app: &mut App, tx: &mut Tx| {
+                    let stopped = V::autoscroll(app).stop_now(tx);
+                    focus::leave::<V>(app, history, tx);
+                    stopped
+                });
+            }
             strata_fs::app::BrowserEvent::FolderCountsInvalidated => {
                 heard.then(|app: &mut App, _: &mut Tx| {
                     V::fills_mut(app).invalidate();
@@ -430,20 +530,56 @@ pub(crate) fn listen<V: SinglePane>(setup: &Setup<'_>) -> Option<Listener<App>> 
 
 /// Applies one change the listener read, or a rebuild's.
 pub(crate) fn apply<V: SinglePane>(app: &mut App, change: Change, tx: &mut Tx) -> bool {
+    let shows_hits = app.filter.pane.shows();
     let layout = V::layout_key(app);
     let memory = shell::restore_memory(app).clone();
+    let transient = matches!(
+        change,
+        Change::Reset
+            | Change::Truncated {
+                replacing: true,
+                ..
+            }
+    );
+    let navigates = matches!(
+        change,
+        Change::Reset | Change::Truncated { .. } | Change::Added(_)
+    );
     let single = V::single_mut(app);
+    if shows_hits && !navigates {
+        single.pane.cancel_restore();
+        if matches!(change, Change::Reloading { .. }) {
+            return true;
+        }
+    }
     single.pane.set_layout_key(layout);
     single.pane.share_memory(&memory);
-    let applied = single.pane.apply(change, tx);
+    let mut hidden = Tx::default();
+    let apply_tx = if shows_hits && !navigates {
+        &mut hidden
+    } else {
+        &mut *tx
+    };
+    let applied = single.pane.apply(change, apply_tx);
     let relocated = single.pane.take_relocated_thumbnails();
     // A folder back at its remembered position arms no first visit.
     single.first_visit.follow(applied, &single.pane);
+    let listing_gone = matches!(applied, Applied::Entered | Applied::Returned)
+        || single
+            .pane
+            .listing()
+            .is_none_or(|listing| matches!(listing.load(), Load::Failed(_)) || listing.is_empty());
+    let arrived = !transient
+        && single.pane.depth().is_some()
+        && matches!(applied, Applied::Entered | Applied::Returned);
     for (from, to) in relocated {
         app.window.thumbnails_mut().relocate(from, to);
     }
-    if matches!(applied, Applied::Entered | Applied::Returned) {
-        tx.focus(V::KEY, false);
+    if listing_gone {
+        V::autoscroll(app).stop_now(tx);
+    }
+    if arrived {
+        focus::arrive::<V>(app, tx);
     }
     true
 }
@@ -530,10 +666,11 @@ fn heard<V: SinglePane>(app: &mut App, intent: Intent, tx: &mut Tx) {
         }
         Intent::OpenInNew { id, window } => open_in_new::<V>(app, (depth, id), window, tx),
         Intent::Reveal { id } => reveal::<V>(app, (depth, id), tx),
+        Intent::Edge(Direction::Up) if !filter::edge_up(app, depth, tx) => {
+            pane_header::focus_from_listing(app, V::KEY, tx);
+        }
         Intent::Edge(Direction::Left) => {
-            if !shell::preferences(app).tenxer_mode {
-                shell::leave_view_at_start(app, tx);
-            }
+            shell::leave_view_at_start(app, tx);
         }
         Intent::Other(other) if other.downcast_ref::<NothingToSelect>().is_some() => {
             crate::tenxer::flash_nothing_to_select(app, tx);
@@ -548,7 +685,6 @@ fn heard<V: SinglePane>(app: &mut App, intent: Intent, tx: &mut Tx) {
                 .collect();
             crate::dnd::begin_entries(app, entries, V::single(app).scale(), tx);
         }
-        // The pane header an edge moves to is another package's part.
         _ => {}
     }
     shell::settle(app, tx);
@@ -625,25 +761,33 @@ fn clicked<V: SinglePane>(app: &App, depth: usize, id: EntryId) {
 pub(crate) fn moved(app: &mut App, tx: &mut Tx) {
     // The user's own move: the cursor is no first visit's any more.
     shell::restore_memory(app).set_visit_cursor(None);
+    if filter::shows_in_place_pane(app) {
+        filter::picked(app);
+    }
     shell::settle(app, tx);
 }
 
 pub(crate) fn listing_marks<V: SinglePane>(app: &App, id: EntryId) -> RowMarks {
-    let marks = crate::dnd::with_marks(app, id, crate::clipboard::marks(app, id));
-    let marks = if highlight::has_find(app) {
-        let row = pane::<V>(app)
-            .listing()
-            .and_then(|column| column.row_of(id));
-        highlight::listing_marks(app, row.map(crate::listing::Row::name), marks)
+    let marks = match pane::<V>(app).depth() {
+        Some(depth) => filter::marks(app, depth, id),
+        None => RowMarks::default(),
+    };
+    let marks = crate::dnd::with_marks(app, id, crate::clipboard::with_marks(app, id, marks));
+    let marks = if let Some(column) = pane::<V>(app).listing()
+        && (highlight::has_find(app) || column.has_filter())
+    {
+        highlight::listing_marks(app, column.displayed_name_of(id), column.filter(), marks)
     } else {
         marks
     };
-    crate::peek::with_marks(app, V::KEY, id, marks)
+    let marks = crate::peek::with_marks(app, V::KEY, id, marks);
+    crate::motion::with_marks(app, id, marks)
 }
 
 pub(crate) fn result_marks(app: &App, id: EntryId) -> RowMarks {
     let marks = highlight::hit_marks(app, id, filter::pane::marks(app, id));
-    crate::dnd::with_marks(app, id, crate::clipboard::with_marks(app, id, marks))
+    let marks = crate::dnd::with_marks(app, id, crate::clipboard::with_marks(app, id, marks));
+    crate::motion::with_marks(app, id, marks)
 }
 
 /// What the context menu and the rename editor ask of the view's rows.
@@ -651,8 +795,8 @@ pub(crate) const fn rows<V: SinglePane>() -> Rows<App> {
     Rows {
         position: |app, (depth, id)| pane::<V>(app).position(depth, id),
         neighbour: |app, (depth, id), step| pane::<V>(app).neighbour(depth, id, step),
-        activate: |app, (depth, id)| match filter::targets::at(app, depth, id) {
-            Some(_) => filter::open_hit(app, depth, id),
+        activate: |app, (depth, id), tx| match filter::targets::at(app, depth, id) {
+            Some(_) => filter::open_hit(app, depth, id, tx),
             None => {
                 if let Some(position) = pane::<V>(app).position(depth, id) {
                     app.browser.activate_in_place(depth, position);
@@ -661,9 +805,21 @@ pub(crate) const fn rows<V: SinglePane>() -> Rows<App> {
         },
         select_only: |app, (depth, id), tx| match filter::targets::at(app, depth, id) {
             Some(_) => filter::pane::select_only::<V>(app, id, tx),
-            None => V::single_mut(app).pane.select_only(depth, id),
+            None => {
+                V::single_mut(app).pane.select_only(depth, id);
+                if filter::shows_in_place(app, depth) {
+                    filter::picked(app);
+                }
+            }
         },
-        select_all: |app, depth| app.browser.select_all(depth),
+        select_all: |app, depth| {
+            if app.filter.pane.shows() {
+                app.filter.pane.select_all();
+            } else {
+                V::single_mut(app).pane.select_all(depth);
+                publish::<V>(app);
+            }
+        },
         reveal: reveal_row::<V>,
     }
 }
@@ -692,7 +848,12 @@ pub(crate) const fn editing<V: SinglePane>() -> Editing<App> {
     }
 }
 
-fn begin_rename<V: SinglePane>(app: &mut App, (depth, id): At, tx: &mut Tx) -> Option<Polled> {
+fn begin_rename<V: SinglePane>(
+    app: &mut App,
+    start: RenameStart<'_>,
+    tx: &mut Tx,
+) -> Option<Polled> {
+    let (depth, id) = start.at;
     // A filter's result renames in the results, which the listing under them does not draw.
     if app.filter.pane.shows() {
         let hits = &app.filter.pane;
@@ -701,7 +862,7 @@ fn begin_rename<V: SinglePane>(app: &mut App, (depth, id): At, tx: &mut Tx) -> O
         let polled = app
             .rename
             .state
-            .begin(V::KEY, id, entry.name, entry.kind, Initial::Stem);
+            .begin(V::KEY, id, start.name, entry.kind, start.initial);
         hits.reveal_index(V::KEY, index, tx);
         return Some(polled);
     }
@@ -712,7 +873,7 @@ fn begin_rename<V: SinglePane>(app: &mut App, (depth, id): At, tx: &mut Tx) -> O
     let entry = listing.entry(index);
     let polled = rename
         .state
-        .begin(V::KEY, id, entry.name, entry.kind, Initial::Stem);
+        .begin(V::KEY, id, start.name, entry.kind, start.initial);
     pane.collection().reveal(V::KEY, listing, index, tx);
     Some(polled)
 }
@@ -765,6 +926,7 @@ pub(crate) fn presented<V: SinglePane>(app: &App) -> crate::handover::Presented<
 }
 
 mod first_visit;
+mod focus;
 
 #[cfg(test)]
 mod tests;

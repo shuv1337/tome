@@ -18,6 +18,7 @@ mod order;
 mod probes;
 mod release;
 mod unlock;
+pub(crate) mod unlock_argument;
 
 #[cfg(test)]
 mod tests;
@@ -54,7 +55,11 @@ pub(super) struct DeviceMenuInfo {
     pub(super) lock: Option<LockState>,
     pub(super) release: Option<MediaRelease>,
     pub(super) can_mount: bool,
+    pub(super) can_format: bool,
+    pub(super) can_label: bool,
+    pub(super) has_properties: bool,
     pub(super) network: bool,
+    pub(super) can_disconnect: bool,
     pub(super) pending: bool,
 }
 
@@ -74,6 +79,47 @@ pub(super) fn release_action(
     }
 }
 
+#[cfg(test)]
+type TestListing = Rc<dyn Fn(bool) -> Vec<Vec<Seen>>>;
+
+thread_local! {
+    /// Monotonic counter bumped whenever global device state (`VolumeMonitor`, async probe caches,
+    /// or cross-tab release/unlock updates) changes so parked tabs refresh lazily on activation.
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static TEST_LISTING: std::cell::RefCell<Option<TestListing>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn bump_generation() {
+    GENERATION.with(|generation| {
+        generation.set(generation.get().wrapping_add(1));
+    });
+}
+
+fn current_generation() -> u64 {
+    GENERATION.with(Cell::get)
+}
+
+fn read_listing(local_only: bool) -> Option<Vec<Vec<Seen>>> {
+    if cfg!(test) {
+        test_listing(local_only)
+    } else {
+        Some(listing::read(local_only))
+    }
+}
+
+#[cfg(test)]
+fn test_listing(local_only: bool) -> Option<Vec<Vec<Seen>>> {
+    let reader = TEST_LISTING.with(|slot| slot.borrow().clone());
+    reader.map(|read| read(local_only))
+}
+
+#[cfg(not(test))]
+fn test_listing(_local_only: bool) -> Option<Vec<Vec<Seen>>> {
+    None
+}
+
 /// What DEVICES shows, and what runs on its devices.
 #[derive(Default)]
 pub(super) struct Devices {
@@ -83,6 +129,8 @@ pub(super) struct Devices {
     shown: Vec<Device>,
     /// The mounted rows, with where each opens.
     rows: Vec<places::Row>,
+    /// The global device-state generation last read into `seen`.
+    generation: Option<u64>,
     watch: Option<Watch>,
     sidebar_watch: Option<release::SidebarWatch>,
 }
@@ -108,22 +156,31 @@ impl Devices {
             lock: seen.lock,
             release: seen.release,
             can_mount: seen.can_mount,
+            can_format: seen.can_format,
+            can_label: seen.has_properties && seen.label_id.is_some(),
+            has_properties: seen.has_properties,
             network: seen.network,
+            can_disconnect: seen.can_disconnect,
             pending: release::is_pending(&seen.ids),
         })
     }
 
     pub(super) fn dress(&mut self, labels: &Labels) {
         let mut live_ids = Vec::new();
-        let mut shown: Vec<Device> = self
-            .seen
-            .iter()
-            .flatten()
-            .map(|seen| {
+        let mut shown = Vec::new();
+        let mut has_live_group = false;
+        for group in &self.seen {
+            if group.is_empty() {
+                continue;
+            }
+            for (index, seen) in group.iter().enumerate() {
                 live_ids.push(seen.ids.clone());
-                device(seen, labels, release::is_pending(&seen.ids))
-            })
-            .collect();
+                let row = device(seen, labels, release::is_pending(&seen.ids))
+                    .divider_before(has_live_group && index == 0);
+                shown.push(row);
+            }
+            has_live_group = true;
+        }
         shown.extend(
             unmatched_pending(&live_ids)
                 .into_iter()
@@ -171,13 +228,9 @@ fn device(seen: &Seen, labels: &Labels, releasing: bool) -> Device {
 pub(super) fn display_name(label_id: Option<&str>, name: &str, labels: &Labels) -> String {
     label_id
         .and_then(|id| labels.get(id))
-        .filter(|label| is_shown_label(label))
+        .filter(|label| crate::device_labels::is_shown_label(label))
         .cloned()
         .unwrap_or_else(|| name.to_owned())
-}
-
-fn is_shown_label(label: &str) -> bool {
-    !label.trim().is_empty() && label.chars().count() <= 255 && !label.chars().any(char::is_control)
 }
 
 fn place_row(seen: &Seen) -> Option<places::Row> {
@@ -185,7 +238,7 @@ fn place_row(seen: &Seen) -> Option<places::Row> {
         Source::Volume(_) | Source::PasswordDrive(_) => Navigation::Direct,
         Source::Mount(_) => Navigation::Validate,
         #[cfg(test)]
-        Source::Synthetic => Navigation::Direct,
+        Source::Synthetic | Source::SyntheticObserved { .. } => Navigation::Direct,
     };
     Some(places::Row {
         item: ItemId::Device(seen.id.clone()),
@@ -194,30 +247,41 @@ fn place_row(seen: &Seen) -> Option<places::Row> {
     })
 }
 
-pub(super) fn start(app: &mut App) {
+pub(super) fn start(app: &mut App, tx: Option<&mut Tx>) {
     app.sidebar.devices.sidebar_watch = Some(release::register_sidebar(app));
     if !cfg!(test) {
         app.sidebar.devices.watch = Some(Watch::new(&app.sidebar.later));
     }
-    refresh(app);
+    refresh(app, tx);
 }
 
-/// Reads the monitor again. None in this crate's tests: they never list the machine's drives.
-pub(super) fn refresh(app: &mut App) {
-    let local_only = places::Environment::current()
-        .local_only(app.browser.is_chooser_mode())
-        .local_only;
-    if !cfg!(test) {
-        app.sidebar.devices.seen = listing::read(local_only);
+/// Reads the monitor again. In tests, uses an installed synthetic listing source if present and
+/// otherwise keeps seeded rows so tests never list the machine's drives.
+pub(super) fn refresh(app: &mut App, tx: Option<&mut Tx>) {
+    let generation = current_generation();
+    let local_only = app.browser.is_chooser_mode();
+    if let Some(seen) = read_listing(local_only) {
+        app.sidebar.devices.seen = seen;
     }
-    redress(app);
+    app.sidebar.devices.generation = Some(generation);
+    redress(app, tx);
 }
 
-/// Draws the rows again, and marks the active location's row again.
-pub(super) fn redress(app: &mut App) {
+/// Refreshes device rows when global device state changed while this tab was parked.
+pub(super) fn refresh_if_stale(app: &mut App, tx: Option<&mut Tx>) -> bool {
+    if app.sidebar.devices.generation == Some(current_generation()) {
+        return false;
+    }
+    refresh(app, tx);
+    true
+}
+
+/// Draws the rows again, marks the active location's row, and keeps any open device menu in sync.
+pub(super) fn redress(app: &mut App, tx: Option<&mut Tx>) {
     let labels = shell::preferences(app).device_labels.clone();
     app.sidebar.devices.dress(&labels);
     app.sidebar.follow(&app.browser);
+    super::menu::devices_changed(app, tx);
 }
 
 struct Watch {
@@ -231,6 +295,7 @@ impl Watch {
         let later = later.downgrade();
         let queued = Rc::new(Cell::new(false));
         let heard: Rc<dyn Fn()> = Rc::new(move || {
+            bump_generation();
             if queued.replace(true) {
                 return;
             }
@@ -238,9 +303,9 @@ impl Watch {
                 return;
             };
             let queued = Rc::clone(&queued);
-            later.then(move |app: &mut App, _: &mut Tx| {
+            later.then(move |app: &mut App, tx: &mut Tx| {
                 queued.set(false);
-                refresh(app);
+                refresh(app, Some(tx));
                 true
             });
         });
@@ -308,6 +373,8 @@ pub(super) fn mount(app: &mut App, id: &str) {
         Source::Mount(_) => {}
         #[cfg(test)]
         Source::Synthetic => {}
+        #[cfg(test)]
+        Source::SyntheticObserved { tag, events } => events.borrow_mut().push((tag, "mount")),
     }
 }
 
@@ -336,6 +403,8 @@ pub(super) fn lock(app: &mut App, id: &str) {
         Source::PasswordDrive(_) => {}
         #[cfg(test)]
         Source::Synthetic => {}
+        #[cfg(test)]
+        Source::SyntheticObserved { tag, events } => events.borrow_mut().push((tag, "lock")),
     }
 }
 
@@ -353,6 +422,8 @@ pub(super) fn release(app: &mut App, id: &str, tx: &mut Tx) {
         Source::Mount(mount) => release_mount(app, mount, &seen, tx),
         #[cfg(test)]
         Source::Synthetic => {}
+        #[cfg(test)]
+        Source::SyntheticObserved { tag, events } => events.borrow_mut().push((tag, "release")),
     }
 }
 
@@ -437,26 +508,121 @@ async fn release_mount_media(
     }
 }
 
+/// Opens Drive Properties for a non-network device row.
+pub(super) fn open_properties(app: &mut App, id: &str, tx: &mut Tx) {
+    let Some(seen) = app.sidebar.devices.find(id).cloned() else {
+        return;
+    };
+    if !seen.has_properties {
+        return;
+    }
+    let Some(target) = drive_target_for(&seen) else {
+        return;
+    };
+    let release_action = seen.release.map(|action| {
+        let id = id.to_owned();
+        let label = match action {
+            MediaRelease::EjectVolume | MediaRelease::EjectMount => "Eject",
+            MediaRelease::UnmountMount => "Unmount",
+        };
+        crate::drive_dialogs::PropertiesRelease {
+            label,
+            run: Rc::new(move |app, tx| release(app, &id, tx)),
+        }
+    });
+    crate::drive_dialogs::open_properties(app, target, release_action, tx);
+}
+
+/// Opens the Set label… dialog for a device row with a label identity.
+pub(super) fn open_set_label(app: &mut App, id: &str, tx: &mut Tx) {
+    let Some(seen) = app.sidebar.devices.find(id).cloned() else {
+        return;
+    };
+    if !seen.has_properties || seen.label_id.is_none() {
+        return;
+    }
+    let Some(target) = drive_target_for(&seen) else {
+        return;
+    };
+    crate::drive_dialogs::open_set_label(app, target, tx);
+}
+
+/// Opens Format Drive for an eligible removable volume row.
+pub(super) fn open_format(app: &mut App, id: &str, tx: &mut Tx) {
+    let Some(seen) = app.sidebar.devices.find(id).cloned() else {
+        return;
+    };
+    if !seen.can_format {
+        return;
+    }
+    let Some(target) = drive_target_for(&seen) else {
+        return;
+    };
+    crate::drive_dialogs::open_format(app, target, tx);
+}
+
+fn drive_target_for(seen: &Seen) -> Option<crate::drive_dialogs::DriveTarget> {
+    use crate::drive_dialogs::DriveTarget;
+    match &seen.source {
+        Source::Volume(volume) => Some(DriveTarget::from_volume(volume, seen.label_id.clone())),
+        Source::Mount(mount) => Some(DriveTarget::from_mount(mount, seen.label_id.clone())),
+        Source::PasswordDrive(_) => None,
+        #[cfg(test)]
+        Source::Synthetic | Source::SyntheticObserved { .. } => {
+            let mount_root = seen
+                .root
+                .as_ref()
+                .map(strata_fs::adapters::gio_file_for_location);
+            Some(DriveTarget {
+                name: seen.name.clone(),
+                label_id: seen.label_id.clone(),
+                block_device: seen
+                    .ids
+                    .unix_device
+                    .as_deref()
+                    .map(std::path::PathBuf::from),
+                mount_root,
+                eligible_format: seen.can_format,
+                volume: None,
+            })
+        }
+    }
+}
+
 /// Disconnects a network share from its context menu (`device_release::disconnect_share`).
 pub(super) fn disconnect(app: &mut App, id: &str, tx: &mut Tx) {
     let Some(seen) = app.sidebar.devices.find(id).cloned() else {
         return;
     };
-    if !seen.network {
+    if !seen.network || !seen.can_disconnect {
         return;
     }
-    let (Source::Mount(mount), Some(root)) = (seen.source, seen.root) else {
-        return;
-    };
-    release::disconnect_share(
-        app,
-        release::ShareDisconnect {
-            id: id.to_owned(),
-            mount,
-            root,
-        },
-        tx,
-    );
+    match seen.source {
+        Source::Mount(mount) => {
+            let Some(root) = seen.root else {
+                return;
+            };
+            if !mount.can_unmount() {
+                return;
+            }
+            release::disconnect_share(
+                app,
+                release::ShareDisconnect {
+                    id: id.to_owned(),
+                    mount,
+                    root,
+                },
+                tx,
+            );
+        }
+        Source::Volume(_) | Source::PasswordDrive(_) => {}
+        #[cfg(test)]
+        Source::Synthetic => {}
+        #[cfg(test)]
+        Source::SyntheticObserved { tag, events } => {
+            events.borrow_mut().push((tag, "disconnect"));
+        }
+    }
 }
 
 /// Whether a browser at `active` is on the device mounted at `root`.
@@ -465,7 +631,65 @@ pub(super) fn leaves(active: &Location, root: &Location) -> bool {
 }
 
 #[cfg(test)]
+struct TestListingGuard;
+
+#[cfg(test)]
+impl Drop for TestListingGuard {
+    fn drop(&mut self) {
+        TEST_LISTING.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn install_test_listing(read: impl Fn(bool) -> Vec<Vec<Seen>> + 'static) -> TestListingGuard {
+    TEST_LISTING.with(|slot| *slot.borrow_mut() = Some(Rc::new(read)));
+    TestListingGuard
+}
+
+#[cfg(test)]
 fn seed_for_test(app: &mut App, groups: Vec<Vec<Seen>>) {
     app.sidebar.devices.seen = groups;
-    redress(app);
+    redress(app, None);
+}
+
+#[cfg(test)]
+fn seed_for_test_tx(app: &mut App, groups: Vec<Vec<Seen>>, tx: &mut Tx) {
+    app.sidebar.devices.seen = groups;
+    refresh(app, Some(tx));
+}
+
+#[cfg(test)]
+pub(super) fn seed_menu_devices_for_test(app: &mut App, items: Vec<(&str, DeviceMenuInfo)>) {
+    let seen: Vec<Seen> = items
+        .into_iter()
+        .map(|(name, info)| Seen {
+            description: info
+                .root
+                .as_ref()
+                .map(Location::display_path)
+                .unwrap_or_else(|| format!("/dev/{}", info.id)),
+            ids: release::DeviceIds {
+                unix_device: Some(format!("/dev/{}", info.id)),
+                uuid: None,
+                mount_root: info
+                    .root
+                    .as_ref()
+                    .and_then(Location::native_path)
+                    .map(ToOwned::to_owned),
+            },
+            label_id: info.can_label.then(|| format!("volume:{}", info.id)),
+            id: info.id,
+            name: name.to_owned(),
+            root: info.root,
+            release: info.release,
+            lock: info.lock,
+            can_mount: info.can_mount,
+            can_format: info.can_format,
+            has_properties: info.has_properties,
+            network: info.network,
+            can_disconnect: info.can_disconnect,
+            source: Source::Synthetic,
+        })
+        .collect();
+    seed_for_test(app, vec![seen]);
 }

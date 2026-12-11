@@ -4,6 +4,7 @@ mod actions;
 mod measure;
 mod media;
 mod permissions;
+mod rows;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -12,27 +13,31 @@ use std::path::Path;
 
 use gio::prelude::*;
 use rune::Tx;
+use strata_components::{contract::EntryKind, dialog::EntryIcon};
 use strata_core::{
     i18n::{count, file_size, tr},
-    model::{ArchiveFormat, FileEntry, Location},
+    model::{FileEntry, Location},
     util::{DateDisplay, modified_date_for_seconds},
 };
-use strata_desktop::keys::{Modifiers, bindings::PROPERTIES};
+use strata_desktop::{
+    keys::{Modifiers, bindings::PROPERTIES},
+    settings::Preferences,
+};
 use strata_fs::{
     adapters::{
         CONTENT_TYPE_ATTRIBUTES, content_type_of, directory_summary::DirectorySummary,
         gio_file_for_location, info_is_hidden,
     },
-    services::refine_reported_content_type,
+    app::{Browser, BrowserEvent},
+    services::{LocationValidationError, refine_reported_content_type},
 };
-use strata_kit::icons::IconName;
 
 use crate::{
     App,
     clipboard::paths::is_trash_root,
     commands::{Action, Call, Holds, Keys, On, Outcome, Stage},
-    filter, menus,
-    slots::{Later, Part, Place, Setup},
+    filter, menus, shell,
+    slots::{Heard, Later, Listener, Part, Place, SavedGlyph, Setup, path_customization},
 };
 
 #[derive(Default)]
@@ -68,11 +73,12 @@ struct Single {
     is_directory: bool,
     name: String,
     subtitle: String,
-    icon: IconName,
+    header_icon: EntryIcon,
     size: String,
     spinning: bool,
     contains: Option<String>,
     warning: Option<String>,
+    modified_unix_seconds: Option<i64>,
     modified: String,
     opens_with: String,
     hidden: String,
@@ -101,6 +107,11 @@ struct Notice {
     generation: u64,
 }
 
+struct PendingReveal {
+    directory: Location,
+    generation: u64,
+}
+
 pub(crate) struct Properties {
     later: Later<App>,
     dialog: Option<Dialog>,
@@ -109,6 +120,7 @@ pub(crate) struct Properties {
     notice: Option<Notice>,
     notice_open: bool,
     notices: u64,
+    pending_reveal: Option<PendingReveal>,
     tasks: Tasks,
 }
 
@@ -124,15 +136,25 @@ impl Part for Properties {
             notice: None,
             notice_open: false,
             notices: 0,
+            pending_reveal: None,
             tasks: Tasks::default(),
         }
+    }
+
+    fn listen(_: &Setup<'_>) -> Option<Listener<App>> {
+        Some(Box::new(hear_reveal))
     }
 
     fn keyboard(app: &App) -> Option<Holds> {
         (app.properties.open || app.properties.notice_open).then_some(Holds::Modal { field: false })
     }
 
+    fn customized(app: &mut App) {
+        refresh_customization(app);
+    }
+
     fn tab_hidden(app: &mut App, _tx: &mut Tx) {
+        app.properties.pending_reveal = None;
         dismiss(app);
     }
 
@@ -219,6 +241,123 @@ fn show_focused(app: &mut App) -> Outcome {
     Outcome::Ran
 }
 
+/// Arms Properties to open once `directory` finishes loading in this tab.
+pub(crate) fn arm_pending_reveal(app: &mut App, directory: Location) {
+    let generation = app.browser.navigation_generation();
+    app.properties.pending_reveal = Some(PendingReveal {
+        directory,
+        generation,
+    });
+}
+
+/// Clears any pending `FileManager1::ShowItemProperties` reveal request for this tab.
+pub(crate) fn clear_pending_reveal(app: &mut App) {
+    app.properties.pending_reveal = None;
+}
+
+/// Opens Properties immediately for an in-place reveal whose item is already focused.
+pub(crate) fn show_in_place_reveal(app: &mut App, directory: &Location) {
+    if show_focused_reveal(app, directory) {
+        // Ensure a redraw runs even when invoked from `App::start` outside an update.
+        app.properties.later.then(|_, _| true);
+    }
+}
+
+fn show_focused_reveal(app: &mut App, directory: &Location) -> bool {
+    let Some((depth, _, entry)) = Browser::focused_item(&app.browser) else {
+        return false;
+    };
+    if app.browser.location_at(depth).as_ref() != Some(directory) {
+        return false;
+    }
+    show_entry(app, entry, Some(depth));
+    true
+}
+
+fn open_locations(browser: &Browser) -> Vec<Location> {
+    (0..)
+        .map_while(|depth| browser.location_at(depth))
+        .collect()
+}
+
+fn hear_reveal(event: &BrowserEvent, browser: &Browser, heard: &mut Heard<'_, App>) {
+    let generation = browser.navigation_generation();
+    match event {
+        BrowserEvent::LoadFinished { depth, .. } => {
+            if let Some(loaded) = browser.location_at(*depth) {
+                heard.then(move |app, _| complete_pending_reveal(app, &loaded, generation));
+            }
+        }
+        BrowserEvent::LoadFailed { depth, .. } => {
+            if let Some(failed) = browser.location_at(*depth) {
+                heard.then(move |app, _| {
+                    clear_pending_reveal_for(app, &failed, generation);
+                    false
+                });
+            }
+        }
+        BrowserEvent::Reset => {
+            let root = browser.location_at(0);
+            heard.then(move |app, _| {
+                if let Some(pending) = &app.properties.pending_reveal
+                    && generation >= pending.generation
+                    && root.as_ref() != Some(&pending.directory)
+                {
+                    app.properties.pending_reveal = None;
+                }
+                false
+            });
+        }
+        BrowserEvent::ColumnsTruncated { .. } => {
+            let open = open_locations(browser);
+            heard.then(move |app, _| {
+                if let Some(pending) = &app.properties.pending_reveal
+                    && generation >= pending.generation
+                    && !open.contains(&pending.directory)
+                {
+                    app.properties.pending_reveal = None;
+                }
+                false
+            });
+        }
+        BrowserEvent::LocationNavigationRejected { location, error }
+            if !matches!(
+                error,
+                LocationValidationError::NotMounted(_) | LocationValidationError::Mountable(_)
+            ) =>
+        {
+            let rejected = location.clone();
+            heard.then(move |app, _| {
+                clear_pending_reveal_for(app, &rejected, generation);
+                false
+            });
+        }
+        _ => {}
+    }
+}
+
+fn complete_pending_reveal(app: &mut App, loaded: &Location, generation: u64) -> bool {
+    let matches = app
+        .properties
+        .pending_reveal
+        .as_ref()
+        .is_some_and(|pending| generation >= pending.generation && &pending.directory == loaded);
+    if !matches {
+        return false;
+    }
+    app.properties.pending_reveal = None;
+    show_focused_reveal(app, loaded)
+}
+
+fn clear_pending_reveal_for(app: &mut App, location: &Location, generation: u64) {
+    if let Some(pending) = &app.properties.pending_reveal
+        && generation >= pending.generation
+        && &pending.directory == location
+    {
+        app.properties.pending_reveal = None;
+    }
+}
+
 /// The location whose Properties are open, for a test of who opens them.
 #[cfg(test)]
 pub(crate) fn shown_location(app: &App) -> Option<&Location> {
@@ -286,8 +425,16 @@ fn open_single(
         |entry| entry.display_name.clone(),
     );
     let initial_size = initial_size_text(entry.as_ref(), measuring);
-    let modified = initial_modified_text(entry.as_ref());
-    let icon = entry_icon(entry.as_ref());
+    let modified_unix_seconds = entry
+        .as_ref()
+        .and_then(|entry| crate::listing::known(&entry.modified_unix_seconds));
+    let modified = format_modified_text(modified_unix_seconds);
+    let header_icon = single_header_icon(
+        &location,
+        entry.as_ref(),
+        is_directory,
+        shell::preferences(app),
+    );
     let state = &mut app.properties;
     state.tasks.abort_all();
     state.notice_open = false;
@@ -306,11 +453,12 @@ fn open_single(
         rename_depth,
         is_directory,
         subtitle: tr(if is_directory { "Folder" } else { "File" }),
-        icon,
+        header_icon,
         size: initial_size,
         spinning: measuring,
         contains: measuring.then(|| measure::directory_counts_label(&DirectorySummary::default())),
         warning: None,
+        modified_unix_seconds,
         modified,
         opens_with: "—".to_owned(),
         hidden: tr(if name.starts_with('.') { "Yes" } else { "No" }),
@@ -341,25 +489,63 @@ fn initial_size_text(entry: Option<&FileEntry>, measuring: bool) -> String {
     }
 }
 
-fn initial_modified_text(entry: Option<&FileEntry>) -> String {
-    match entry.and_then(|entry| crate::listing::known(&entry.modified_unix_seconds)) {
+fn format_modified_text(seconds: Option<i64>) -> String {
+    match seconds {
         Some(seconds) => modified_date_for_seconds(seconds, DateDisplay::Full),
         None => "—".to_owned(),
     }
 }
 
-fn entry_icon(entry: Option<&FileEntry>) -> IconName {
-    let Some(entry) = entry else {
-        return IconName::Folder;
+/// Reformats the open Properties dialog's modified timestamp for the active date format.
+pub(crate) fn sync_date_format(app: &mut App) -> bool {
+    if !app.properties.open {
+        return false;
+    }
+    let Some(Dialog::Single(single)) = app.properties.dialog.as_mut() else {
+        return false;
     };
-    if entry.is_locked_folder() {
-        IconName::Lock
-    } else if entry.is_directory() {
-        IconName::Folder
-    } else if ArchiveFormat::for_entry(entry).is_some() {
-        IconName::Archive
+    let next = format_modified_text(single.modified_unix_seconds);
+    if single.modified == next {
+        return false;
+    }
+    single.modified = next;
+    true
+}
+
+fn single_header_icon(
+    location: &Location,
+    entry: Option<&FileEntry>,
+    is_directory: bool,
+    preferences: &Preferences,
+) -> EntryIcon {
+    let kind = if is_directory {
+        EntryKind::Folder
     } else {
-        IconName::File
+        EntryKind::File
+    };
+    let icon = entry.map_or(crate::entry_icon::FOLDER, crate::entry_icon::entry_icon);
+    let (color, glyph) = location
+        .native_path()
+        .map(|path| path_customization(preferences, path))
+        .unwrap_or((None, None));
+    EntryIcon::new(kind, icon)
+        .maybe_glyph(glyph.map(SavedGlyph::into_owned_glyph))
+        .maybe_color(color)
+}
+
+fn refresh_customization(app: &mut App) {
+    let Some(Dialog::Single(single)) = app.properties.dialog.as_ref() else {
+        return;
+    };
+    let (color, glyph) = single
+        .location
+        .native_path()
+        .map(|path| path_customization(shell::preferences(app), path))
+        .unwrap_or((None, None));
+    let glyph = glyph.map(SavedGlyph::into_owned_glyph);
+    if let Some(Dialog::Single(single)) = app.properties.dialog.as_mut() {
+        single.header_icon.color = color;
+        single.header_icon.glyph = glyph;
     }
 }
 
@@ -398,7 +584,9 @@ fn apply_info(app: &mut App, generation: u64, info: &gio::FileInfo) -> bool {
         single.size = file_size(info.size().max(0) as u64);
     }
     if let Some(time) = info.modification_date_time() {
-        single.modified = modified_date_for_seconds(time.to_unix(), DateDisplay::Full);
+        let seconds = time.to_unix();
+        single.modified_unix_seconds = Some(seconds);
+        single.modified = format_modified_text(Some(seconds));
     }
     single.hidden = tr(if info_is_hidden(info) { "Yes" } else { "No" });
     apply_content_type(single, info);

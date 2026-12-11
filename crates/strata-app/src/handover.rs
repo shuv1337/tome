@@ -54,7 +54,7 @@ pub(crate) fn kept_neighbour(
 }
 
 /// The browser marks no cursor and selects nothing.
-fn unplaced(marks: &Marks) -> bool {
+pub(crate) fn unplaced(marks: &Marks) -> bool {
     marks.cursor.is_none() && marks.selected.is_empty()
 }
 
@@ -67,9 +67,9 @@ impl Kept {
         self.0
     }
 
-    /// Starts keeping the cursor of `marks`, [`kept_neighbour`]'s, or nothing.
-    pub(crate) fn keep(&mut self, marks: Option<&Marks>) {
-        self.0 = marks.and_then(|marks| marks.cursor);
+    /// Starts keeping the cursor of `marks` ([`kept_neighbour`]'s).
+    pub(crate) fn keep(&mut self, marks: &Marks) {
+        self.0 = marks.cursor;
     }
 
     pub(crate) fn marks(&mut self, collection: &CollectionState, marks: &Marks) -> Option<Marks> {
@@ -195,8 +195,10 @@ fn give(shown: &Shown<'_>, browser: &Browser, held: &mut Held, handed: Handed) {
     );
     if handed == Handed::Choice {
         browser.commit_selection();
+        browser.set_selection(depth, &selected, cursor);
+    } else {
+        browser.restore_selection(depth, &selected, cursor);
     }
-    browser.set_selection(depth, &selected, cursor);
     match selection.anchor().and_then(position) {
         Some(anchor) => browser.set_selection_anchor(depth, anchor),
         None if handed == Handed::Choice => browser.clear_selection_anchor(depth),

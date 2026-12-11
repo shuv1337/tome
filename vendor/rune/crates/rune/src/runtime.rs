@@ -82,6 +82,7 @@ mod layout_seed;
 pub use layout_seed::LayoutSeed;
 mod motion;
 mod node_index;
+mod node_lists;
 use node_index::NodeIndex;
 mod paint;
 mod paint_probe;
@@ -121,9 +122,11 @@ pub(crate) use input::field_menu;
 pub use input::help_look::HelpLook;
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_imports))]
 pub(crate) use input::physical::Unhandled;
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use input::pointer_lock::LockEffect;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use input::pointer_lock::LockPolicy;
+pub(crate) use input::pointer_lock::RawPointerInput;
 pub(crate) use input::titlebar::WindowMenu;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use input::titlebar::WindowMenuTrigger;
@@ -152,7 +155,7 @@ use motion::props::*;
 use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
 use motion::tracks::{SCROLL_DECAY, mark_ancestors, scroll_offsets};
 
-pub(crate) use paint::blend::{apron_key, glyph, icon_inst, premul};
+pub(crate) use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
 use paint::{
     border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
     raster_check, shadow as shadow_paint, slots as paint_slots, state as paint_state,
@@ -177,7 +180,7 @@ use scroll::{
     offset as scroll_offset, requests, sticky, touch as scroll_touch, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,
 };
-use scroll::drawn::PixelHold;
+use scroll::drawn::{PixelHold, SnapEvent, SnapPhase};
 use scroll::mode::ScrollMode;
 
 #[cfg(test)]
@@ -197,14 +200,14 @@ pub(crate) use web::{a11y as web_a11y, export as web_export, page as web_page};
 pub(crate) use web::runtime as web_runtime;
 
 pub(crate) use anchor::anchor_position;
-use anchor::{anchor_ancestors, anchor_index, anchor_index_live, step_up};
+use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use elements::{ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
-pub(crate) use layout_read::{anchor_read_key, window_read_key};
+pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use turn::intersect;
 use turn::{Turn, compose_turn, open_turned_layer, screen_clip_of};
 pub(crate) use types::{AnimSource, Node};
@@ -216,11 +219,15 @@ pub(crate) use window_requests::HostState;
 #[cfg(test)]
 mod hidden_wake_tests;
 #[cfg(test)]
+mod observer_reports_tests;
+#[cfg(test)]
 mod poll_after_handlers_tests;
 #[cfg(test)]
 mod timer_wake_tests;
 #[cfg(test)]
 mod grid_tests;
+#[cfg(test)]
+mod grid_tracks_tests;
 #[cfg(test)]
 mod truncate_tests;
 #[cfg(test)]
@@ -243,6 +250,8 @@ mod elements_tests;
 mod data_tests;
 #[cfg(test)]
 mod any_handlers_tests;
+#[cfg(test)]
+mod key_capture_tests;
 #[cfg(test)]
 mod on_key_tests;
 #[cfg(test)]

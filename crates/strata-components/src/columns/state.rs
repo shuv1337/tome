@@ -7,7 +7,7 @@ use super::reveal::ColumnSpan;
 use super::sources::ColumnSources;
 use super::width::{self, Resize};
 use super::{drag_scroll::DragScroll, keys};
-use crate::collection::element::{CollectionState, viewport_path};
+use crate::collection::element::{CollectionState, DropOver, viewport_path};
 use crate::collection::keyboard::{KeyHandle, Keyboard};
 use crate::collection::marquee::Marquee;
 use crate::collection::pointer::PointerIntent;
@@ -92,6 +92,7 @@ pub struct ColumnState {
     pub(super) keys: KeyHandle,
     pub(super) pending: Pending,
     pub(super) peek_gate: std::rc::Rc<std::cell::Cell<super::pointer::PeekGate>>,
+    pub(super) folder_press: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// How a header press was classified on `Down`, for `on_header_click` on `Up`.
@@ -134,6 +135,7 @@ pub struct ColumnsState {
     pub(super) key: String,
     pub(super) columns: Vec<ColumnState>,
     pub(super) active: usize,
+    pub(super) focused: bool,
     pub(super) targeted: Option<usize>,
     pub(super) held: Option<usize>,
     serial: u64,
@@ -173,7 +175,26 @@ pub struct ColumnsState {
     pub(super) peek_seq: Option<(f64, Point)>,
     /// Classification of the held header press.
     pub(super) header_peek: Option<HeaderPeek>,
+    /// Whether a single-click folder press is armed and has not ended yet.
+    pub(super) folder_press: bool,
+    /// Whether motion is currently enabled (`look.animations && !cx.is_reduced_motion()`).
+    pub(super) motion: std::cell::Cell<bool>,
+    /// Active 420 ms parent-folder pulse triggered by clicking empty space in a child column.
+    pub(super) parent_pulse: std::cell::Cell<Option<ParentPulse>>,
+    pulse_gen: u64,
 }
+
+/// Active 420 ms pulse on column `serial`'s open parent row `entry`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ParentPulse {
+    pub(super) serial: u64,
+    pub(super) entry: EntryId,
+    pub(super) generation: u64,
+    pub(super) since: f64,
+}
+
+/// Duration of the parent-folder pulse on empty-space click (Strata's 420 ms `active-path-pulse`).
+pub(super) const PARENT_PULSE_SECS: f64 = 0.42;
 
 /// A recent reveal of the active column ([`ColumnsState::tick_reveal`]).
 #[derive(Clone, Copy, Debug)]
@@ -220,6 +241,7 @@ impl ColumnsState {
             key: key.into(),
             columns: Vec::new(),
             active: 0,
+            focused: false,
             targeted: None,
             held: None,
             serial: 0,
@@ -249,6 +271,10 @@ impl ColumnsState {
             strip_overflows: std::cell::Cell::new(false),
             peek_seq: None,
             header_peek: None,
+            folder_press: false,
+            motion: std::cell::Cell::new(true),
+            parent_pulse: std::cell::Cell::new(None),
+            pulse_gen: 0,
         }
     }
 
@@ -277,6 +303,13 @@ impl ColumnsState {
     /// The column that holds the keyboard cursor.
     pub fn active(&self) -> usize {
         self.active
+    }
+
+    /// Whether column `depth` is waiting for its first loaded row to take the cursor.
+    pub fn awaits_first(&self, depth: usize) -> bool {
+        self.columns
+            .get(depth)
+            .is_some_and(|c| matches!(c.pending, Pending::First))
     }
 
     /// The column whose header shows the actions.
@@ -320,9 +353,11 @@ impl ColumnsState {
         &self.autoscroll
     }
 
-    /// The column a held file drag would drop into, as of the last frame.
+    /// The column whose background a held file drag would drop into, as of the last frame.
     pub fn drop_column(&self) -> Option<usize> {
-        self.drag.pointer().and(self.drag.hovered())
+        let depth = self.drag.pointer().and(self.drag.hovered())?;
+        (self.columns.get(depth)?.collection.drop_over() == Some(DropOver::Background))
+            .then_some(depth)
     }
 
     /// Whether the pointer is on the edge of the last column (the one that meets the preview) or resizing it.
@@ -374,7 +409,9 @@ impl ColumnsState {
         let feed = ScrollFeed::new();
         let keys = KeyHandle::default();
         let peek_gate = std::rc::Rc::new(std::cell::Cell::new(super::pointer::PeekGate::Open));
+        let folder_press = std::rc::Rc::new(std::cell::Cell::new(false));
         let mut collection = CollectionState::new();
+        collection.set_focused(self.focused);
         collection.controllers.pointer = Some(Box::new(super::pointer::ColumnPointer::new(
             Box::new(AutoscrollPointer::new(
                 Some(Box::new(PointerIntent::new())),
@@ -383,6 +420,7 @@ impl ColumnsState {
                 feed.clone(),
             )),
             peek_gate.clone(),
+            folder_press.clone(),
         )));
         collection.controllers.keyboard = Some(Box::new(Keyboard::new(keys.clone())));
         collection.controllers.marquee = Some(Box::new(Marquee::new()));
@@ -406,6 +444,7 @@ impl ColumnsState {
             keys,
             pending: Pending::None,
             peek_gate,
+            folder_press,
         }
     }
 
@@ -474,9 +513,19 @@ impl ColumnsState {
         }
         self.drop_from(len);
         self.columns.truncate(len);
+        self.suppress_hover();
         let active = self.active.min(len - 1);
         self.set_active_quiet(active);
         self.reveal(look, tx);
+    }
+
+    /// Turns row hover (and entry hover tooltips) off across every open column until the pointer moves.
+    pub(super) fn suppress_hover(&mut self) -> bool {
+        let mut changed = false;
+        for c in &mut self.columns {
+            changed |= c.collection.suppress_hover();
+        }
+        changed
     }
 
     /// Reveals the active column in the strip: called when the preview drawer beside it opens, resumes.
@@ -508,6 +557,13 @@ impl ColumnsState {
         }
         if self.opened.is_some_and(|(d, _)| d + 1 >= len) {
             self.opened = None;
+        }
+        if self
+            .parent_pulse
+            .get()
+            .is_some_and(|p| self.depth_of(p.serial).is_none_or(|d| d + 1 >= len))
+        {
+            self.parent_pulse.set(None);
         }
     }
 
@@ -565,6 +621,7 @@ impl ColumnsState {
             return;
         }
         self.truncate(depth + 1, look, tx);
+        self.suppress_hover();
         self.set_active_quiet(depth);
         let key = keys::column(&self.key, self.columns[depth].serial);
         let source = sources.source(depth);
@@ -605,11 +662,46 @@ impl ColumnsState {
 
     // The active column.
 
+    /// Whether the column strip currently owns keyboard focus.
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Records whether the column strip currently owns keyboard focus, syncing every column.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        for c in &mut self.columns {
+            c.collection.set_focused(focused);
+        }
+        self.spare.set_focused(focused);
+    }
+
+    /// Marks column `depth` as holding an open context menu's selection (`None` clears all).
+    pub fn set_context_selection(&mut self, depth: Option<usize>) -> bool {
+        let mut changed = false;
+        for (i, c) in self.columns.iter_mut().enumerate() {
+            let on = depth == Some(i);
+            if c.collection.context_selection() != on {
+                c.collection.set_context_selection(on);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Makes column `depth` the one that holds the keyboard cursor, and reveals it.
     pub fn set_active(&mut self, depth: usize, look: &Look, tx: &mut Tx) {
         if depth < self.columns.len() {
             self.set_active_quiet(depth);
             self.reveal(look, tx);
+        }
+    }
+
+    /// Targets column `depth`'s header and reveals it without changing the active column.
+    pub fn target_column(&mut self, depth: usize, look: &Look, tx: &mut Tx) {
+        if depth < self.columns.len() {
+            self.targeted = Some(depth);
+            self.reveal_depth(depth, look, tx);
         }
     }
 
@@ -720,18 +812,31 @@ impl ColumnsState {
             .collect()
     }
 
+    /// Effective minimum drawn width: one scaled standard column, narrowed to `self.cap`
+    /// when the viewport itself is narrower than a standard column.
+    pub(super) fn drawn_floor(&self, scale: f32) -> f32 {
+        let standard = width::drawn(width::STANDARD, scale);
+        match self.cap {
+            Some(cap) => standard.min(cap),
+            None => standard,
+        }
+    }
+
     /// Column `depth`'s width as drawn now: its own, or a resize's live one.
     pub(super) fn drawn_width(&self, depth: usize, c: &ColumnState, scale: f32) -> f32 {
-        match &self.resize {
+        let standard = width::drawn(width::STANDARD, scale);
+        let floor = self.drawn_floor(scale);
+        let w = match &self.resize {
             Some(r) if r.depth == depth => width::drawn(r.live, scale),
             _ => {
                 let w = width::drawn(c.width, scale);
                 match c.limit {
-                    Some(limit) => w.min(limit.max(width::drawn(width::STANDARD, scale))),
+                    Some(limit) => w.min(limit.max(floor)),
                     None => w,
                 }
             }
-        }
+        };
+        if floor < standard { w.min(floor) } else { w }
     }
 
     /// Every open column at `base` points (an edge's release spreads its width), none narrowed.
@@ -750,6 +855,26 @@ impl ColumnsState {
         }
     }
 
+    /// Limits any open column wider than the current cap without changing its saved width.
+    pub fn narrow_to_cap(&mut self, look: &Look, tx: &mut Tx) -> bool {
+        let Some(cap) = self.cap else {
+            return false;
+        };
+        let scale = width::scale(look);
+        let target = cap.max(self.drawn_floor(scale));
+        let mut narrowed = false;
+        for c in &mut self.columns {
+            if width::drawn(c.width, scale).min(c.limit.unwrap_or(f32::INFINITY)) > target {
+                c.limit = Some(cap);
+                narrowed = true;
+            }
+        }
+        if narrowed {
+            tx.instant();
+        }
+        narrowed
+    }
+
     pub(super) fn tick_widths(&mut self, look: &Look, tx: &mut Tx) -> bool {
         let scale = width::scale(look);
         let mut changed = false;
@@ -766,25 +891,11 @@ impl ColumnsState {
         let Narrow::Armed(at, arrived) = self.narrow else {
             return changed;
         };
-        let Some(cap) = self.cap else {
-            return changed;
-        };
-        if !arrived && self.ticks < at + 2 {
+        if self.cap.is_none() || (!arrived && self.ticks < at + 2) {
             return changed;
         }
         self.narrow = Narrow::Idle;
-        let floor = width::drawn(width::STANDARD, scale);
-        let mut narrowed = false;
-        for c in &mut self.columns {
-            if width::drawn(c.width, scale).min(c.limit.unwrap_or(f32::INFINITY)) > cap.max(floor) {
-                c.limit = Some(cap);
-                narrowed = true;
-            }
-        }
-        if narrowed {
-            tx.instant();
-        }
-        changed | narrowed
+        changed | self.narrow_to_cap(look, tx)
     }
 
     pub(super) fn tick_reveal(&mut self, now: f64, look: &Look, tx: &mut Tx) {
@@ -822,13 +933,17 @@ impl ColumnsState {
     }
 
     pub(super) fn reveal(&mut self, look: &Look, tx: &mut Tx) {
+        self.reveal_depth(self.active, look, tx);
+    }
+
+    fn reveal_depth(&mut self, depth: usize, look: &Look, tx: &mut Tx) {
         if self.strip.w <= 0.0 || self.columns.is_empty() {
             self.reveal_after_layout = true;
             return;
         }
         self.reveal_after_layout = false;
         let pos = self.strip_feed.get();
-        let (target, asked) = self.glide_to_active(look, tx);
+        let (target, asked) = self.glide_to(depth, look, tx);
         self.recheck = Some(Recheck {
             since: self.now,
             page: pos.drawn[0],
@@ -840,10 +955,14 @@ impl ColumnsState {
     }
 
     fn glide_to_active(&mut self, look: &Look, tx: &mut Tx) -> (f32, bool) {
+        self.glide_to(self.active, look, tx)
+    }
+
+    fn glide_to(&mut self, depth: usize, look: &Look, tx: &mut Tx) -> (f32, bool) {
         let page = self.strip.w;
         let spans = self.spans(look);
-        let active = self.active.min(spans.len() - 1);
-        let (left, right) = spans[active];
+        let target_depth = depth.min(spans.len() - 1);
+        let (left, right) = spans[target_depth];
         let total = spans.last().map_or(0.0, |s| s.1);
         let span = ColumnSpan {
             left,
@@ -856,6 +975,7 @@ impl ColumnsState {
         if (target - current).abs() < 0.5 {
             return (current, false);
         }
+        self.suppress_hover();
         let strip = keys::strip(&self.key);
         if look.animations {
             tx.scroll_to_with(strip, target, 0.0, REVEAL);
@@ -942,14 +1062,87 @@ impl ColumnsState {
         self.drag.over(at)
     }
 
+    /// Starts a 420 ms pulse on the parent folder row in column `child_depth - 1`.
+    pub(super) fn pulse_parent(
+        &mut self,
+        child_depth: usize,
+        sources: &dyn ColumnSources,
+        look: &Look,
+        tx: &mut Tx,
+    ) {
+        if child_depth == 0 || !look.animations || !self.motion.get() {
+            return;
+        }
+        let parent_depth = child_depth - 1;
+        let Some(parent) = self.columns.get(parent_depth) else {
+            return;
+        };
+        if parent_depth >= sources.len() {
+            return;
+        }
+        let Some(entry) = sources.open_child(parent_depth) else {
+            return;
+        };
+        self.pulse_gen += 1;
+        let since = tx.clock();
+        self.parent_pulse.set(Some(ParentPulse {
+            serial: parent.serial,
+            entry,
+            generation: self.pulse_gen,
+            since,
+        }));
+        tx.wake_at(since + PARENT_PULSE_SECS);
+    }
+
+    /// Expires or clears the active parent-folder pulse when its 420 ms window ends,
+    /// animations are disabled, or the pulsing parent row is no longer active.
+    pub(super) fn tick_pulse(
+        &mut self,
+        now: f64,
+        sources: &dyn ColumnSources,
+        look: &Look,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(pulse) = self.parent_pulse.get() else {
+            return false;
+        };
+        let valid = look.animations
+            && self.motion.get()
+            && self.depth_of(pulse.serial).is_some_and(|d| {
+                d + 1 < self.columns.len()
+                    && d + 1 == self.active
+                    && d < sources.len()
+                    && sources.open_child(d) == Some(pulse.entry)
+            });
+        if !valid || pulse.since + PARENT_PULSE_SECS - now <= 1e-9 {
+            self.parent_pulse.set(None);
+            return true;
+        }
+        tx.wake_at(pulse.since + PARENT_PULSE_SECS);
+        false
+    }
+
+    pub(super) fn parent_pulse_generation(&self, serial: u64, entry: EntryId, look: &Look) -> u64 {
+        if !look.animations || !self.motion.get() {
+            return 0;
+        }
+        self.parent_pulse
+            .get()
+            .filter(|p| p.serial == serial && p.entry == entry)
+            .map_or(0, |p| p.generation)
+    }
+
     /// Ends a column-edge resize, a held drag or a scroll-bar drag.
     pub fn reset(&mut self) {
         self.resize = None;
         self.edge_hover = None;
         self.edge_lit = None;
+        self.folder_press = false;
+        self.parent_pulse.set(None);
         self.drag.reset();
         self.strip_bar.release();
-        for c in &self.columns {
+        for c in &mut self.columns {
+            c.collection.set_drop_over(None);
             c.bar.release();
         }
     }

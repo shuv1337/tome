@@ -7,7 +7,7 @@ use strata_desktop::{
     settings::Preferences,
 };
 
-use super::saved_step;
+use super::initial_step;
 use crate::{
     App,
     commands::{Action, Call, Keys, Outcome, Stage},
@@ -27,21 +27,30 @@ fn stepped(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
         return Outcome::Ran;
     }
     if !app.sidebar.started {
-        super::start(app);
+        super::start(app, Some(tx));
     }
     let step = app.sidebar.state.width.advance();
     app.sidebar.state.scroll_bar.release();
     if !app.browser.is_chooser_mode() {
         shell::saved(app).change(|settings| save(settings, step));
     }
-    let in_sidebar = tx.focused().is_some_and(|key| key.starts_with(super::KEY));
-    if step == Step::Hidden
-        && in_sidebar
-        && let Some(view) = shell::view_focus(app)
-    {
-        tx.focus(view, true);
+    if step == Step::Hidden {
+        super::leave_hidden_sidebar(app, tx);
     }
     Outcome::Ran
+}
+
+/// Reveals a hidden sidebar to full width, persisting unless in chooser mode.
+pub(super) fn reveal_if_hidden(app: &mut App) -> bool {
+    if app.sidebar.state.width.shown() != Step::Hidden {
+        return false;
+    }
+    let step = app.sidebar.state.width.advance();
+    app.sidebar.state.scroll_bar.release();
+    if !app.browser.is_chooser_mode() {
+        shell::saved(app).change(|settings| save(settings, step));
+    }
+    true
 }
 
 fn save(settings: &mut Preferences, step: Step) {
@@ -55,13 +64,12 @@ fn save(settings: &mut Preferences, step: Step) {
     }
 }
 
-/// What shows: before the sidebar's first poll, the step the settings saved.
+/// What shows: before the sidebar's first poll, the window's initial step.
 fn shown(app: &App) -> Step {
     if app.sidebar.started {
         return app.sidebar.state.width.shown();
     }
-    let saved = shell::preferences(app);
-    saved_step(saved.sidebar_expanded, saved.sidebar_compact)
+    initial_step(app)
 }
 
 pub(crate) fn toggle_face(app: &App) -> Face {

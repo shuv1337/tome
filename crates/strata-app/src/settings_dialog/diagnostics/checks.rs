@@ -124,6 +124,10 @@ pub(super) const GROUPS: [(Group, &[CheckId]); 4] = [
     ),
 ];
 
+pub(super) fn check_enabled(id: CheckId, updater_enabled: bool) -> bool {
+    updater_enabled || id != CheckId::UpdateServer
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum Status {
     Passed,
@@ -151,6 +155,7 @@ pub(super) enum Finding {
     AudioOutput {
         sink: String,
     },
+    NoAudioOutput,
     NoRawConverter,
     LanguagesInstalled,
     LanguagesMissing,
@@ -163,7 +168,9 @@ pub(super) enum Finding {
     GvfsMissing,
     BackendInstalled,
     BackendMissing,
-    KdeMtpConflict,
+    KdeMtpConflict {
+        daemon: String,
+    },
     RequiresGvfs,
     DrivesReady,
     UdisksMissing,
@@ -342,7 +349,7 @@ pub(super) enum VfsState {
     Running(HashSet<String>),
 }
 
-const KDE_MTP_NAME: &str = "org.kde.kmtpd5";
+pub(super) const KDE_MTP_NAME: &str = "org.kde.kmtpd5";
 const UDISKS_NAME: &str = "org.freedesktop.UDisks2";
 const VOLUME_MONITOR_NAME: &str = "org.gtk.vfs.UDisks2VolumeMonitor";
 const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
@@ -442,21 +449,29 @@ pub(super) fn media_previews(
     sample_check(id, read)
 }
 
-pub(super) fn audio_playback(backend: AudioBackend) -> Check {
-    match backend {
-        AudioBackend::PulseAudio => Check::passed(
-            CheckId::AudioPlayback,
+pub(super) fn audio_playback(result: Result<AudioBackend, String>) -> Check {
+    let id = CheckId::AudioPlayback;
+    match result {
+        Ok(AudioBackend::PulseAudio) => Check::passed(
+            id,
             Finding::AudioOutput {
                 sink: "PulseAudio".to_owned(),
             },
         ),
-        AudioBackend::Alsa => Check::passed(
-            CheckId::AudioPlayback,
+        Ok(AudioBackend::Alsa) => Check::passed(
+            id,
             Finding::AudioOutput {
                 sink: "ALSA".to_owned(),
             },
         ),
-        _ => Check::not_run(CheckId::AudioPlayback),
+        Ok(AudioBackend::Silent) => Check::problem(id, Finding::NoAudioOutput),
+        Ok(other) => Check::passed(
+            id,
+            Finding::AudioOutput {
+                sink: format!("{other:?}"),
+            },
+        ),
+        Err(detail) => Check::problem(id, Finding::NoAudioOutput).with_detail(detail),
     }
 }
 
@@ -538,11 +553,42 @@ pub(super) fn remote_backend(id: CheckId, state: &VfsState) -> Check {
     }
 }
 
-pub(super) fn mtp(state: &VfsState, session: Option<&HashSet<String>>) -> Check {
+pub(super) fn kde_mtp_daemon(
+    owner_comm: Option<&str>,
+    kde_session_version: Option<&str>,
+) -> String {
+    if let Some(comm) = owner_comm
+        .map(str::trim)
+        .filter(|comm| !comm.is_empty() && comm.bytes().all(is_daemon_name_byte))
+    {
+        return comm.to_owned();
+    }
+    if kde_session_version.map(str::trim) == Some("5") {
+        "kiod5".to_owned()
+    } else {
+        "kiod6".to_owned()
+    }
+}
+
+fn is_daemon_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+pub(super) fn mtp(
+    state: &VfsState,
+    session: Option<&HashSet<String>>,
+    owner_comm: Option<&str>,
+    kde_session_version: Option<&str>,
+) -> Check {
     let check = remote_backend(CheckId::Mtp, state);
     let kde_mtp = session.is_some_and(|names| names.contains(KDE_MTP_NAME));
     if check.status == Status::Passed && kde_mtp {
-        return Check::warning(CheckId::Mtp, Finding::KdeMtpConflict);
+        return Check::warning(
+            CheckId::Mtp,
+            Finding::KdeMtpConflict {
+                daemon: kde_mtp_daemon(owner_comm, kde_session_version),
+            },
+        );
     }
     check
 }

@@ -92,8 +92,11 @@ enum LoadSelection {
     Nothing,
     FirstEntry,
     Target(Vec<Location>),
-    /// Selected if it is listed, otherwise the first visible entry; never revealed.
-    Prefer(Location),
+    /// Selected if it is listed, otherwise near `fallback_position` or the first visible entry; never revealed.
+    Prefer {
+        location: Location,
+        fallback_position: Option<usize>,
+    },
 }
 
 fn load_selection(select_first: bool) -> LoadSelection {
@@ -108,7 +111,14 @@ fn select_on_load(state: &mut NavigationState, depth: usize, selection: LoadSele
     match selection {
         LoadSelection::FirstEntry => state.select_first_on_load(depth),
         LoadSelection::Target(targets) => state.select_locations_on_load(depth, targets),
-        LoadSelection::Prefer(location) => state.prefer_location_on_load(depth, location),
+        LoadSelection::Prefer {
+            location,
+            fallback_position: Some(fallback_position),
+        } => state.prefer_location_or_position_on_load(depth, location, fallback_position),
+        LoadSelection::Prefer {
+            location,
+            fallback_position: None,
+        } => state.prefer_location_on_load(depth, location),
         LoadSelection::Nothing => {}
     }
 }
@@ -337,6 +347,7 @@ pub enum BrowserEvent {
         message: String,
         retryable_locations: Vec<Location>,
         has_non_retryable_failures: bool,
+        blocker: Option<crate::services::DeleteBlocker>,
         report: TransferReport,
     },
     OperationCancelled {
@@ -378,6 +389,8 @@ pub enum BrowserEvent {
     },
     ArchiveCompleted {
         select_name: String,
+        /// The archive operation ended by cancellation; `OperationCancelled` follows.
+        cancelled: bool,
     },
     TransferCompleted,
     TransferReveal {
@@ -435,7 +448,21 @@ struct SortFill {
 #[derive(Clone, Copy)]
 struct MediaSortFill {
     revision: Option<RequestId>,
-    remaining_before: usize,
+}
+
+struct PendingSort {
+    generation: u64,
+    applied: bool,
+    requested: Option<(ViewPreferences, Location)>,
+    debounce: Option<gio::glib::SourceId>,
+}
+
+impl Drop for PendingSort {
+    fn drop(&mut self) {
+        if let Some(source) = self.debounce.take() {
+            source.remove();
+        }
+    }
 }
 
 struct StagingLoad {
@@ -482,8 +509,8 @@ pub struct Browser {
     monitors: RefCell<Vec<ColumnMonitor>>,
     /// The depth-0 folder's identity when it loaded, which finds it after a rename.
     root_identity: RefCell<Option<(Location, ItemIdentity)>>,
-    /// The current step of the one departure check that runs at a time.
-    departure_probe: RefCell<Option<directory_changes::DepartureProbe>>,
+    /// The current step of each depth's in-flight departure check.
+    departure_probes: RefCell<HashMap<usize, directory_changes::DepartureProbe>>,
     freshness: freshness::Freshness,
     metadata_pending: RefCell<HashMap<usize, metadata_fills::PendingQueue>>,
     folder_counts_after_load: RefCell<HashMap<usize, RequestId>>,
@@ -499,7 +526,7 @@ pub struct Browser {
     metadata_loads: RefCell<HashMap<usize, LoadHandle>>,
     fill_tokens: RefCell<HashMap<RequestId, ViewportFill>>,
     sort_loads: RefCell<HashMap<usize, LoadHandle>>,
-    sort_awaiting_fill: RefCell<Option<SortFill>>,
+    sort_awaiting_fill: RefCell<HashMap<usize, SortFill>>,
     last_batch_selection: RefCell<BatchSelectionState>,
     peek_load: RefCell<Option<LoadHandle>>,
     validation_load: RefCell<Option<LoadHandle>>,
@@ -541,13 +568,12 @@ pub struct Browser {
     undo_claim: RefCell<Option<(u64, UndoEntry)>>,
     redo_claim: RefCell<Option<(u64, UndoEntry)>>,
     next_request: Cell<u64>,
-    pending_sort: Cell<Option<(u64, usize)>>,
-    requested_sort: RefCell<Option<(metadata_fills::SortPass, Location)>>,
-    pending_sort_applied: Cell<bool>,
+    pending_sorts: RefCell<HashMap<usize, PendingSort>>,
     sort_generation: Cell<u64>,
     preferences: Cell<ViewPreferences>,
     chooser_mode: Cell<bool>,
     suppress_child_mirror: Cell<bool>,
+    columns_departure: RefCell<Option<columns::ColumnsDeparture>>,
     external_change_focus: Cell<bool>,
     background_load_focus: Cell<bool>,
     observers: RefCell<Vec<Observer>>,
@@ -570,7 +596,7 @@ impl Browser {
             loads: RefCell::new(Vec::new()),
             monitors: RefCell::new(Vec::new()),
             root_identity: RefCell::new(None),
-            departure_probe: RefCell::new(None),
+            departure_probes: RefCell::new(HashMap::new()),
             freshness: freshness::Freshness::default(),
             metadata_pending: RefCell::new(HashMap::new()),
             folder_counts_after_load: RefCell::new(HashMap::new()),
@@ -586,7 +612,7 @@ impl Browser {
             metadata_loads: RefCell::new(HashMap::new()),
             fill_tokens: RefCell::new(HashMap::new()),
             sort_loads: RefCell::new(HashMap::new()),
-            sort_awaiting_fill: RefCell::new(None),
+            sort_awaiting_fill: RefCell::new(HashMap::new()),
             last_batch_selection: RefCell::new(HashMap::new()),
             peek_load: RefCell::new(None),
             validation_load: RefCell::new(None),
@@ -625,13 +651,12 @@ impl Browser {
             undo_claim: RefCell::new(None),
             redo_claim: RefCell::new(None),
             next_request: Cell::new(1),
-            pending_sort: Cell::new(None),
-            requested_sort: RefCell::new(None),
-            pending_sort_applied: Cell::new(false),
+            pending_sorts: RefCell::new(HashMap::new()),
             sort_generation: Cell::new(0),
             preferences: Cell::new(preferences),
             chooser_mode: Cell::new(false),
             suppress_child_mirror: Cell::new(false),
+            columns_departure: RefCell::new(None),
             external_change_focus: Cell::new(false),
             background_load_focus: Cell::new(false),
             observers: RefCell::new(Vec::new()),
@@ -689,6 +714,10 @@ impl Browser {
 
     pub fn active_location(&self) -> Option<Location> {
         self.state.borrow().active_location()
+    }
+
+    pub fn preview_revealed_location(&self) -> Option<Location> {
+        self.preview_revealed_location.borrow().clone()
     }
 
     pub fn navigation_generation(&self) -> u64 {
@@ -749,7 +778,6 @@ impl Browser {
         self.state.borrow_mut().focus_column(depth);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn select_first_on_load(&self, depth: usize) {
         self.state.borrow_mut().select_first_on_load(depth);
     }

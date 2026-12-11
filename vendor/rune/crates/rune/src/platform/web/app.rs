@@ -6,26 +6,15 @@ use std::sync::Arc;
 use wasm_bindgen::JsValue;
 
 use crate::app::{OnWindow, Shared, SharedCore};
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
 use crate::frame::clock::FrameClock;
-use crate::render::Renderer;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::time::Instant;
 use crate::{App, Env, Waker};
 
 /// Non-generic arguments passed to [`WebApp::render_compositor`], which constructs
-/// [`Frame<'_, S>`] in place.
-pub(super) struct CompositorFrame<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
-    pub size: (u32, u32),
-    pub dt: f64,
-    pub update_ms: f64,
-    pub ui: &'a mut Renderer,
-}
+/// [`crate::compose::Frame<'_, S>`] in place through [`crate::frame::compositor::render`].
+pub(super) type CompositorFrame<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 /// What [`PendingApp::start`] produces once fonts (and any initial GPU) are ready.
 pub(super) struct StartedWebApp {
@@ -46,6 +35,7 @@ pub(super) struct PendingApp {
     pub(super) embedded: bool,
     pub(super) document: bool,
     pub(super) fit_height: bool,
+    pub(super) transparent: bool,
     pub(super) srgb_blend: bool,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
@@ -189,7 +179,7 @@ impl dyn WebApp + '_ {
         event: &winit::event::KeyEvent,
         mods: winit::keyboard::ModifiersState,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None))
+        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
     pub(super) fn touch_at(&mut self, touch: &winit::event::Touch, time: f64) {
@@ -243,13 +233,14 @@ pub(super) struct TypedWebApp<S: 'static> {
 
 impl<S: 'static> TypedWebApp<S> {
     pub(super) fn pending(mut app: App<S>) -> Result<PendingApp, String> {
-        PendingApp::check(app.has_overlays || !app.windows.is_empty(), !app.open || app.on_window.is_some())?;
+        PendingApp::check(app.has_overlays || !app.windows.is_empty(), !app.open || app.on_window.is_some() || app.on_window_released.is_some())?;
         let document = app.web_document;
         let embedded = app.web_inline() && !document;
         let title = app.spec.title;
         let size = app.spec.size;
         let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
+        let transparent = app.window_options.transparent;
         let srgb_blend = app.runtime.srgb_blend;
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
@@ -284,6 +275,7 @@ impl<S: 'static> TypedWebApp<S> {
             embedded,
             document,
             fit_height,
+            transparent,
             srgb_blend,
             cpu_first,
             gpu_loss_policy,
@@ -333,21 +325,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
-        let Some(c) = self.compositor.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
     }
 
     fn release_compositor_gpu(&mut self) {

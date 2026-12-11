@@ -3,7 +3,7 @@
 use std::{cell::Cell, collections::HashSet};
 
 use gio::prelude::*;
-use rune::{AppHandle, Drag, El, Mods, Tx, WindowHandle};
+use rune::{AppHandle, Drag, El, Tx, WindowHandle};
 use strata_components::{
     collection::element::RowMarks,
     contract::{
@@ -35,10 +35,10 @@ mod router;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use content::CONTENT_TYPES;
+pub(crate) use content::{CONTENT_TYPES, png_of};
 pub(crate) use policy::{
     FileDrop, commit, commit_file_drop, commit_trash_drop, drop_action, dropped_locations,
-    locations_from_uris, trash_action,
+    locations_from_uris, tab_drop_action, trash_action,
 };
 pub(crate) use registry::PointZone;
 
@@ -102,6 +102,18 @@ pub(crate) fn is_dragging(app: &App) -> bool {
     app.dnd.out.is_some() || app.dnd.wiring.is_dragging()
 }
 
+pub(crate) fn has_incoming_drag(app: &App) -> bool {
+    app.dnd.wiring.has_incoming_drag()
+}
+
+pub(super) fn incoming_offer(app: &App) -> Option<strata_components::contract::dnd::DropOffer> {
+    app.dnd.wiring.incoming_offer()
+}
+
+pub(super) fn active_drag_serial(app: &App) -> Option<u64> {
+    app.dnd.wiring.active_drag_serial()
+}
+
 pub(crate) fn is_sidebar_drag(app: &App) -> bool {
     app.dnd.out.as_ref().is_some_and(|out| out.sidebar_row)
 }
@@ -136,6 +148,10 @@ pub(crate) fn attach(
     }
 }
 
+pub(crate) fn detach(app: &mut App) {
+    app.dnd.wiring.detach();
+}
+
 pub(crate) fn shutdown() {
     if let Err(error) = strata_platform::dnd::shutdown() {
         tracing::debug!(%error, "system drag-and-drop shutdown");
@@ -144,7 +160,7 @@ pub(crate) fn shutdown() {
 
 pub(crate) fn modifiers_changed(app: &mut App, tx: &mut Tx) {
     let wiring = app.dnd.wiring.clone();
-    wiring.repick(tx);
+    wiring.modifiers_changed(shell::held_modifiers(app), tx);
 }
 
 pub(crate) fn repick(app: &mut App, tx: &mut Tx) {
@@ -183,17 +199,14 @@ pub(crate) fn with_marks(app: &App, id: EntryId, mut marks: RowMarks) -> RowMark
     marks
 }
 
-pub(crate) fn can_pin_location(location: &Location) -> bool {
-    !clipboard::paths::is_trash(location)
+pub(crate) fn can_pin_location(location: &Location, local_only: bool) -> bool {
+    (!local_only || location.native_path().is_some())
+        && !clipboard::paths::is_trash(location)
         && !location.is_recent_location()
         && !location.uri_value().is_some_and(has_web_scheme)
 }
 
-fn build_entries_payload(
-    app: &App,
-    entries: &[FileEntry],
-    mods: Mods,
-) -> Option<(DragPayload, ActiveDrag)> {
+fn build_entries_payload(app: &App, entries: &[FileEntry]) -> Option<(DragPayload, ActiveDrag)> {
     if entries.is_empty() {
         return None;
     }
@@ -206,13 +219,14 @@ fn build_entries_payload(
     let can_move = entries
         .iter()
         .all(|entry| clipboard::paths::can_remove(&entry.location));
-    let actions = adapter::actions_for_mods(mods, can_move);
+    let actions = adapter::allowed_actions(can_move);
     let payload = DragPayload::new(ids.clone(), uris).actions(actions);
+    let local_only = app.browser.is_chooser_mode();
     let all_folders = entries.iter().all(FileEntry::is_directory);
     let folders = (all_folders
         && entries
             .iter()
-            .all(|entry| can_pin_location(&entry.location)))
+            .all(|entry| can_pin_location(&entry.location, local_only)))
     .then(|| {
         entries
             .iter()
@@ -230,8 +244,7 @@ fn build_entries_payload(
 }
 
 pub(crate) fn begin_entries(app: &mut App, entries: Vec<FileEntry>, scale: f32, tx: &mut Tx) {
-    let mods = shell::held_modifiers(app);
-    let Some((payload, active)) = build_entries_payload(app, &entries, mods) else {
+    let Some((payload, active)) = build_entries_payload(app, &entries) else {
         return;
     };
     let all_folders = entries.iter().all(FileEntry::is_directory);
@@ -244,11 +257,27 @@ pub(crate) fn begin_entries(app: &mut App, entries: Vec<FileEntry>, scale: f32, 
     }
 }
 
+#[cfg(test)]
+pub(crate) fn drop_zone_for_test(
+    app: &App,
+    key: &str,
+) -> Option<strata_components::contract::dnd::DropZone<App>> {
+    app.dnd.wiring.zone(key)
+}
+
+#[cfg(test)]
+pub(crate) fn install_entries_drag_for_test(app: &mut App, entries: &[FileEntry]) {
+    let Some((_, active)) = build_entries_payload(app, entries) else {
+        return;
+    };
+    let all_folders = entries.iter().all(FileEntry::is_directory);
+    install_active_drag(app, active, all_folders.then_some(TabOpen::AtEnd));
+}
+
 pub(crate) fn preview_drag_source() -> DragSource<App> {
     DragSource::new(|app: &App| {
         let entry = crate::preview::current_entry(app)?;
-        let mods = shell::held_modifiers(app);
-        let (payload, _) = build_entries_payload(app, std::slice::from_ref(entry), mods)?;
+        let (payload, _) = build_entries_payload(app, std::slice::from_ref(entry))?;
         Some(payload)
     })
 }
@@ -257,8 +286,7 @@ pub(super) fn on_preview_drag_start(app: &mut App, _tx: &mut Tx) {
     let Some(entry) = crate::preview::current_entry(app).cloned() else {
         return;
     };
-    let mods = shell::held_modifiers(app);
-    if let Some((_, active)) = build_entries_payload(app, std::slice::from_ref(&entry), mods) {
+    if let Some((_, active)) = build_entries_payload(app, std::slice::from_ref(&entry)) {
         let open = entry.is_directory().then_some(TabOpen::AtEnd);
         install_active_drag(app, active, open);
     }

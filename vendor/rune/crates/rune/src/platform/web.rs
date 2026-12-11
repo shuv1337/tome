@@ -11,6 +11,7 @@ use gpu::Draw;
 
 mod app;
 mod cpu_canvas;
+mod draw;
 mod file_dialog;
 mod frame;
 mod full_faces;
@@ -152,13 +153,14 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let shared = app.shared.clone();
+    let app_woken = crate::window::WakeGate::new();
     let wake = proxy.clone();
-    shared.connect(Arc::new(move || { wake.send_event(Wake::App).ok(); }));
+    shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
-    event_loop.spawn_app(Browser { app: Some(app), shared, proxy, resize_redraw, window: None, embedded: false, document: false, owns_canvas: true,
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
-        gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal_failed: false, terminal_poll_pending: false,
+        gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, waiting: None,
         gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default() });
@@ -175,6 +177,7 @@ fn warn_native_window(requests: &crate::app::WindowRequests) {
 struct Browser {
     app: Option<PendingApp>,
     shared: Arc<SharedCore>,
+    app_woken: crate::window::WakeGate,
     proxy: EventLoopProxy<Wake>,
     resize_redraw: frame::ResizeRedraw,
     window: Option<Arc<Window>>,
@@ -182,6 +185,8 @@ struct Browser {
     embedded: bool,
     /// The app is the page (`App::web_document`): the browser scrolls it.
     document: bool,
+    /// `WindowOptions::transparent`: transparent canvas composited over the page.
+    transparent: bool,
     /// Rune made the canvas (no `App::canvas_id`), so it removes it when the app ends.
     owns_canvas: bool,
     borrowed: page::Borrowed,
@@ -195,10 +200,9 @@ struct Browser {
     running: Rc<RefCell<Option<Running>>>,
     /// Configured `App::gpu_loss_policy`.
     gpu_loss_policy: crate::GpuLossPolicy,
-    /// Permanently latched once `GpuLossPolicy::Terminal` sees a GPU failure.
-    terminal_failed: bool,
-    /// One-shot `AppSpec::poll` wake owed after entering terminal GPU failure.
-    terminal_poll_pending: bool,
+    /// Permanently latched once `GpuLossPolicy::Terminal` sees a GPU failure, and whether its
+    /// one-shot `AppSpec::poll` wake is still owed.
+    terminal: web_math::gpu_recovery::WebTerminal,
     /// Configured `App::on_gpu_fallback` hook, run on permanent GPU fallback or exhausted recovery.
     on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     /// Bounded WebGPU device-loss recovery state machine (`GpuLossPolicy::Recover`).
@@ -374,7 +378,7 @@ impl Browser {
         let mut size = winit::dpi::PhysicalSize::new(fixed.0, fixed.1);
         let dark = web_sys::window().and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten()).is_some_and(|q| q.matches());
         let proxy = self.proxy.clone();
-        let wake: crate::Waker = Arc::new(move || { proxy.send_event(Wake::App).ok(); });
+        let wake = self.app_woken.waker(move || proxy.send_event(Wake::App).is_ok());
         let live_proxy = self.proxy.clone();
         let live_wake: crate::Waker = Arc::new(move || { live_proxy.send_event(Wake::Live).ok(); });
         let app::StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability } = pending.start(
@@ -421,9 +425,10 @@ impl Browser {
         let mut started_webgl = false;
         let draw = match gpu {
             Some(ready) => {
-                match gpu::gpu_side(ready, physical, app.rt_mut(), self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
+                match gpu::gpu_side(ready, physical, app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
                     Ok(side) => {
                         started_webgl = side.backend == wgpu::Backend::Gl;
+                        app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                         Draw::Gpu(side)
                     }
                     Err(e) => {
@@ -443,14 +448,15 @@ impl Browser {
             None if terminal_init_error.is_some() => Draw::TerminalFailed,
             None => {
                 let Some(canvas) = window.canvas() else { return };
-                let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas) else {
+                let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
                     error("This page couldn't make a canvas to draw in.", Some(&canvas), self.embedded, self.document);
                     self.end(event_loop);
                     return;
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
-                Draw::Cpu { cpu, failed: self.start == Start::CpuOnly }
+                app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+                Draw::Cpu { cpu, reason: web_math::draw_mode::CpuReason::for_start(self.start) }
             }
         };
         if started_webgl { self.ensure_webgl_watch(); }
@@ -479,6 +485,7 @@ impl ApplicationHandler<Wake> for Browser {
         let app = self.app.as_ref().expect("app before canvas");
         self.document = app.document;
         self.embedded = app.embedded;
+        self.transparent = app.transparent;
         self.gpu_loss_policy = app.gpu_loss_policy;
         let existing = match &app.canvas_id {
             Some(id) => {
@@ -581,9 +588,12 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
+        if matches!(event, Wake::App) {
+            self.app_woken.clear();
+        }
         if self.shared.quitting.load(Ordering::Acquire) { self.end(event_loop); return; }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
-        if self.terminal_failed {
+        if self.terminal.failed() {
             if matches!(event, Wake::App) {
                 self.drain_terminal_wake(event_loop);
             }
@@ -646,7 +656,7 @@ impl ApplicationHandler<Wake> for Browser {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
-        if self.terminal_failed { return; }
+        if self.terminal.failed() { return; }
         if matches!(event, WindowEvent::RedrawRequested) { return self.redraw(event_loop); }
         let mut running = self.running.borrow_mut();
         let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
@@ -674,7 +684,7 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.terminal_failed {
+        if self.terminal.failed() {
             if self.waiting.is_some() || !matches!(event_loop.control_flow(), ControlFlow::Wait) {
                 self.waiting = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -707,7 +717,7 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
-        if self.terminal_failed { return; }
+        if self.terminal.failed() { return; }
         if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
             let covered = self.running.borrow().as_ref().is_some_and(|r| {
                 web_math::web_wake_covered(!self.shared.is_visible(), r.suspended)

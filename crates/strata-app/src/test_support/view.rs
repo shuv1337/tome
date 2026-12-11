@@ -50,6 +50,32 @@ pub(crate) fn hosted_over_in(
     hosted_on((module, name, &[]), move || save_mode(mode, ""), host, run);
 }
 
+/// Runs the test `name` of `module` in `mode` with a custom [`strata_fs::services::FileSource`].
+pub(crate) fn hosted_in_with_source(
+    (module, name): (&str, &str),
+    mode: &'static str,
+    source: impl FnOnce() -> std::rc::Rc<dyn strata_fs::services::FileSource>,
+    run: impl FnOnce(Offscreen),
+) {
+    hosted_on_with_source_and_settings((module, name), mode, String::new(), source, run);
+}
+
+/// [`hosted_in_with_source`], with extra `settings.toml` lines saved too.
+pub(crate) fn hosted_on_with_source_and_settings(
+    (module, name): (&str, &str),
+    mode: &'static str,
+    more: String,
+    source: impl FnOnce() -> std::rc::Rc<dyn strata_fs::services::FileSource>,
+    run: impl FnOnce(Offscreen),
+) {
+    hosted_on(
+        (module, name, &[]),
+        move || save_mode(mode, &more),
+        |ui, settings| Offscreen::with_source(source(), ui, settings),
+        run,
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Shape {
     pub(crate) described: &'static str,
@@ -175,7 +201,7 @@ pub(crate) fn seen(host: &Offscreen, shape: Shape) -> Seen {
 /// Turns the host until neither GLib nor Rune has anything ready, landing each motion.
 pub(crate) fn idle(host: &mut Offscreen) {
     while host.turn() {
-        host.runtime().settle_all();
+        host.settle_all();
     }
 }
 
@@ -367,16 +393,4 @@ pub(crate) fn choose(host: &mut Offscreen, name: &str) {
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
     idle(host);
-}
-
-pub(crate) fn icon_opacity(host: &mut Offscreen, name: &str) -> Option<f32> {
-    let elements = host.runtime().elements();
-    let entry = elements
-        .iter()
-        .find(|e| !e.exiting && e.label.as_deref() == Some(name))?;
-    elements
-        .iter()
-        .filter(|e| !e.exiting && e.key.as_deref() == Some(strata_components::thumbnails::GLYPH))
-        .find(|e| e.path.starts_with(&entry.path))
-        .map(|e| e.opacity)
 }

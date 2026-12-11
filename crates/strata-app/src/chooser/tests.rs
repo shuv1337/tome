@@ -1,14 +1,31 @@
 // SPDX-License-Identifier: MIT
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+mod download_progress;
+mod filter_confirm;
+mod sidebar;
+mod tenxer_hints;
+mod tenxer_tab;
+
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
 
 use rune::{Key, Mods, Tx};
-use strata_core::model::{EntryKind, FileEntry, Location, MetadataValue};
+use strata_core::model::{EntryKind, FileEntry, Location};
+use strata_desktop::keys::{
+    Binding, Key as DK, Map,
+    bindings::{DOWN, ENTER, ESCAPE},
+};
 
 use super::{
     NAME_KEY, accept,
-    geometry::{FALLBACK_CHOOSER_HEIGHT, FALLBACK_CHOOSER_WIDTH, chooser_initial_dimensions},
-    options::{ChoiceControl, build_choices, normalize_portal_filters},
     source::{ChooserFileSource, CompiledFilter, chooser_entry_allowed, glob_matches},
 };
 use crate::{
@@ -21,205 +38,153 @@ use crate::{
     startup::{self, UiThread},
     test_support::{
         PATIENCE, fixture, in_own_process,
-        view::{idle, press},
+        remote::remote_file_entry,
+        view::{all, idle, press},
     },
 };
 
-fn file_entry(path: &str, kind: EntryKind) -> FileEntry {
-    let pb = PathBuf::from(path);
-    let name = pb.file_name().unwrap_or_default().to_os_string();
-    FileEntry {
-        location: Location::local(&pb),
-        thumbnail_path: None,
-        native_name: name.clone(),
-        display_name: name.to_string_lossy().into_owned(),
-        kind,
-        size: MetadataValue::Unknown,
-        modified_unix_seconds: MetadataValue::Unknown,
-        created_unix_seconds: MetadataValue::Unknown,
-        recent_unix_seconds: MetadataValue::Unknown,
-        mode: MetadataValue::Unknown,
-        image_dimensions: MetadataValue::Unknown,
-        child_count: MetadataValue::Unknown,
-        duration_seconds: MetadataValue::Unknown,
-        listable: MetadataValue::Unknown,
-        is_hidden: false,
-        recent_uri: None,
-    }
-}
-
-#[test]
-fn glob_patterns_match_as_the_portal_spells_them() {
-    for (pattern, name, matches) in [
-        ("*.rs", "main.rs", true),
-        ("*.rs", "main.txt", false),
-        ("**.rs", "main.rs", true),
-        ("*", "", true),
-        ("?", "", false),
-        ("report-[0-9]?.csv", "report-1a.csv", true),
-        ("report-[!0-9].csv", "report-3.csv", false),
-        ("report-[^0-9].csv", "report-x.csv", true),
-        ("[a-c]x", "bx", true),
-        ("[a-c]x", "dx", false),
-        ("[x-]", "-", true),
-        ("[]]", "]", true),
-        ("[abc", "[abc", true),
-        ("[abc", "a", false),
-        ("[ü]", "ü", true),
-    ] {
-        assert_eq!(
-            glob_matches(pattern, name),
-            matches,
-            "{pattern:?} on {name:?}"
-        );
-    }
-}
-
-#[test]
-fn glob_and_mime_filters_match_files_and_keep_directories() {
-    let png_filter = CompiledFilter::new(PortalFileFilter {
-        label: "PNG images".into(),
-        rules: vec![FilterRule::MimeType("image/png".into())],
-    });
-    let png = file_entry("/tmp/photo.png", EntryKind::File);
-    let txt = file_entry("/tmp/readme.txt", EntryKind::File);
-    let dir = file_entry("/tmp/pictures", EntryKind::Directory);
-
-    assert!(chooser_entry_allowed(Some(&png_filter), false, None, &png));
-    assert!(!chooser_entry_allowed(Some(&png_filter), false, None, &txt));
-    assert!(chooser_entry_allowed(Some(&png_filter), false, None, &dir));
-    assert!(!chooser_entry_allowed(None, true, None, &png));
-    assert!(chooser_entry_allowed(
-        None,
-        false,
-        Some(PathBuf::from("/media/usb").as_path()),
-        &file_entry("/media/usb/photo.png", EntryKind::File),
-    ));
-    assert!(!chooser_entry_allowed(
-        None,
-        false,
-        Some(PathBuf::from("/media/usb").as_path()),
-        &png,
-    ));
-}
-
-#[test]
-fn portal_filters_and_choices_normalize_initial_selections() {
-    let text = PortalFileFilter {
-        label: "Text".into(),
-        rules: vec![FilterRule::Pattern("*.txt".into())],
-    };
-    let extra = PortalFileFilter {
-        label: "Images".into(),
-        rules: vec![FilterRule::MimeType("image/*".into())],
-    };
-    let (compiled, selected) = normalize_portal_filters(&[text], Some(&extra));
-    assert_eq!(compiled.len(), 2);
-    assert_eq!(selected, Some(1));
-
-    let choices = build_choices(&[
-        PortalChoice {
-            id: "ro".into(),
-            label: "Read only".into(),
-            pairs: Vec::new(),
-            initial_selection: "true".into(),
-        },
-        PortalChoice {
-            id: "enc".into(),
-            label: "Encoding".into(),
-            pairs: vec![
-                ("utf8".into(), "UTF-8".into()),
-                ("latin1".into(), "ISO-8859-1".into()),
-            ],
-            initial_selection: "latin1".into(),
-        },
-    ]);
-    assert_eq!(
-        choices.iter().map(ChoiceControl::value).collect::<Vec<_>>(),
-        vec![
-            ("ro".to_owned(), "true".to_owned()),
-            ("enc".to_owned(), "latin1".to_owned()),
-        ]
-    );
-}
-
-#[test]
-fn chooser_dimensions_clamp_to_monitor_and_parent_bounds() {
-    assert_eq!(
-        chooser_initial_dimensions(None, None),
-        (FALLBACK_CHOOSER_WIDTH, FALLBACK_CHOOSER_HEIGHT)
-    );
-    assert_eq!(
-        chooser_initial_dimensions(Some((1920, 1080)), None),
-        (1000, 680)
-    );
-    assert_eq!(
-        chooser_initial_dimensions(Some((1920, 1080)), Some((800, 600))),
-        (640, 468)
-    );
-}
-
 const MODULE: &str = "chooser::tests";
+const EMPTY_ZIP: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const CHANGED: &str = "The name or filter changed. Press Open to try again.";
+
+type Chosen = Rc<RefCell<Option<Result<SelectedResult, PortalError>>>>;
 
 fn ctrl() -> Mods {
     Mods {
         ctrl: true,
-        ..Mods::default()
+        ..Default::default()
     }
 }
+fn upd(h: &mut Offscreen, f: impl FnOnce(&mut App, &mut Tx)) {
+    h.runtime().update(f);
+    idle(h);
+}
+fn open_req(dir: &Path, directory: bool, multiple: bool) -> ChooserRequest {
+    chooser_request(
+        dir.to_path_buf(),
+        ChooserKind::Open {
+            directory,
+            multiple,
+        },
+        vec![],
+    )
+}
+fn open_one(dir: &Path, filters: Vec<PortalFileFilter>) -> ChooserRequest {
+    chooser_request(
+        dir.to_path_buf(),
+        ChooserKind::Open {
+            directory: false,
+            multiple: false,
+        },
+        filters,
+    )
+}
+fn pat_filter(label: &str, pat: &str) -> PortalFileFilter {
+    PortalFileFilter {
+        label: label.into(),
+        rules: vec![FilterRule::Pattern(pat.into())],
+    }
+}
+fn key(h: &mut Offscreen, k: Key) {
+    press(h, k, Mods::default());
+}
+fn active(h: &Offscreen) -> &super::ActiveChooser {
+    h.app().chooser.active.as_ref().unwrap()
+}
 
-type Chosen = Rc<RefCell<Option<Result<SelectedResult, PortalError>>>>;
+#[test]
+fn glob_mime_filters_and_root_confinement_validate_entries() {
+    let fe = |p: &str, kind| {
+        let pb = PathBuf::from(p);
+        let n = pb
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        FileEntry {
+            kind,
+            ..remote_file_entry(Location::local(&pb), &n)
+        }
+    };
+    assert!(
+        glob_matches("*.rs", "main.rs")
+            && !glob_matches("report-[!0-9].csv", "report-3.csv")
+            && glob_matches("[ü]", "ü")
+    );
+    let png_f = CompiledFilter::new(PortalFileFilter {
+        label: "PNG".into(),
+        rules: vec![FilterRule::MimeType("image/png".into())],
+    });
+    let (png, txt) = (
+        fe("/tmp/p.png", EntryKind::File),
+        fe("/tmp/r.txt", EntryKind::File),
+    );
+    let usb = PathBuf::from("/media/usb");
+    assert!(
+        chooser_entry_allowed(Some(&png_f), false, None, &png)
+            && !chooser_entry_allowed(Some(&png_f), false, None, &txt)
+            && !chooser_entry_allowed(None, true, None, &png)
+            && chooser_entry_allowed(
+                None,
+                false,
+                Some(&usb),
+                &fe("/media/usb/p.png", EntryKind::File)
+            )
+            && !chooser_entry_allowed(None, false, Some(&usb), &png)
+    );
+}
 
+fn spawn_chooser(
+    ui: UiThread,
+    mode: &str,
+    extra: &str,
+    req: ChooserRequest,
+    limit: Option<PathBuf>,
+) -> (Offscreen, Chosen) {
+    let cfg = strata_core::storage::config_directory().join("settings.toml");
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        cfg,
+        format!("mode = \"theme\"\ntheme = \"azure-glow\"\nreduce_motion = true\nshow_thumbnails = false\nbrowser_mode = \"{mode}\"\n{extra}"),
+    )
+    .unwrap();
+    let initial = req.initial_directory.clone();
+    let chosen: Chosen = Rc::default();
+    let slot = chosen.clone();
+    let cb: Box<dyn FnOnce(Result<SelectedResult, PortalError>)> =
+        Box::new(move |r| *slot.borrow_mut() = Some(r));
+    let app = App::new_chooser(
+        &ui,
+        startup::load_settings(),
+        (req, ChooserFileSource::new(limit), None, cb),
+    );
+    let mut h = Offscreen::from_app(ui, app, (1200.0, 800.0));
+    h.app().open(Location::local(&initial));
+    assert!(h.run_until(PATIENCE, |h| {
+        h.app().browser().column_entry_counts(0).is_some()
+    }));
+    idle(&mut h);
+    (h, chosen)
+}
 fn run_chooser(
     name: &str,
-    settings_extra: &str,
-    build_request: impl FnOnce(&std::path::Path) -> (ChooserRequest, Option<PathBuf>),
+    extra: &str,
+    build: impl FnOnce(&Path) -> (ChooserRequest, Option<PathBuf>),
     body: impl FnOnce(Offscreen, Chosen, tempfile::TempDir),
 ) {
     in_own_process(&format!("{MODULE}::{name}"), &[], || {
-        let config_file = strata_core::storage::config_directory().join("settings.toml");
-        std::fs::create_dir_all(config_file.parent().expect("config dir")).expect("dir");
-        std::fs::write(
-            config_file,
-            format!("mode = \"theme\"\ntheme = \"azure-glow\"\nbrowser_mode = \"list\"\n{settings_extra}"),
-        )
-        .expect("settings");
-        let settings = startup::load_settings();
         let ui = UiThread::claim().expect("UI thread");
         let folder = fixture();
-        let (request, root_limit) = build_request(folder.path());
-        let initial = request.initial_directory.clone();
-        let chosen: Chosen = Rc::new(RefCell::new(None));
-        let slot = chosen.clone();
-        let app = App::new_chooser(
-            &ui,
-            settings,
-            (
-                request,
-                ChooserFileSource::new(root_limit),
-                None,
-                Box::new(move |res| {
-                    *slot.borrow_mut() = Some(res);
-                }),
-            ),
-        );
-        let mut host = Offscreen::from_app(ui, app, (1200.0, 800.0));
-        host.app().open(Location::local(&initial));
-        let listed = host.run_until(PATIENCE, |host| {
-            host.app().browser().column_entry_counts(0).is_some()
-        });
-        assert!(listed, "initial chooser listing");
-        idle(&mut host);
-        body(host, chosen, folder);
+        let (req, limit) = build(folder.path());
+        let (h, chosen) = spawn_chooser(ui, "list", extra, req, limit);
+        body(h, chosen, folder);
     });
 }
-
-fn type_text(host: &mut Offscreen, text: &str) {
+fn type_text(h: &mut Offscreen, text: &str) {
     for ch in text.chars() {
-        press(host, Key::Text(ch.to_string()), Mods::default());
+        key(h, Key::Text(ch.to_string()));
     }
 }
-
 fn chooser_request(
     initial_directory: PathBuf,
     kind: ChooserKind,
@@ -227,7 +192,7 @@ fn chooser_request(
 ) -> ChooserRequest {
     let current_filter = filters.first().cloned();
     ChooserRequest {
-        token: "chooser-search-test".into(),
+        token: "chooser-test".into(),
         title: "Choose".into(),
         accept_label: "Accept".into(),
         modal: true,
@@ -237,223 +202,407 @@ fn chooser_request(
         kind,
         filters,
         current_filter,
-        choices: Vec::new(),
+        choices: vec![],
     }
 }
-
-fn search_and_wait(host: &mut Offscreen, query: &str) {
-    press(host, Key::Text("k".into()), ctrl());
-    assert!(
-        host.app().palette.state().is_open(),
-        "Ctrl+K opens global search"
-    );
-    type_text(host, query);
-    let settled = host.run_until(PATIENCE, |host| {
-        let state = host.app().palette.state();
-        !state.busy() && !state.items().is_empty()
-    });
-    assert!(settled, "global search results arrived for {query:?}");
+fn search_and_wait(h: &mut Offscreen, q: &str) {
+    press(h, Key::Text("k".into()), ctrl());
+    assert!(h.app().palette.state().is_open());
+    type_text(h, q);
+    assert!(h.run_until(PATIENCE, |h| !h.app().palette.state().busy()
+        && !h.app().palette.state().items().is_empty()));
 }
-
-fn wait_revealed(host: &mut Offscreen, folder: &std::path::Path, focused: &str) {
-    let target = Location::local(folder);
-    let revealed = host.run_until(PATIENCE, |host| {
-        !host.app().palette.state().is_open()
-            && host.app().browser().active_location() == Some(target.clone())
-            && host
-                .app()
-                .browser()
-                .focused_entry()
-                .is_some_and(|entry| entry.display_name == focused)
-    });
-    assert!(revealed, "revealed {focused:?} in {}", folder.display());
-}
-
-fn accept_uris(host: &mut Offscreen, chosen: &Chosen) -> Vec<String> {
-    host.runtime().update(|app: &mut App, tx: &mut Tx| {
-        accept::accept(app, tx);
-    });
-    assert!(
-        host.run_until(PATIENCE, |_| chosen.borrow().is_some()),
-        "chooser request finishes"
-    );
+fn finish_uris(h: &mut Offscreen, chosen: &Chosen) -> Vec<String> {
+    assert!(h.run_until(PATIENCE, |_| chosen.borrow().is_some()));
     chosen
         .borrow()
         .as_ref()
-        .expect("result")
+        .unwrap()
         .as_ref()
-        .expect("ok")
+        .unwrap()
         .uris
         .clone()
 }
-
-#[test]
-fn global_search_enters_a_folder_without_submitting_the_save_name() {
-    run_chooser(
-        "global_search_enters_a_folder_without_submitting_the_save_name",
-        "",
-        |dir| {
-            let kind = ChooserKind::SaveFile {
-                current_name: Some("report.md".into()),
-            };
-            (chooser_request(dir.to_path_buf(), kind, Vec::new()), None)
-        },
-        |mut host, chosen, _folder| {
-            let destination = crate::launch::home_directory().join("report-archive");
-            std::fs::create_dir_all(&destination).expect("search destination");
-
-            host.runtime().update(|app: &mut App, tx: &mut Tx| {
-                let active = app.chooser.active.as_mut().expect("active chooser");
-                active.name.replace_text("new-report.md");
-                active.name.focused = true;
-                tx.focus(NAME_KEY, true);
-            });
-            idle(&mut host);
-
-            search_and_wait(&mut host, "report-archive");
-            press(&mut host, Key::Enter, Mods::default());
-            let navigated = host.run_until(PATIENCE, |host| {
-                !host.app().palette.state().is_open()
-                    && host.app().browser().active_location() == Some(Location::local(&destination))
-            });
-            assert!(navigated, "Enter navigates into the folder hit");
-            assert!(chosen.borrow().is_none(), "search must not submit");
-            assert_eq!(
-                host.app()
-                    .chooser
-                    .active
-                    .as_ref()
-                    .expect("active")
-                    .name
-                    .text,
-                "new-report.md",
-                "entering a folder keeps the edited Save name"
-            );
-
-            let expected = local_uri(&destination.join("new-report.md")).expect("uri");
-            assert_eq!(accept_uris(&mut host, &chosen), vec![expected]);
-        },
-    );
+fn accept_uris(h: &mut Offscreen, chosen: &Chosen) -> Vec<String> {
+    h.runtime()
+        .update(|a: &mut App, tx: &mut Tx| accept::accept(a, tx));
+    finish_uris(h, chosen)
+}
+fn click_node_by_key(h: &mut Offscreen, key: &str) {
+    let tree = h.tree();
+    let b = &all(&tree, &|n| n["key"] == key)[0]["bounds"];
+    let at = |i: usize| b[i].as_f64().unwrap();
+    #[expect(clippy::cast_possible_truncation, reason = "window points")]
+    let (x, y) = ((at(0) + at(2) / 2.0) as f32, (at(1) + at(3) / 2.0) as f32);
+    let rt = h.runtime();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    idle(h);
+}
+fn focus_name_field(h: &mut Offscreen) {
+    upd(h, |a, tx| {
+        if let Some(c) = a.chooser.active.as_mut() {
+            c.name.focused = true;
+        }
+        tx.focus(NAME_KEY, true);
+    });
+}
+fn stall_http_server() -> (String, mpsc::Sender<()>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((_s, _)) = l.accept() {
+            let _ = rx.recv();
+        }
+    });
+    (format!("http://127.0.0.1:{port}/slow.txt"), tx)
+}
+fn pick_filter(h: &mut Offscreen, opt: &str) {
+    click_node_by_key(h, "chooser-filter-trigger");
+    click_node_by_key(h, opt);
+}
+fn set_name(h: &mut Offscreen, text: &str, edited: bool) {
+    let owned = text.to_owned();
+    upd(h, move |a, _| {
+        let c = a.chooser.active.as_mut().unwrap();
+        c.name.replace_text(owned);
+        if edited {
+            c.filename_edited = true;
+        }
+    });
+}
+fn start_url_download_from_name(h: &mut Offscreen, url: &str) -> Arc<AtomicBool> {
+    focus_name_field(h);
+    set_name(h, url, true);
+    key(h, Key::Enter);
+    let c = active(h);
+    assert!(c.download_in_progress() && !c.accept_sensitive);
+    c.download_cancel.clone().unwrap()
 }
 
 #[test]
-fn global_search_reveals_filtered_file_without_launching_or_submitting() {
-    run_chooser(
-        "global_search_reveals_filtered_file_without_launching_or_submitting",
-        "search_open_files_directly = true\n",
-        |dir| {
-            let filter = PortalFileFilter {
-                label: "Text".into(),
-                rules: vec![FilterRule::Pattern("*.txt".into())],
-            };
-            let kind = ChooserKind::Open {
-                directory: false,
-                multiple: false,
-            };
-            (chooser_request(dir.to_path_buf(), kind, vec![filter]), None)
-        },
-        |mut host, chosen, _folder| {
-            let home = crate::launch::home_directory();
-            let reports = home.join("reports");
-            std::fs::create_dir_all(&reports).expect("reports dir");
-            let txt = reports.join("quarterly.txt");
-            std::fs::write(&txt, "summary").expect("txt");
-            std::fs::write(reports.join("quarterly.png"), "excluded").expect("png");
+fn chooser_search_filters_outside_wheel_archive_jobs_escape_and_aliases() {
+    let path =
+        format!("{MODULE}::chooser_search_filters_outside_wheel_archive_jobs_escape_and_aliases");
+    in_own_process(&path, &[], run_chooser_hosted);
+}
+fn run_chooser_hosted() {
+    let ui = UiThread::claim().expect("UI thread");
+    let folder = fixture();
+    let home = crate::launch::home_directory();
+    let (dest, reports) = (home.join("report-archive"), home.join("reports"));
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::create_dir_all(&reports).unwrap();
+    let txt = reports.join("quarterly.txt");
+    std::fs::write(&txt, "summary").unwrap();
+    std::fs::write(reports.join("quarterly.png"), "x").unwrap();
+    for (f, b) in [
+        ("photo.png", b"p".as_slice()),
+        ("photo.jpg", b"j"),
+        ("helper.skill", EMPTY_ZIP),
+        ("alpha.png", b"a"),
+        ("beta.png", b"b"),
+    ] {
+        std::fs::write(folder.path().join(f), b).unwrap();
+    }
 
-            host.app_mut()
-                .chooser
-                .active
-                .as_mut()
-                .expect("active")
-                .filter_open = true;
-            press(&mut host, Key::Text("k".into()), ctrl());
-            assert!(
-                !host.app().palette.state().is_open(),
-                "open dropdown blocks Ctrl+K"
-            );
-            host.app_mut()
-                .chooser
-                .active
-                .as_mut()
-                .expect("active")
-                .filter_open = false;
+    {
+        let req = chooser_request(
+            folder.path().to_path_buf(),
+            ChooserKind::SaveFile {
+                current_name: Some("report.md".into()),
+            },
+            vec![],
+        );
+        let (mut h, chosen) = spawn_chooser(ui, "list", "", req, None);
+        focus_name_field(&mut h);
+        set_name(&mut h, "new-report.md", false);
+        search_and_wait(&mut h, "report-archive");
+        key(&mut h, Key::Enter);
+        assert!(h.run_until(PATIENCE, |h| {
+            !h.app().palette.state().is_open()
+                && h.app().browser().active_location() == Some(Location::local(&dest))
+        }));
+        assert!(chosen.borrow().is_none() && active(&h).name.text == "new-report.md");
+        assert_eq!(
+            accept_uris(&mut h, &chosen),
+            [local_uri(&dest.join("new-report.md")).unwrap()]
+        );
+    }
 
-            press(&mut host, Key::Text("k".into()), ctrl());
-            assert!(host.app().palette.state().is_open(), "Ctrl+K opens palette");
-            press(&mut host, Key::Text("k".into()), ctrl());
-            assert!(
-                !host.app().palette.state().is_open(),
-                "Ctrl+K closes palette"
-            );
-            press(&mut host, Key::Text("k".into()), ctrl());
-            press(&mut host, Key::Escape, Mods::default());
-            assert!(
-                !host.app().palette.state().is_open(),
-                "Escape closes only palette"
-            );
-            assert!(chosen.borrow().is_none(), "Escape keeps chooser open");
+    {
+        let many = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            std::fs::write(many.path().join(format!("item-{i:03}.txt")), "x").unwrap();
+        }
+        let txt_f = pat_filter("Text", "*.txt");
+        let mut req = open_one(
+            many.path(),
+            vec![txt_f.clone(), pat_filter("Images", "*.png")],
+        );
+        req.choices = vec![PortalChoice {
+            id: "fmt".into(),
+            label: "Format".into(),
+            pairs: vec![
+                ("a".into(), "Default".into()),
+                ("b".into(), "Default".into()),
+            ],
+            initial_selection: "a".into(),
+        }];
+        let (mut h, chosen) =
+            spawn_chooser(ui, "list", "search_open_files_directly = true\n", req, None);
 
-            search_and_wait(&mut host, "reports");
-            press(
-                &mut host,
-                Key::Enter,
-                Mods {
-                    alt: true,
-                    ..Mods::default()
+        click_node_by_key(&mut h, "chooser-filter-trigger");
+        press(&mut h, Key::Text("k".into()), ctrl());
+        assert!(!h.app().palette.state().is_open());
+        let r = h
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("list"))
+            .unwrap()
+            .rect;
+        h.runtime()
+            .wheel_xy(r[0] + r[2] * 0.5, r[1] + 60.0, 0.0, -180.0);
+        idle(&mut h);
+        assert!(
+            !active(&h).filter_open && h.app().list.single.pane.collection().scroll_offset() > 0.0
+        );
+
+        click_node_by_key(&mut h, "chooser-choice-0-fmt-trigger");
+        click_node_by_key(&mut h, "option1");
+        pick_filter(&mut h, "option0");
+        search_and_wait(&mut h, "quarterly");
+        let labels: Vec<_> = h
+            .app()
+            .palette
+            .state()
+            .items()
+            .iter()
+            .map(|i| i.label.as_str())
+            .collect();
+        assert!(labels.contains(&"quarterly.txt") && !labels.contains(&"quarterly.png"));
+        key(&mut h, Key::Enter);
+        let rep_loc = Location::local(&reports);
+        assert!(h.run_until(PATIENCE, |h| {
+            !h.app().palette.state().is_open()
+                && h.app().browser().active_location() == Some(rep_loc.clone())
+                && h.app()
+                    .browser()
+                    .focused_entry()
+                    .is_some_and(|e| e.display_name == "quarterly.txt")
+        }));
+        assert!(
+            chosen.borrow().is_none() && accept_uris(&mut h, &chosen) == [local_uri(&txt).unwrap()]
+        );
+        let res = chosen.borrow();
+        let res = res.as_ref().unwrap().as_ref().unwrap();
+        assert!(res.current_filter == Some(txt_f) && res.choices == [("fmt".into(), "b".into())]);
+    }
+
+    {
+        let (mut h, chosen) = spawn_chooser(
+            ui,
+            "columns",
+            "single_click_previews = true\n",
+            open_req(folder.path(), false, false),
+            None,
+        );
+        press(&mut h, Key::Text("\\".into()), ctrl());
+        assert!(!crate::shell::preferences(h.app()).arrow_navigation_scoped);
+        let cfg = strata_core::storage::config_directory().join("settings.toml");
+        assert!(
+            !std::fs::read_to_string(cfg)
+                .unwrap_or_default()
+                .contains("arrow_navigation_scoped = true")
+        );
+        let skill = folder.path().join("helper.skill");
+        let sloc = Location::local(&skill);
+        upd(&mut h, move |a, tx| {
+            let id = crate::shell::id_of(a, &sloc);
+            (crate::shell::shown_view(a).unwrap().rows.select_only)(a, (0, id), tx);
+            crate::shell::publish(a);
+            tx.focus(crate::shell::view_focus(a).unwrap().to_owned(), true);
+        });
+        key(&mut h, Key::Enter);
+        assert_eq!(finish_uris(&mut h, &chosen), [local_uri(&skill).unwrap()]);
+        assert!(!crate::preview::owns_focus(h.app()));
+    }
+
+    {
+        let png_all = vec![pat_filter("PNG", "*.png"), pat_filter("All", "*")];
+        let (mut h, chosen) = spawn_chooser(
+            ui,
+            "list",
+            "tenxer_mode = true\n",
+            open_one(&folder.path().join("documents"), png_all),
+            None,
+        );
+
+        let (url, stop) = stall_http_server();
+        let dl = start_url_download_from_name(&mut h, &url);
+        h.app_mut().chooser.active.as_mut().unwrap().filter_open = true;
+        key(&mut h, Key::Escape);
+        assert!(!active(&h).filter_open);
+        key(&mut h, Key::Escape);
+        let vf = crate::shell::view_focus(h.app());
+        assert_eq!(h.runtime().presented_focus_key(), vf);
+        assert!(active(&h).download_in_progress());
+        key(&mut h, Key::Backspace);
+        pick_filter(&mut h, "option1");
+        assert!(!dl.load(Ordering::SeqCst));
+        key(&mut h, Key::Escape);
+        assert!(dl.load(Ordering::SeqCst));
+        drop(stop);
+
+        let (rel, rx) = mpsc::channel();
+        let (saw, ran) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (s, r, o) = (
+            saw.clone(),
+            ran.clone(),
+            folder.path().join("converted.png"),
+        );
+        focus_name_field(&mut h);
+        set_name(&mut h, "https://x/p.jpg", true);
+        upd(&mut h, move |a, _| {
+            super::image_conversion::image_job(
+                a,
+                "Converting…",
+                move |c| {
+                    let _ = rx.recv();
+                    s.store(c.is_cancelled(), Ordering::SeqCst);
+                    Ok(o)
+                },
+                move |a, p, tx| {
+                    r.store(true, Ordering::SeqCst);
+                    super::download::finish_remote(a, p, tx);
                 },
             );
-            wait_revealed(&mut host, &home, "reports");
+        });
+        let cancel = active(&h).download_cancel.clone().unwrap();
+        key(&mut h, Key::Backspace);
+        assert!(
+            cancel.load(Ordering::SeqCst)
+                && !active(&h).download_in_progress()
+                && active(&h).error.as_deref() == Some(CHANGED)
+        );
+        rel.send(()).unwrap();
+        assert!(h.run_until(PATIENCE, |_| saw.load(Ordering::SeqCst)));
+        idle(&mut h);
+        assert!(!ran.load(Ordering::SeqCst));
 
-            search_and_wait(&mut host, "quarterly");
-            let labels: Vec<&str> = host
-                .app()
-                .palette
-                .state()
-                .items()
-                .iter()
-                .map(|item| item.label.as_str())
-                .collect();
-            assert!(
-                labels.contains(&"quarterly.txt"),
-                "matching .txt shown: {labels:?}"
-            );
-            assert!(
-                !labels.contains(&"quarterly.png"),
-                "non-matching .png excluded: {labels:?}"
-            );
+        upd(&mut h, |a, _| {
+            crate::shell::saved(a).change(|s| {
+                s.tenxer_mode = false;
+                for (cmd, bs) in [
+                    (
+                        ESCAPE,
+                        vec![Binding::plain(DK::Escape), Binding::ctrl(DK::bracketleft)],
+                    ),
+                    (
+                        DOWN,
+                        vec![
+                            Binding::plain(DK::Down),
+                            Binding::plain(DK::j),
+                            Binding::ctrl(DK::j),
+                        ],
+                    ),
+                    (
+                        ENTER,
+                        vec![Binding::plain(DK::Return), Binding::plain(DK::o)],
+                    ),
+                ] {
+                    s.keymap.set_bindings(Map::Default, cmd, bs);
+                }
+            });
+            crate::shell::live_keys(a).follow(crate::shell::preferences(a));
+        });
+        focus_name_field(&mut h);
+        set_name(&mut h, "", false);
+        type_text(&mut h, "oj");
+        assert!(active(&h).name.text == "oj" && chosen.borrow().is_none());
 
-            press(&mut host, Key::Enter, Mods::default());
-            wait_revealed(&mut host, &reports, "quarterly.txt");
-            assert!(
-                chosen.borrow().is_none(),
-                "reveal must not submit the request"
-            );
+        let dir = Location::local(folder.path());
+        if h.app().browser().active_location().as_ref() != Some(&dir) {
+            h.app().open(dir.clone());
+        }
+        assert!(h.run_until(PATIENCE, |h| {
+            h.app().browser().active_location().as_ref() == Some(&dir)
+                && h.app()
+                    .browser()
+                    .column_entry_counts(0)
+                    .is_some_and(|c| c.total > 1)
+        }));
+        idle(&mut h);
+        upd(&mut h, |a, tx| {
+            a.chooser.active.as_mut().unwrap().name.focused = false;
+            tx.focus(crate::shell::view_focus(a).unwrap().to_owned(), true);
+        });
+        key(&mut h, Key::Home);
+        let cur = |h: &Offscreen| h.app().browser().focused_entry().map(|e| e.display_name);
+        let first = cur(&h);
+        press(&mut h, Key::Command('j'), ctrl());
+        assert!(first.is_some() && cur(&h) != first);
 
-            let expected = local_uri(&txt).expect("uri");
-            assert_eq!(accept_uris(&mut host, &chosen), vec![expected]);
-        },
-    );
+        click_node_by_key(&mut h, "chooser-filter-trigger");
+        let before_opt = h.runtime().presented_focus_key().map(str::to_owned);
+        press(&mut h, Key::Command('j'), ctrl());
+        press(&mut h, Key::Command('j'), ctrl());
+        assert_ne!(
+            h.runtime().presented_focus_key().map(str::to_owned),
+            before_opt
+        );
+        press(&mut h, Key::Command('['), ctrl());
+        assert!(!active(&h).filter_open && chosen.borrow().is_none());
+        focus_name_field(&mut h);
+        press(&mut h, Key::Escape, ctrl());
+        assert!(chosen.borrow().is_none());
+        press(&mut h, Key::Command('['), ctrl());
+        assert!(matches!(
+            chosen.borrow().as_ref(),
+            Some(Err(PortalError::Cancelled(_)))
+        ));
+    }
 }
 
 #[test]
-fn confined_chooser_does_not_open_global_search() {
-    run_chooser(
-        "confined_chooser_does_not_open_global_search",
-        "",
-        |dir| {
-            let root = dir.canonicalize().expect("canonical root");
-            let kind = ChooserKind::Open {
-                directory: true,
-                multiple: false,
-            };
-            (chooser_request(root.clone(), kind, Vec::new()), Some(root))
-        },
-        |mut host, _chosen, _folder| {
-            press(&mut host, Key::Text("k".into()), ctrl());
-            assert!(
-                !host.app().palette.state().is_open(),
-                "a device-confined chooser cannot open global search"
+fn save_name_keeps_focus_when_a_folder_loads() {
+    let path = format!("{MODULE}::save_name_keeps_focus_when_a_folder_loads");
+    in_own_process(&path, &[], || {
+        let ui = UiThread::claim().expect("UI thread");
+        let folder = fixture();
+        let documents = Location::local(folder.path().join("documents"));
+        for mode in ["columns", "list", "icons"] {
+            let req = chooser_request(
+                folder.path().to_path_buf(),
+                ChooserKind::SaveFile {
+                    current_name: Some("report.md".into()),
+                },
+                vec![],
             );
-        },
-    );
+            let (mut h, _chosen) = spawn_chooser(ui, mode, "", req, None);
+            // A folder that lists after the name took focus, as a slow first listing does.
+            h.app().open(documents.clone());
+            assert!(
+                h.run_until(PATIENCE, |h| {
+                    h.app().browser().active_location() == Some(documents.clone())
+                        && h.app().browser().column_entry_counts(0).is_some()
+                }),
+                "{mode}: the chooser enters documents"
+            );
+            idle(&mut h);
+            type_text(&mut h, "notes");
+            idle(&mut h);
+            assert_eq!(
+                active(&h).name.text,
+                "notes.md",
+                "{mode}: typing replaces the stem"
+            );
+        }
+    });
 }

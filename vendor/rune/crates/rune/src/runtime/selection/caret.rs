@@ -7,30 +7,23 @@ use super::*;
 pub(in crate::runtime) struct CaretFollowCheck {
     path: String,
     text: crate::edit::Wiped,
-    anchor: usize,
-    focus: usize,
+    carets: Vec<crate::Caret>,
     affinity: parley::Affinity,
 }
 
 impl CaretFollowCheck {
     pub(in crate::runtime) fn new(path: String, edit: &crate::TextEdit) -> Self {
-        let (a, b) = edit.range();
-        let (anchor, focus) = if edit.anchor <= edit.focus { (a, b) } else { (b, a) };
         Self {
             path,
             text: crate::edit::Wiped(edit.text.clone()),
-            anchor,
-            focus,
+            carets: edit.carets(),
             affinity: edit.affinity,
         }
     }
 
     pub(in crate::runtime) fn changed(&self, path: &str, edit: &crate::TextEdit) -> bool {
         if self.path != path { return false; }
-        let (a, b) = edit.range();
-        let (anchor, focus) = if edit.anchor <= edit.focus { (a, b) } else { (b, a) };
-        self.anchor != anchor
-            || self.focus != focus
+        self.carets != edit.carets()
             || self.affinity != edit.affinity
             || self.text.as_str() != edit.text.as_str()
     }
@@ -48,8 +41,15 @@ pub(crate) struct TextInputState {
     pub(super) links: links::LinkState,
     /// Multi-click and drag selection state for `text_input`.
     pub(in crate::runtime) input_click: input_click::InputClick,
+    /// Native touch selection handle drag state (`touch_ui`).
+    pub(in crate::runtime) handle_drag: super::touch_ui::HandleDrag,
+    /// Monotonic counter bumped on touch taps / field-menu opens / caret-handle releases so the
+    /// touch selection host knows when to show the 4-second caret handle.
+    pub(in crate::runtime) touch_selection_rev: u64,
     /// Sideways scroll of focused single-line fields, in points, keyed by node path.
     pub(crate) input_scroll: HashMap<String, f32>,
+    /// Explicit state machine (`selection::blink`) for focused-caret blinking.
+    pub(in crate::runtime) caret_blink: super::blink::CaretBlink,
     /// The focused field's caret (path, window rect) the next view sees through `Cx::caret`.
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     /// The last view read the caret, so it re-runs when the caret moves.
@@ -64,8 +64,13 @@ pub(crate) struct TextInputState {
     app_ime_comp: app_ime::AppComposition,
     /// The `El::ime_cursor` that has the input method asks for Option as Alt (`El::ime_option_as_alt` / `El::ime_option_as_alt_mode`).
     pub(crate) ime_option_as_alt: crate::OptionAsAlt,
+    /// Content purpose hint advertised by the active `El::ime_cursor` (`El::ime_purpose`).
+    pub(crate) ime_purpose: crate::ImePurpose,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
+    /// A finger tap landed on an editable text field since the host last polled it, so mobile
+    /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
+    pub(crate) field_tap: bool,
     /// The focused spellchecked field's word at the caret (`spell::pause`).
     pub(in crate::runtime) spell_watch: Option<crate::spell::pause::Watch>,
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
@@ -81,6 +86,7 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) copy_image_callbacks: Vec<(u64, crate::el::CopyImageFn)>,
     /// The plain text and pill ranges of this runtime's last copy that held pills, for web
     /// clipboard pastes where the OS worker does not own the pasteboard.
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
     pub(in crate::runtime) next_clipboard_read: u64,
     pub(crate) clear_secret_request: bool,
@@ -99,14 +105,19 @@ impl TextInputState {
             sel_heard: Default::default(),
             links: Default::default(),
             input_click: Default::default(),
+            handle_drag: Default::default(),
+            touch_selection_rev: 0,
             input_scroll: HashMap::default(),
+            caret_blink: Default::default(),
             caret: None,
             caret_watch: false,
             caret_follow: false,
             caret_follow_check: None,
             app_ime_comp: Default::default(),
             ime_option_as_alt: crate::OptionAsAlt::None,
+            ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
+            field_tap: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),
@@ -195,6 +206,11 @@ impl TextInputState {
     pub(in crate::runtime) fn set_shift(&mut self, shift: bool) {
         self.selectable.shift = shift;
     }
+
+    #[inline]
+    pub(in crate::runtime) fn bump_touch_selection_rev(&mut self) {
+        self.touch_selection_rev = self.touch_selection_rev.wrapping_add(1);
+    }
 }
 
 impl RuntimeCore {
@@ -257,6 +273,19 @@ impl RuntimeCore {
         let n = &nodes[i];
         if let Some(inp) = n.input.as_ref() {
             if !inp.edit.focused { return None; }
+            if let Some(g) = inp.geometry.as_deref() {
+                let spec = n.text.as_ref()?;
+                let [x, y, h] = crate::el::TextGeometryLine::caret(g, &spec.content, caret_index(&inp.edit, &spec.content))?;
+                // From where the field is drawn (an ancestor's offset or live offset included), as
+                // its input method area and screen-reader runs are: the layout box leaves those
+                // out, and put the caret above the drawn line. The layout box before a first paint.
+                if let Some(r) = self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0) {
+                    let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+                    return Some([r[0] + x * z, r[1] + y * z, 1.5, h * z]);
+                }
+                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
+                return Some([t[0] + x, t[1] + self.stack_row_dy(nodes, i) + y, 1.5, h]);
+            }
             let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
@@ -305,7 +334,11 @@ impl RuntimeCore {
                 let a = usize::from(!horizontal);
                 let mut start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
                 let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
-                if !horizontal && let Some((vis_top, vis_bottom)) = self.host.visual_viewport_y {
+                let visible_y = self.host.visual_viewport_y.or_else(|| {
+                    let kb = self.host.keyboard_inset();
+                    (kb > 0.0).then(|| (0.0, (self.viewport.1 - kb).max(0.0)))
+                });
+                if !horizontal && let Some((vis_top, vis_bottom)) = visible_y {
                     let zoom = self.host.zoom().max(1e-3);
                     let clipped_start = start.max(vis_top / zoom);
                     let clipped_end = end.min(vis_bottom / zoom);

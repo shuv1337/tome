@@ -370,6 +370,7 @@ fn spawn_device_mount(
         window_later.clone(),
         OperationOptions {
             encrypted,
+            host_key: false,
             supplied: credentials,
             on_prompt_open: Some(Rc::new(move || {
                 dismiss_unlock_progress(&dismiss_later, &dismiss_keys);
@@ -382,8 +383,10 @@ fn spawn_device_mount(
             on_unmount_progress: None,
         },
     );
+    let activity = shell::begin_activity_later(window_later.clone(), tr("Connecting…"));
     glib::MainContext::default().spawn_local(async move {
         let result = mount.device.run(bound.operation()).await;
+        drop(activity);
         let outcome = bound.finish(result);
         finish_device_mount(window_later, mount, outcome);
     });
@@ -432,7 +435,7 @@ fn open_unlocked_identity(window_later: WeakLater<App>, mount: DeviceMount) {
     let row_id = mount.row_id;
     if let Some(later) = window_later.upgrade() {
         later.then(move |app: &mut App, tx: &mut Tx| {
-            super::refresh(app);
+            super::refresh(app, Some(tx));
             if let Some(location) = location {
                 invalidate_mount_snapshot();
                 match unlock_view_follow_up(
@@ -477,8 +480,8 @@ fn handle_device_mount_error(
         refresh_all_sidebars();
         let message = (!mount_error_is_cancelled(&error)).then(|| gio_device_error_message(&error));
         if let Some(later) = window_later.upgrade() {
-            later.then(move |app: &mut App, _: &mut Tx| {
-                super::refresh(app);
+            later.then(move |app: &mut App, tx: &mut Tx| {
+                super::refresh(app, Some(tx));
                 if let Some(message) = message {
                     error_dialog::show(app, Error::new(tr("Unable to mount volume"), message));
                 }
@@ -532,9 +535,24 @@ fn prompt_device_retry(
     });
 }
 
+pub(super) async fn run_foreign_mount_wait<Fut>(
+    window_later: WeakLater<App>,
+    wait: Fut,
+) -> ForeignVolumeWaitOutcome
+where
+    Fut: std::future::Future<Output = ForeignVolumeWaitOutcome>,
+{
+    let _activity = shell::begin_activity_later(window_later, tr("Connecting…"));
+    wait.await
+}
+
 fn await_foreign_mount(window_later: WeakLater<App>, mount: DeviceMount) {
     glib::MainContext::default().spawn_local(async move {
-        let outcome = mount.device.wait_for_foreign_mount(&mount.waited).await;
+        let outcome = run_foreign_mount_wait(
+            window_later.clone(),
+            mount.device.wait_for_foreign_mount(&mount.waited),
+        )
+        .await;
         let successor = foreign_wait_successor(outcome, &mount.waited);
         match foreign_volume_wait_follow_up(outcome, mount.attempt.already_waited, successor) {
             ForeignVolumeWaitFollowUp::Navigate => open_unlocked_identity(window_later, mount),
@@ -612,8 +630,8 @@ fn await_started_drive_volume(window_later: WeakLater<App>, mount: DeviceMount) 
             mount.guard.finish();
             refresh_all_sidebars();
             if let Some(later) = window_later.upgrade() {
-                later.then(move |app: &mut App, _: &mut Tx| {
-                    super::refresh(app);
+                later.then(move |app: &mut App, tx: &mut Tx| {
+                    super::refresh(app, Some(tx));
                     error_dialog::show(
                         app,
                         Error::new(

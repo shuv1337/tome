@@ -123,11 +123,7 @@ pub(super) fn viewer(
 ) -> Viewer {
     match PdfViewer::open(entry, first, text) {
         Ok(pdf) => Viewer::Pdf(Box::new(pdf)),
-        Err(detail) => Viewer::Message {
-            title: tr("Preview unavailable"),
-            detail: Some(detail),
-            can_open: false,
-        },
+        Err(detail) => Viewer::unavailable(Some(detail), false),
     }
 }
 
@@ -194,6 +190,7 @@ pub(super) fn labels() -> PdfLabels {
 pub(super) fn build_view(app: &App, cx: &mut Cx<App>) -> El {
     PdfView::new(pdf_ref, pdf_mut)
         .labels(labels())
+        .open_button(!app.browser.is_chooser_mode())
         // The key map's reset is [`RESET`]'s, at the window's stage.
         .reset_key(|_| false)
         .on_intent(on_intent)
@@ -316,16 +313,16 @@ fn on_text_index(
     match result {
         Ok(index) => {
             pdf.text_index = TextIndexState::Loaded;
-            pdf.state.set_page_texts(index.pages);
+            pdf.state.set_page_texts(index.pages, index.truncated);
             let _ = pdf.state.flush(tx);
         }
         Err(error) => {
             tracing::debug!(
                 %error,
-                "single-pass PDF text extraction failed; falling back to per-page text"
+                "single-pass PDF text extraction failed; searching rendered pages only"
             );
             pdf.text_index = TextIndexState::Failed;
-            pdf.state.set_text_index_loading(None);
+            pdf.state.set_text_index_failed();
         }
     }
     pump(app);
@@ -409,8 +406,21 @@ fn on_page(app: &mut App, (id, ticket): (u64, Ticket), event: PreviewEvent, tx: 
                 png, text_layer, ..
             },
             ..
-        }) => (png, text_layer),
+        }) => {
+            app.preview.loader.reset_held_retry();
+            (png, text_layer)
+        }
         PreviewEvent::Progress { .. } => return false,
+        PreviewEvent::Failed { message, .. }
+            if message == strata_core::file_activity::HELD_FOR_OPERATION =>
+        {
+            if let Some(entry) = viewer_mut(app, id).map(|pdf| pdf.entry.clone())
+                && super::load::handle_held_for_operation(app, &entry, tx)
+            {
+                return true;
+            }
+            return land(app, (id, ticket), PageReply::Failed, tx);
+        }
         _ => return land(app, (id, ticket), PageReply::Failed, tx),
     };
     if ticket.kind() == RenderKind::TextOnly {

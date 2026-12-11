@@ -30,10 +30,7 @@ impl El {
 
     /// [`El::pill`] for several ranges.
     pub fn pills(mut self, pills: impl IntoIterator<Item = (Range<usize>, PillStyle)>) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         for (r, st) in pills {
             let ok = r.start < r.end && t.content.is_char_boundary(r.start) && t.content.is_char_boundary(r.end) && r.end <= t.content.len();
             let (start, end) = (r.start as u32, r.end as u32);
@@ -78,10 +75,7 @@ impl El {
     /// # ;
     /// ```
     pub fn pill_with_image(mut self, range: Range<usize>, style: PillStyle, image: crate::Pixels) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         let ok = range.start < range.end
             && t.content.is_char_boundary(range.start)
             && t.content.is_char_boundary(range.end)
@@ -127,10 +121,7 @@ impl El {
     /// # ;
     /// ```
     pub fn inline_icon(mut self, at: usize, icon: InlineIcon) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         if at >= t.content.len() || !t.content.is_char_boundary(at) {
             return self;
         }
@@ -162,10 +153,7 @@ impl El {
     /// # ;
     /// ```
     pub fn inline_image(mut self, range: Range<usize>, image: InlineImage) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         let c = &t.content;
         let ok = range.start < range.end
             && range.end <= c.len()
@@ -179,10 +167,11 @@ impl El {
         let at = t.cold.pills.partition_point(|p| p.start < start);
         let bare = Some(Box::new(image.into_bare()));
         t.cold.pills.insert(at, PillChip { start, end, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare });
+        t.shape = None;
         self
     }
 
-    /// Draws an [`InlineImage`](crate::InlineImage) in place of a [`Mark::Pill`](crate::Mark::Pill)'s
+    /// Draws an [`InlineImage`] in place of a [`Mark::Pill`](crate::Mark::Pill)'s
     /// label inside a [`text_input`](crate::text_input), by the pill's id (`None`: draw the pill
     /// as a regular chip).
     ///
@@ -277,18 +266,67 @@ impl El {
         t.shape = None;
         self
     }
+
+    /// Places `child` (such as a chat timestamp or read receipt) at the trailing edge of this
+    /// text element's last line when it fits alongside the line's text with at least `gap` points
+    /// between them, or on a new line directly below the text aligned to the trailing edge when it
+    /// does not fit or when the last line is right-to-left.
+    ///
+    /// Measured and placed in the single layout pass with zero extra text shaping, so the element's
+    /// height is exact on frame 1 (growing only when `child` is taller than the last line or moves
+    /// to its own line below). `child` keeps full painting, hit testing, keyboard focus, and
+    /// accessibility; selection and copy over the paragraph do not include it. Calling this again
+    /// replaces the previous trailing element. On a [`text_input`](crate::text_input) or non-text
+    /// element, this is a no-op.
+    ///
+    /// ```
+    /// # use rune::{TextStyle, text};
+    /// let meta = TextStyle::new(11.0, 400.0).lh(14.0);
+    /// let _msg = text("See you at noon!")
+    ///     .w(240.0)
+    ///     .wrap()
+    ///     .trailing_on_last_line(8.0, text("12:34").font(meta));
+    /// ```
+    pub fn trailing_on_last_line(mut self, gap: f32, child: El) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let memo_len = self.memo_children().map_or(0, |m| m.children.len());
+        let has_memo = self.memo.is_some();
+        let Some(t) = self.text.as_mut() else { return self };
+        let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
+            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
+        }
+        if let Some(prev) = t.cold.trailing_last_line
+            && !has_memo
+            && (prev.child as usize) < self.children.len()
+        {
+            self.children[prev.child as usize] = child;
+            t.cold.trailing_last_line = Some(crate::el::TrailingLastLine { gap, child: prev.child });
+        } else {
+            self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
+            let ord = memo_len + self.children.len();
+            self.children.push(child);
+            t.cold.trailing_last_line = Some(crate::el::TrailingLastLine { gap, child: ord as u32 });
+        }
+        self
+    }
 }
 
 /// An image set in text by [`El::inline_image`] or in a field pill by [`El::pill_inline_image`]:
 /// `width` points wide, `ascent` points above the baseline and `descent` below it, the image
-/// scaled to fit that box.
+/// scaled to fit that box. Fractional point metrics are kept without rounding to whole device
+/// pixels so formulas and inline pictures sit accurately on the text baseline.
 #[derive(Clone, Debug)]
 pub struct InlineImage {
     pixels: crate::Pixels,
     width: f32,
     ascent: f32,
     descent: f32,
+    rise: f32,
     bleed: f32,
+    label: Option<String>,
 }
 
 fn points(v: f32) -> f32 {
@@ -297,7 +335,14 @@ fn points(v: f32) -> f32 {
 
 impl InlineImage {
     pub fn new(pixels: crate::Pixels, width: f32, ascent: f32, descent: f32) -> Self {
-        Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), bleed: 0.0 }
+        Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), rise: 0.0, bleed: 0.0, label: None }
+    }
+    /// Shifts the image vertically relative to the text baseline in points: positive values raise
+    /// the box upward above the baseline and negative values lower it below. Non-finite values
+    /// become `0.0`.
+    pub fn rise(mut self, points: f32) -> Self {
+        self.rise = if points.is_finite() { points } else { 0.0 };
+        self
     }
     /// Draws the image `points` past each edge of its box, for an image with clear margins
     /// (rendered math's padding) that the line shouldn't make room for.
@@ -305,15 +350,25 @@ impl InlineImage {
         self.bleed = self::points(points);
         self
     }
+    /// Accessible text spoken by assistive technology in place of the replaced bytes (such as a
+    /// formula's TeX source or an inline image's alt text). Substituted directly into the text's
+    /// accessible value, name-from-content and `TextRun`s without emitting a duplicate sibling
+    /// `Role::Image` node. Selection, copy and find still see the replaced bytes. An empty label
+    /// is treated as none.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        self.label = (!label.is_empty()).then_some(label);
+        self
+    }
     pub(crate) fn into_bare(self) -> BareIcon {
-        let Self { pixels, width, ascent, descent, bleed } = self;
+        let Self { pixels, width, ascent, descent, rise, bleed, label } = self;
         BareIcon {
             size: 0.0,
             gap: 0.0,
             radius: 0.0,
             image: Some(pixels),
-            replace: Some(Replace { width, ascent, descent, bleed }),
-            label: None,
+            replace: Some(Replace { width, ascent, descent, rise, bleed }),
+            label,
             help: None,
         }
     }
@@ -391,5 +446,7 @@ pub(crate) fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> 
     crate::text::flatten_spans(&all)
 }
 
+#[cfg(test)]
+mod inline_image_tests;
 #[cfg(test)]
 mod tests;

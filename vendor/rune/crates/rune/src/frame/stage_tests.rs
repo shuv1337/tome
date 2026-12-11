@@ -326,6 +326,7 @@ fn runtime_frame_text_warm_glyph_atlas_and_system_fallback_emit_balanced_stages(
     );
 
     // 5. System font fallback emits SystemFontFallback even after first-frame marks are closed.
+    let _marks = crate::marks::test_scope();
     let _ = crate::marks::presented();
     events.borrow_mut().clear();
     {
@@ -360,7 +361,7 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
         app,
         crate::tooling::Args { snap: Some(snap.clone()), at: Some(0.05), fps: 30.0, scale: Some(1.0), ..Default::default() },
     );
-    let _ = std::fs::remove_file(snap);
+    std::fs::remove_file(snap).ok();
 
     let encoded = encoded.borrow();
     assert!(!encoded.is_empty());

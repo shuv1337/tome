@@ -8,8 +8,11 @@ use rune_kit::{Kit, Type};
 use crate::look::{Families, IconSizes, Look, Ramp};
 use crate::shape::Steps;
 
+mod gtk;
 #[cfg(test)]
 mod tests;
+
+pub use gtk::{gtk_line, gtk_ui, hinted};
 
 /// The interface text size in px.
 pub const TEXT_SIZE: Steps = Steps {

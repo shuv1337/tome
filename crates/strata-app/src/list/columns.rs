@@ -40,14 +40,15 @@ fn saved(id: &ColumnId) -> Option<ListColumnId> {
         .find(|column| self::id(*column) == *id)
 }
 
-pub(crate) fn is_visible(settings: &Preferences, column: ListColumnId) -> bool {
-    if column == ListColumnId::Name {
-        return true;
-    }
-    if column.definition().optional {
-        settings.list_shown_columns.contains(&column)
-    } else {
-        !settings.list_hidden_columns.contains(&column)
+pub(super) fn skeleton_bar_width(column_id: &str) -> f32 {
+    match saved(&ColumnId::new(column_id)) {
+        Some(ListColumnId::Name) => strata_components::skeleton::LIST_NAME_MAX_WIDTH,
+        Some(ListColumnId::Mode) => 60.0,
+        Some(ListColumnId::Size) => 38.0,
+        Some(ListColumnId::Type) => 56.0,
+        Some(ListColumnId::Modified | ListColumnId::Created) => 94.0,
+        Some(ListColumnId::Duration | ListColumnId::Dimensions) => 55.0,
+        None => 56.0,
     }
 }
 
@@ -75,6 +76,8 @@ pub(super) fn menu_labels() -> ListTableLabels {
     labels.heading = tr("COLUMNS");
     labels.fixed = Some(tr("The Name column cannot be hidden"));
     labels.reset = tr("Reset to default columns");
+    labels.sorted_ascending = tr("Sorted ascending");
+    labels.sorted_descending = tr("Sorted descending");
     labels
 }
 
@@ -109,7 +112,7 @@ fn kind(app: &App, rcx: &RowCx<'_>) -> Cell {
         Some(details::type_cell(
             listing.location(),
             row.entry_kind(),
-            row.name(),
+            rcx.entry.shown_name(),
         ))
     });
     metadata_cell(app, text)
@@ -147,13 +150,11 @@ pub(super) fn cells_version(app: &App, rcx: &RowCx<'_>) -> u64 {
 }
 
 pub(super) fn row_tooltip(
-    app: &App,
+    _: &App,
     rcx: &RowCx<'_>,
     truncated: &dyn Fn() -> bool,
 ) -> Option<String> {
-    let include_date = !app.list.layout.is_visible(&id(ListColumnId::Modified));
-    let facts = row(app, rcx).map(Row::facts);
-    details::entry_tooltip(rcx.entry.name, facts, include_date, truncated)
+    details::entry_tooltip_text(rcx.entry.shown_name(), truncated(), None)
 }
 
 fn build_column(column: ListColumnId, title: String) -> TableColumn<App> {

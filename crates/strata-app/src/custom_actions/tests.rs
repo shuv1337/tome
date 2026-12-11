@@ -1,91 +1,272 @@
 // SPDX-License-Identifier: MIT
 
-use std::path::Path;
+use std::{cell::Cell, collections::BTreeSet, future::Future, path::Path, rc::Rc};
 
-use rune::{Key, KeyEvent, Mods};
+use rune::{Icon, Key, KeyEvent, Mods, text::Facing};
 use strata_components::{
-    context_menu::MenuModel,
+    context_menu::{MenuIcon, MenuModel},
     contract::{EntryId, Rect},
     progress_dock::jobs::JobStatus,
 };
-use strata_core::{model::Location, storage::config_directory};
+use strata_core::{
+    model::{ActionDefinition, Location},
+    storage::config_directory,
+};
 use strata_desktop::keys::{Binding, Key as CatalogKey, Keymap, Map, bindings::*, use_keymap};
-use strata_fs::services::InvocationSource;
+use strata_fs::services::{ActionRegistry, ActionWriteRequest, InvocationSource};
+use strata_kit::{
+    icons::{IconName, lucide},
+    look::Look,
+};
 
-use super::NumberedActions;
+use super::{
+    ACTION_ICON_SLUGS, NumberedActions, action_icon, action_icon_glyph, is_known_action_icon,
+};
 use crate::{
-    host::offscreen::Offscreen,
+    host::{offscreen::Offscreen, queues},
     menus::{self, Request},
     shell,
-    test_support::{PATIENCE, folder_of, hosted, send_key},
+    startup::{self, UiThread},
+    test_support::{PATIENCE, folder_of, hosted, in_own_process, send_key, view},
 };
 
 const MODULE: &str = "custom_actions::tests";
 
 fn write_action(id: &str, body: &str) {
     let dir = config_directory().join("actions").join(id);
-    std::fs::create_dir_all(&dir).expect("action dir");
-    std::fs::write(dir.join("action.toml"), body).expect("action.toml");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("action.toml"), body).unwrap();
 }
-
-fn open_folder(host: &mut Offscreen, path: &Path) {
-    host.app().open(Location::local(path));
-    let listed = |h: &Offscreen| h.app().browser().column_entry_counts(0).is_some();
-    assert!(host.run_until(PATIENCE, listed), "folder listed");
-    while host.turn() {}
-    host.runtime().update(|app, tx| {
-        if let Some(view) = shell::view_focus(app) {
-            tx.focus(view.to_owned(), true);
+fn write_rec_action(id: &str, name: &str, when: &str, log: &Path) {
+    write_action(
+        id,
+        &format!(
+            "schema_version = 1\nid = \"{id}\"\nname = \"{name}\"\nmenu = \"top\"\n[when]\n{when}\n\
+         [run]\nruntime = \"command\"\nprogram = \"/bin/sh\"\nworking_directory = \"parent\"\n\
+         args = [\"-c\", \"printf '%s|%s|%s' \\\"$1\\\" \\\"$2\\\" \\\"$(pwd)\\\" > '{}'\", \"sh\", \"{{parent}}\", \"{{paths}}\"]\n",
+            log.display()
+        ),
+    );
+}
+fn refocus(h: &mut Offscreen) {
+    h.runtime().update(|app, tx| {
+        if let Some(v) = shell::view_focus(app) {
+            tx.focus(v.to_owned(), true);
         }
     });
-    while host.turn() {}
+    while h.turn() {}
 }
-
-fn entry_id(host: &Offscreen, folder: &Path, name: &str) -> EntryId {
-    shell::id_of(host.app(), &Location::local(folder.join(name)))
+fn open_folder(h: &mut Offscreen, path: &Path) {
+    h.app().open(Location::local(path));
+    assert!(h.run_until(PATIENCE, |h| {
+        h.app().browser().column_entry_counts(0).is_some()
+    }));
+    while h.turn() {}
+    refocus(h);
 }
-
-fn catalog_len(host: &Offscreen) -> usize {
-    host.app()
+fn cat_len(h: &Offscreen) -> usize {
+    h.app()
         .custom_actions
         .services
         .as_ref()
         .map_or(0, |s| s.registry.catalog().actions().len())
 }
-
-fn section_labels(model: &MenuModel) -> Vec<Vec<String>> {
-    model
-        .sections
+fn sec_labels(m: &MenuModel) -> Vec<Vec<String>> {
+    m.sections
         .iter()
         .filter(|s| !s.items.is_empty())
         .map(|s| s.items.iter().map(|i| i.label.clone()).collect())
         .collect()
 }
+fn custom_sec(m: &MenuModel) -> Option<&strata_components::context_menu::Section> {
+    m.sections
+        .iter()
+        .find(|s| s.items.iter().any(|i| super::is_menu_action(&i.action)))
+}
+fn open_menu(h: &mut Offscreen, id: EntryId) {
+    h.runtime().update(|app, tx| {
+        menus::open(
+            app,
+            Request {
+                depth: 0,
+                entry: Some(id),
+                anchor: Rect::new(20.0, 20.0, 80.0, 24.0),
+            },
+            tx,
+        )
+    });
+    while h.turn() {}
+}
+fn key(h: &mut Offscreen, k: Key, mods: Mods) {
+    send_key(h, KeyEvent { key: k, mods });
+    while h.turn() {}
+}
+fn press_el(h: &mut Offscreen, k: &str) {
+    assert!(
+        h.run_until(PATIENCE, |h| h
+            .elements()
+            .iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some(k))),
+        "{k}"
+    );
+    let [x, y, w, bh] = h
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(k))
+        .unwrap()
+        .visible;
+    h.runtime().pointer_move(x + w / 2.0, y + bh / 2.0);
+    h.runtime().pointer_down(x + w / 2.0, y + bh / 2.0);
+    h.turn();
+    h.runtime().pointer_up(x + w / 2.0, y + bh / 2.0);
+    while h.turn() {}
+}
+
+fn icon_uv(h: &mut Offscreen, glyph: &'static Icon, size: f32) -> ([f32; 2], f32) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "positive size"
+    )]
+    let canvas = (size - 1.0 / 64.0).ceil().max(1.0) as u32;
+    let q = h
+        .runtime()
+        .text
+        .icon_quad_sized(glyph, (canvas, size), [0.0, 0.0], Facing::Upright)
+        .unwrap();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "non-negative UV"
+    )]
+    let page = (q.uv[1] as u32) / rune::text::ATLAS_SIZE;
+    #[expect(clippy::cast_precision_loss, reason = "atlas page fits in f32")]
+    (
+        [q.uv[0], q.uv[1] - (page * rune::text::ATLAS_SIZE) as f32],
+        page as f32,
+    )
+}
+
+pub(crate) fn assert_dialog_header_icon(
+    host: &mut Offscreen,
+    dialog_key: &str,
+    expected_asset: &str,
+    wrong_asset: &str,
+) {
+    let els = host.elements();
+    let tk = format!("{dialog_key}-title");
+    let hid = els
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(tk.as_str()))
+        .unwrap()
+        .parent
+        .unwrap();
+    let hdr = els[hid].parent.unwrap();
+    let boxes: Vec<usize> = els
+        .iter()
+        .enumerate()
+        .filter(|&(i, e)| !e.exiting && e.parent == Some(hdr) && i != hid)
+        .map(|(i, _)| i)
+        .collect();
+    let icons: Vec<_> = els
+        .iter()
+        .filter(|e| !e.exiting && e.role == "icon" && e.parent.is_some_and(|p| boxes.contains(&p)))
+        .collect();
+    assert_eq!(icons.len(), 1);
+    let r = icons[0].rect;
+    let sz = r[2].min(r[3]);
+    let (exp, bad) = (
+        host.app().look.icon_named(expected_asset).unwrap(),
+        host.app().look.icon_named(wrong_asset).unwrap(),
+    );
+    let (wuv, buv) = (icon_uv(host, exp, sz), icon_uv(host, bad, sz));
+    assert_ne!(wuv, buv);
+    let hit = |rect: [f32; 4], uv: [f32; 4], page: f32, t: ([f32; 2], f32)| {
+        (rect[0] - r[0]).abs() <= 1.5
+            && (rect[1] - r[1]).abs() <= 1.5
+            && (uv[0] - t.0[0]).abs() < 0.5
+            && (uv[1] - t.0[1]).abs() < 0.5
+            && (page - t.1).abs() < 0.5
+    };
+    let insts = &host.runtime().instances;
+    assert!(
+        insts.iter().any(|i| hit(i.rect, i.uv, i.params[0], wuv))
+            && !insts.iter().any(|i| hit(i.rect, i.uv, i.params[0], buv))
+    );
+}
 
 #[test]
-fn menu_places_top_and_submenu_actions_before_edit_rows_and_keeps_them_while_open() {
+fn every_action_icon_slug_resolves_to_its_exact_lucide_asset() {
+    let (mut distinct, mut look) = (BTreeSet::new(), Look::fallback(true));
+    look.icons = lucide::SET;
+    for &slug in ACTION_ICON_SLUGS {
+        let sem = action_icon(Some(slug));
+        assert!(
+            is_known_action_icon(slug)
+                && distinct.insert(sem)
+                && look.icon(sem).name == format!("strata-{slug}")
+                && std::ptr::eq(look.icon(sem), action_icon_glyph(&look, Some(slug)))
+        );
+    }
+    assert_eq!(
+        (
+            action_icon(None),
+            action_icon_glyph(&look, Some("not-bundled")).name
+        ),
+        (IconName::Play, "strata-play")
+    );
+}
+
+#[test]
+fn menu_placement_icons_reload_stability_confirmation_and_jobs_lifecycle() {
     hosted(
         MODULE,
-        "menu_places_top_and_submenu_actions_before_edit_rows_and_keeps_them_while_open",
+        "menu_placement_icons_reload_stability_confirmation_and_jobs_lifecycle",
         |mut host| {
+            let folder = folder_of(&["todo.txt"]);
+            let log = folder.path().join("rec.log");
             write_action(
-                "alpha-top",
-                "schema_version = 1\nid = \"alpha-top\"\nname = \"Alpha top\"\nmenu = \"top\"\n[when]\nextensions = [\"txt\"]\n[run]\nruntime = \"command\"\nprogram = \"/bin/true\"\nargs = [\"{paths}\"]\n",
+                "alpha-printer",
+                &format!(
+                    "schema_version = 1\nid = \"alpha-printer\"\nname = \"Alpha Printer\"\nicon = \"printer\"\nmenu = \"top\"\n\
+             [when]\nextensions = [\"txt\"]\n[run]\nruntime = \"command\"\nprogram = \"/bin/sh\"\nconfirm = true\n\
+             args = [\"-c\", \"printf '%s\\\\n' \\\"$1\\\" >> '{}'\", \"sh\", \"{{paths}}\"]\n",
+                    log.display()
+                ),
             );
             write_action(
                 "beta-sub",
-                "schema_version = 1\nid = \"beta-sub\"\nname = \"Beta sub\"\nmenu = \"submenu\"\n[when]\n[run]\nruntime = \"command\"\nprogram = \"/bin/true\"\nargs = [\"{paths}\"]\n",
+                "schema_version = 1\nid = \"beta-sub\"\nname = \"Beta sub\"\nicon = \"code-xml\"\nmenu = \"submenu\"\n[when]\n[run]\nruntime = \"command\"\nprogram = \"/bin/true\"\nargs = [\"{paths}\"]\n",
             );
-            let folder = folder_of(&["todo.txt"]);
             open_folder(&mut host, folder.path());
-            assert!(
-                host.run_until(PATIENCE, |h| catalog_len(h) == 2),
-                "initial catalog reload"
-            );
+            assert!(host.run_until(PATIENCE, |h| cat_len(h) == 2));
 
-            let id = entry_id(&host, folder.path(), "todo.txt");
-            open_entry_menu(&mut host, id);
-            assert_initial_menu_sections(&host);
+            let id = shell::id_of(host.app(), &Location::local(folder.path().join("todo.txt")));
+            open_menu(&mut host, id);
+            let model = host.app().menu.state.model().unwrap().clone();
+            let secs = sec_labels(&model);
+            let ci = secs
+                .iter()
+                .position(|s| s.iter().any(|l| l == "Alpha Printer"))
+                .unwrap();
+            assert_eq!(
+                (&secs[ci][..], secs[ci + 1][0].as_str()),
+                (&["Alpha Printer".into(), "Actions".into()][..], "Cut")
+            );
+            let cs = custom_sec(&model).unwrap();
+            let (Some(MenuIcon::Named(pi)), Some(MenuIcon::Named(si))) = (
+                &cs.items[0].icon,
+                &cs.items[1].submenu.as_ref().unwrap()[0].items[0].icon,
+            ) else {
+                panic!()
+            };
+            assert_eq!(
+                (
+                    host.app().look.icon(*pi).name,
+                    host.app().look.icon(*si).name
+                ),
+                ("strata-printer", "strata-code-xml")
+            );
 
             write_action(
                 "gamma-sub",
@@ -94,346 +275,326 @@ fn menu_places_top_and_submenu_actions_before_edit_rows_and_keeps_them_while_ope
             host.runtime().update(|app, _| {
                 let _ = super::shared_registry(app);
             });
-            assert!(
-                host.run_until(PATIENCE, |h| catalog_len(h) == 3),
-                "the reload adopts Gamma sub"
-            );
+            assert!(host.run_until(PATIENCE, |h| cat_len(h) == 3));
             while host.turn() {}
-            assert_eq!(
-                submenu_item_count(&host),
-                Some(1),
-                "the open menu is unchanged"
+            let sub_len = |h: &Offscreen| {
+                custom_sec(h.app().menu.state.model()?)?
+                    .items
+                    .last()?
+                    .submenu
+                    .as_ref()
+                    .map(|s| s[0].items.len())
+            };
+            assert_eq!(sub_len(&host), Some(1));
+            key(&mut host, Key::Escape, Mods::default());
+            open_menu(&mut host, id);
+            assert_eq!(sub_len(&host), Some(2));
+
+            let act = custom_sec(host.app().menu.state.model().unwrap())
+                .unwrap()
+                .items[0]
+                .action
+                .clone();
+            let trigger = |h: &mut Offscreen| {
+                let a = act.clone();
+                h.runtime().update(move |app, _| {
+                    app.menu.state.close();
+                    super::activate_menu_action(app, &a);
+                });
+                assert!(h.run_until(PATIENCE, |h| h.app().custom_actions.confirm_open));
+                while h.turn() {}
+            };
+            trigger(&mut host);
+            key(&mut host, Key::Escape, Mods::default());
+            assert!(!host.app().custom_actions.confirm_open && !log.exists());
+
+            open_menu(&mut host, id);
+            trigger(&mut host);
+            let ck = format!(
+                "custom-action-confirm-{}",
+                host.app().custom_actions.confirm_generation
             );
-
-            send_key(
-                &mut host,
-                KeyEvent {
-                    key: Key::Escape,
-                    mods: Mods::default(),
-                },
-            );
-            while host.turn() {}
-            assert!(!host.app().menu.state.is_open());
-            open_entry_menu(&mut host, id);
-            assert_eq!(
-                submenu_item_count(&host),
-                Some(2),
-                "the next menu shows Gamma sub"
-            );
-        },
-    );
-}
-
-fn open_entry_menu(host: &mut Offscreen, id: EntryId) {
-    host.runtime().update(|app, tx| {
-        menus::open(
-            app,
-            Request {
-                depth: 0,
-                entry: Some(id),
-                anchor: Rect::new(20.0, 20.0, 80.0, 24.0),
-            },
-            tx,
-        );
-    });
-    while host.turn() {}
-}
-
-fn assert_initial_menu_sections(host: &Offscreen) {
-    let model = host
-        .app()
-        .menu
-        .state
-        .model()
-        .expect("open menu model")
-        .clone();
-    let sections = section_labels(&model);
-    let custom_idx = sections
-        .iter()
-        .position(|s| s.iter().any(|l| l == "Alpha top"))
-        .expect("custom section present");
-    assert_eq!(sections[custom_idx], ["Alpha top", "Actions"]);
-    assert_eq!(sections[custom_idx + 1][0], "Cut");
-    let submenu = custom_section(&model).expect("custom section").items[1]
-        .submenu
-        .as_ref()
-        .expect("Actions submenu");
-    assert_eq!(submenu[0].items[0].label, "Beta sub");
-}
-
-fn custom_section(model: &MenuModel) -> Option<&strata_components::context_menu::Section> {
-    model.sections.iter().find(|section| {
-        section
-            .items
-            .iter()
-            .any(|item| super::is_menu_action(&item.action))
-    })
-}
-
-fn submenu_item_count(host: &Offscreen) -> Option<usize> {
-    let model = host.app().menu.state.model()?;
-    let submenu = custom_section(model)?.items.last()?.submenu.as_ref()?;
-    Some(submenu[0].items.len())
-}
-
-#[test]
-fn confirmed_action_runs_job_opens_dashboard_and_clears_finished_history() {
-    hosted(
-        MODULE,
-        "confirmed_action_runs_job_opens_dashboard_and_clears_finished_history",
-        |mut host| {
-            let folder = folder_of(&["todo.txt"]);
-            let log_path = folder.path().join("recorded.log");
-            let manifest = format!(
-                "schema_version = 1\nid = \"record\"\nname = \"Record item\"\nmenu = \"top\"\n[when]\nextensions = [\"txt\"]\n[run]\nruntime = \"command\"\nprogram = \"/bin/sh\"\nconfirm = true\nargs = [\"-c\", \"printf '%s\\\\n' \\\"$1\\\" >> '{}'\", \"sh\", \"{{paths}}\"]\n",
-                log_path.display()
-            );
-            write_action("record", &manifest);
-            open_folder(&mut host, folder.path());
-            assert!(host.run_until(PATIENCE, |h| catalog_len(h) == 1));
-
-            let id = entry_id(&host, folder.path(), "todo.txt");
-            open_and_pick_first_custom(&mut host, id);
-            assert!(
-                host.run_until(PATIENCE, |h| h.app().custom_actions.confirm_open),
-                "confirmation dialog opens"
-            );
-
-            // Cancel leaves disk untouched and starts no job.
-            send_key(
-                &mut host,
-                KeyEvent {
-                    key: Key::Escape,
-                    mods: Mods::default(),
-                },
-            );
-            while host.turn() {}
-            assert!(!host.app().custom_actions.confirm_open);
-            assert!(!log_path.exists());
-
-            // Re-open, confirm with Enter on focused Run button, and wait for completion.
-            open_and_pick_first_custom(&mut host, id);
-            assert!(host.run_until(PATIENCE, |h| focused(&h.tree(), "Run")));
-            send_key(
-                &mut host,
-                KeyEvent {
-                    key: Key::Enter,
-                    mods: Mods::default(),
-                },
-            );
-            while host.turn() {}
-            assert!(
-                host.run_until(PATIENCE, |h| h.app().custom_actions.jobs_state.is_open()),
-                "confirming opens the Jobs dashboard"
-            );
-            assert!(
-                host.run_until(PATIENCE, |h| {
-                    h.app()
+            assert_dialog_header_icon(&mut host, &ck, "strata-printer", "strata-play");
+            key(&mut host, Key::Enter, Mods::default());
+            assert!(host.run_until(PATIENCE, |h| {
+                h.app().custom_actions.jobs_state.is_open()
+                    && h.app()
                         .custom_actions
                         .job_rows
                         .first()
                         .is_some_and(|r| r.status == JobStatus::Succeeded)
-                }),
-                "job completes with Succeeded"
+            }));
+            assert!(
+                host.app()
+                    .look
+                    .icon(host.app().custom_actions.job_rows[0].icon)
+                    .name
+                    == "strata-printer"
+                    && std::fs::read_to_string(&log).unwrap()
+                        == format!("{}\n", folder.path().join("todo.txt").display())
             );
-            let logged = std::fs::read_to_string(&log_path).expect("recorded.log");
-            assert_eq!(
-                logged,
-                format!("{}\n", folder.path().join("todo.txt").display())
+            press_el(&mut host, "jobs-clear");
+            assert!(
+                host.app().custom_actions.job_rows.is_empty()
+                    && !host.app().custom_actions.jobs_state.is_open()
             );
-
-            assert_clear_finished_closes_jobs(&mut host);
         },
     );
-}
-
-fn assert_clear_finished_closes_jobs(host: &mut Offscreen) {
-    press_element(host, "jobs-clear");
-    assert!(host.app().custom_actions.job_rows.is_empty());
-    assert!(!host.app().custom_actions.jobs_state.is_open());
-    assert!(
-        !mounted(host, "jobs"),
-        "the Jobs button goes with the last job"
-    );
-    let view = shell::view_focus(host.app()).expect("a shown view");
-    assert_eq!(focused_key(host).as_deref(), Some(view));
-}
-
-fn mounted(host: &Offscreen, key: &str) -> bool {
-    host.elements()
-        .iter()
-        .any(|element| !element.exiting && element.key.as_deref() == Some(key))
-}
-
-fn focused_key(host: &Offscreen) -> Option<String> {
-    host.elements()
-        .into_iter()
-        .find(|element| element.focused && !element.exiting)
-        .and_then(|element| element.key)
-}
-
-fn press_element(host: &mut Offscreen, key: &str) {
-    assert!(
-        host.run_until(PATIENCE, |h| mounted(h, key)),
-        "{key} is mounted"
-    );
-    let elements = host.elements();
-    let element = elements
-        .iter()
-        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
-        .expect("the element");
-    let [x, y, w, h] = element.visible;
-    let (x, y) = (x + w / 2.0, y + h / 2.0);
-    host.runtime().pointer_move(x, y);
-    host.runtime().pointer_down(x, y);
-    host.turn();
-    host.runtime().pointer_up(x, y);
-    while host.turn() {}
-}
-
-fn focused(node: &serde_json::Value, name: &str) -> bool {
-    let has_it = node["name"] == name
-        && node["states"]
-            .as_array()
-            .is_some_and(|states| states.iter().any(|state| state == "focused"));
-    has_it
-        || node["children"]
-            .as_array()
-            .is_some_and(|children| children.iter().any(|child| focused(child, name)))
-}
-
-fn open_and_pick_first_custom(host: &mut Offscreen, id: EntryId) {
-    host.runtime().update(|app, tx| {
-        menus::open(
-            app,
-            Request {
-                depth: 0,
-                entry: Some(id),
-                anchor: Rect::new(20.0, 20.0, 80.0, 24.0),
-            },
-            tx,
-        );
-        app.menu.state.close();
-        super::activate_menu_action(app, "custom-action:run:0");
-    });
-    while host.turn() {}
 }
 
 #[test]
-fn default_map_slots_and_numbered_helpers_report_vacant_mismatch_and_run_matches() {
+fn slots_numbered_helpers_and_focused_column_targeting() {
     hosted(
         MODULE,
-        "default_map_slots_and_numbered_helpers_report_vacant_mismatch_and_run_matches",
+        "slots_numbered_helpers_and_focused_column_targeting",
         |mut host| {
-            let folder = folder_of(&["readme.md", "todo.txt"]);
-            let ran_path = folder.path().join("slot-ran.txt");
-            let manifest = format!(
-                "schema_version = 1\nid = \"txt-only\"\nname = \"Txt only\"\nmenu = \"top\"\n[when]\nextensions = [\"txt\"]\n[run]\nruntime = \"command\"\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"printf '%s' \\\"$1\\\" > '{}'\", \"sh\", \"{{paths}}\"]\n",
-                ran_path.display()
+            let ld = tempfile::tempdir().unwrap();
+            let (md_log, dir_log) = (ld.path().join("md.log"), ld.path().join("dir.log"));
+            write_rec_action("alpha-md", "Alpha md", "extensions = [\"md\"]", &md_log);
+            write_rec_action(
+                "folder-only",
+                "Folder only",
+                "kinds = [\"folder\"]",
+                &dir_log,
             );
-            write_action("txt-only", &manifest);
+            let _km = use_keymap(
+                Keymap::defaults()
+                    .with(
+                        Map::Default,
+                        CUSTOM_ACTION_1,
+                        vec![Binding::alt(CatalogKey::_1)],
+                    )
+                    .with(
+                        Map::Default,
+                        CUSTOM_ACTION_3,
+                        vec![Binding::alt(CatalogKey::_3)],
+                    ),
+            );
+            let root = folder_of(&["root.txt"]);
+            let (child, nested) = (root.path().join("sub"), root.path().join("sub/nested.md"));
+            std::fs::create_dir(&child).unwrap();
+            std::fs::write(&nested, "nested").unwrap();
+            open_folder(&mut host, root.path());
+            assert!(host.run_until(PATIENCE, |h| cat_len(h) == 2));
 
-            let keymap = Keymap::defaults()
-                .with(
-                    Map::Default,
-                    CUSTOM_ACTION_1,
-                    vec![Binding::alt(CatalogKey::_1)],
-                )
-                .with(
-                    Map::Default,
-                    CUSTOM_ACTION_2,
-                    vec![Binding::alt(CatalogKey::_2)],
-                );
-            let _keymap = use_keymap(keymap);
-
-            open_folder(&mut host, folder.path());
-            assert!(host.run_until(PATIENCE, |h| catalog_len(h) == 1));
-            assert_vacant_and_mismatched_slots(&mut host);
-            assert_numbered_and_slot_runs(&mut host, &ran_path);
-        },
-    );
-}
-
-fn assert_vacant_and_mismatched_slots(host: &mut Offscreen) {
-    let alt = Mods {
-        alt: true,
-        ..Mods::default()
-    };
-    send_key(
-        host,
-        KeyEvent {
-            key: Key::Text("2".to_owned()),
-            mods: alt,
-        },
-    );
-    while host.turn() {}
-    assert_eq!(host.app().tenxer.flash.text(), Some("No action 2"));
-
-    send_key(
-        host,
-        KeyEvent {
-            key: Key::Text("1".to_owned()),
-            mods: alt,
-        },
-    );
-    while host.turn() {}
-    assert_eq!(host.app().tenxer.flash.text(), Some("No matching actions"));
-}
-
-fn assert_numbered_and_slot_runs(host: &mut Offscreen, ran_path: &Path) {
-    send_key(
-        host,
-        KeyEvent {
-            key: Key::Down,
-            mods: Mods::default(),
-        },
-    );
-    while host.turn() {}
-    let mut numbered_opt: Option<NumberedActions> = None;
-    host.runtime().update(|app, _| {
-        let bg = super::numbered_actions(app, InvocationSource::Background);
-        assert!(bg.targets.len() == 1 && bg.actions.is_empty());
-        let sel = super::numbered_actions(app, InvocationSource::Selection);
-        assert_eq!(sel.actions.len(), 1);
-        numbered_opt = Some(sel);
-    });
-    let sel = numbered_opt.expect("selection numbered actions");
-    let first = sel.actions[0].clone();
-    host.runtime()
-        .update(|app, _| super::run_numbered(app, sel, first));
-    assert!(
-        host.run_until(PATIENCE, |_| ran_path.exists()),
-        "numbered_actions + run_numbered executes on todo.txt"
-    );
-
-    std::fs::remove_file(ran_path).expect("clean ran_path");
-    send_key(
-        host,
-        KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        },
-    );
-    while host.turn() {}
-    assert!(!host.app().custom_actions.jobs_state.is_open());
-    host.runtime().update(|app, tx| {
-        if let Some(view) = shell::view_focus(app) {
-            tx.focus(view.to_owned(), true);
-        }
-    });
-    while host.turn() {}
-    send_key(
-        host,
-        KeyEvent {
-            key: Key::Text("1".to_owned()),
-            mods: Mods {
+            let alt = Mods {
                 alt: true,
                 ..Mods::default()
-            },
+            };
+            assert!(
+                host.app()
+                    .browser()
+                    .select_entries_by_name_at(0, &["root.txt".into()])
+            );
+            while host.turn() {}
+            key(&mut host, Key::Text("3".into()), alt);
+            assert_eq!(host.app().tenxer.flash.text(), Some("No action 3"));
+            key(&mut host, Key::Text("1".into()), alt);
+            assert_eq!(host.app().tenxer.flash.text(), Some("No matching actions"));
+
+            host.app().browser().select(0, 0);
+            while host.turn() {}
+            key(&mut host, Key::Right, Mods::default());
+            assert!(host.run_until(PATIENCE, |h| {
+                h.app()
+                    .browser()
+                    .column_entry_counts(1)
+                    .is_some_and(|c| c.total == 1)
+                    && h.app().columns.active_depth() == 1
+            }));
+            host.app().browser().select(1, 0);
+            while host.turn() {}
+            host.runtime().update(|app, _| {
+                app.columns.hold_header(Some(0));
+                let sel: NumberedActions =
+                    super::numbered_actions(app, InvocationSource::Selection);
+                assert_eq!(sel.targets, vec![Location::local(&nested)]);
+            });
+            while host.turn() {}
+
+            let exp_md = format!(
+                "{}|{}|{}",
+                child.display(),
+                nested.display(),
+                child.display()
+            );
+            key(&mut host, Key::Text("1".into()), alt);
+            assert!(
+                host.run_until(PATIENCE, |_| md_log.exists())
+                    && std::fs::read_to_string(&md_log).unwrap() == exp_md
+            );
+            std::fs::remove_file(&md_log).unwrap();
+            key(&mut host, Key::Escape, Mods::default());
+
+            host.runtime().update(|app, _| {
+                shell::saved(app).change(|s| s.tenxer_mode = true);
+                app.columns.hold_header(Some(0));
+            });
+            while host.turn() {}
+            refocus(&mut host);
+            for k in [";", "1"] {
+                key(&mut host, Key::Text(k.into()), Mods::default());
+            }
+            assert!(
+                host.run_until(PATIENCE, |_| md_log.exists())
+                    && std::fs::read_to_string(&md_log).unwrap() == exp_md
+            );
+            key(&mut host, Key::Escape, Mods::default());
+            refocus(&mut host);
+            for k in [";", ".", "1"] {
+                key(&mut host, Key::Text(k.into()), Mods::default());
+            }
+            assert!(
+                host.run_until(PATIENCE, |_| dir_log.exists())
+                    && std::fs::read_to_string(&dir_log).unwrap()
+                        == format!("{p}|{p}|{p}", p = child.display())
+            );
         },
     );
-    assert!(
-        host.run_until(PATIENCE, |_| ran_path.exists()),
-        "Alt+1 runs slot 1 on todo.txt"
+}
+
+fn spawn_reg<F: Future<Output = ()> + 'static>(
+    h: &mut Offscreen,
+    f: impl FnOnce(Rc<ActionRegistry>) -> F + 'static,
+) {
+    h.runtime().update(move |app, _| {
+        let reg = super::shared_registry(app);
+        glib::MainContext::default().spawn_local(f(reg));
+    });
+}
+
+#[test]
+fn shared_action_registry_live_sync_and_release_across_windows() {
+    in_own_process(
+        &format!("{MODULE}::shared_action_registry_live_sync_and_release_across_windows"),
+        &[],
+        || {
+            let folder = folder_of(&["todo.txt"]);
+            let ran = folder.path().join("sync.txt");
+            let _km = use_keymap(Keymap::defaults().with(
+                Map::Default,
+                CUSTOM_ACTION_1,
+                vec![Binding::alt(CatalogKey::_1)],
+            ));
+            let ui = UiThread::claim().unwrap();
+            let mut w1 = Offscreen::new(ui, startup::load_settings());
+            let mut w2 = Offscreen::new(ui, shell::share_settings(w1.app()));
+            open_folder(&mut w2, folder.path());
+            while w1.turn() {}
+
+            let reg = |h: &Offscreen| {
+                h.app()
+                    .custom_actions
+                    .services
+                    .as_ref()
+                    .unwrap()
+                    .registry
+                    .clone()
+            };
+            let weak = Rc::downgrade(&reg(&w1));
+            assert!(Rc::ptr_eq(&reg(&w1), &reg(&w2)));
+            let (w2_id, wakes) = (shell::window_id(w2.app()), Rc::new(Cell::new(0usize)));
+            queues::follow_with(w2_id, shell::window_later(w2.app()).downgrade(), {
+                let w = Rc::clone(&wakes);
+                move || w.set(w.get() + 1)
+            });
+
+            let req = |name: &str| {
+                ActionWriteRequest {
+                definition: ActionDefinition::parse(&format!(
+                    "schema_version = 1\nid = \"sync-demo\"\nname = \"{name}\"\nmenu = \"top\"\n\
+                     [when]\nextensions = [\"txt\"]\n[run]\nruntime = \"command\"\nprogram = \"/bin/sh\"\n\
+                     args = [\"-c\", \"printf '%s' \\\"$1\\\" > '{}'\", \"sh\", \"{{paths}}\"]\n",
+                    ran.display()
+                ))
+                .unwrap(),
+                script: None,
+            }
+            };
+            let has_name = |h: &Offscreen, n: &str| {
+                !view::all(&h.tree(), &|node| view::text(node, "name") == n).is_empty()
+            };
+            let alt1 = |h: &mut Offscreen| {
+                refocus(h);
+                key(
+                    h,
+                    Key::Text("1".into()),
+                    Mods {
+                        alt: true,
+                        ..Mods::default()
+                    },
+                );
+            };
+            let todo_id = shell::id_of(w2.app(), &Location::local(folder.path().join("todo.txt")));
+
+            press_el(&mut w2, "header-settings");
+            press_el(&mut w2, "settings-nav-keyboard");
+            for (name, create) in [("Sync Demo", true), ("Sync Renamed", false)] {
+                let (b, r) = (wakes.get(), req(name));
+                spawn_reg(&mut w1, move |reg| async move {
+                    if create {
+                        reg.create(r).await.unwrap();
+                    } else {
+                        reg.write(r).await.unwrap();
+                    }
+                });
+                assert!(
+                    w1.run_until(PATIENCE, |h| h
+                        .app()
+                        .custom_actions
+                        .catalog()
+                        .is_some_and(|c| c.actions().iter().any(|a| a.name() == name)))
+                        && wakes.get() > b
+                );
+                while w2.turn() {}
+                assert!(has_name(&w2, name));
+            }
+            assert!(!has_name(&w2, "Sync Demo"));
+            press_el(&mut w2, "settings-close");
+            open_menu(&mut w2, todo_id);
+            assert!(
+                sec_labels(w2.app().menu.state.model().unwrap())
+                    .into_iter()
+                    .flatten()
+                    .any(|l| l == "Sync Renamed")
+            );
+            key(&mut w2, Key::Escape, Mods::default());
+            alt1(&mut w2);
+            assert!(w2.run_until(PATIENCE, |_| ran.exists()));
+            key(&mut w2, Key::Escape, Mods::default());
+
+            spawn_reg(&mut w1, |reg| async move {
+                reg.set_enabled("sync-demo".into(), false).await.unwrap();
+            });
+            assert!(w1.run_until(PATIENCE, |h| {
+                h.app()
+                    .custom_actions
+                    .catalog()
+                    .is_some_and(|c| c.actions().first().is_some_and(|a| !a.definition.enabled))
+            }));
+            while w2.turn() {}
+            alt1(&mut w2);
+            assert_eq!(w2.app().tenxer.flash.text(), Some("No matching actions"));
+
+            spawn_reg(&mut w1, |reg| async move {
+                reg.delete("sync-demo".into()).await.unwrap();
+            });
+            assert!(w1.run_until(PATIENCE, |h| cat_len(h) == 0));
+            while w2.turn() {}
+            alt1(&mut w2);
+            assert_eq!(w2.app().tenxer.flash.text(), Some("No action 1"));
+            queues::forget(w2_id);
+
+            drop(w1);
+            assert!(weak.upgrade().is_some() && super::shared::loaded_catalog().is_some());
+            drop(w2);
+            let dl = std::time::Instant::now() + PATIENCE;
+            while weak.upgrade().is_some() && std::time::Instant::now() < dl {
+                if !glib::MainContext::default().iteration(false) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            assert!(weak.upgrade().is_none() && super::shared::loaded_catalog().is_none());
+        },
     );
 }

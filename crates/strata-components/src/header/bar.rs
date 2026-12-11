@@ -4,12 +4,15 @@
 
 use std::rc::Rc;
 
-use rune::{El, Tx, row};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant};
+use rune::{El, Tx, el, icon, row};
+use rune_kit::{ControlSize, IconButton, IconButtonMetrics, IconButtonVariant};
 use strata_kit::icons::IconName;
 use strata_kit::look::Look;
 
 use super::chrome::{HeaderLabels, Shown, WindowAction, WindowButtons, WindowChrome};
+
+/// GTK's `.sidebar-toggle` left margin.
+const LEAD: f32 = 5.0;
 
 pub struct Header<'a> {
     key: String,
@@ -69,7 +72,8 @@ impl<'a> Header<'a> {
                 action(look, icon, label)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| on_action(s, act, tx))
                     .build(&accent_kit)
-                    .key(format!("{}-{suffix}", self.key)),
+                    .key(format!("{}-{suffix}", self.key))
+                    .press_on_return(),
             );
         };
         let (max_icon, max_label) = labels.maximize_face(chrome.maximized);
@@ -108,8 +112,8 @@ impl<'a> Header<'a> {
             .key(self.key)
             .w_full()
             .h(look.frame.bar + 2.0 * look.frame.inset)
-            .pl(look.space.xs)
-            .pr(look.space.sm)
+            .pl(LEAD)
+            .pr(trailing_inset(look))
             .gap(look.space.xs)
             .items_center()
             .fill(k.c.bg_deep)
@@ -118,8 +122,15 @@ impl<'a> Header<'a> {
                 look.transparency.frosted_border(k.c.border_base),
             )
             .window_drag()
-            .children(self.leading)
-            .child(middle)
+            // GTK's headerbar put the breadcrumbs straight after the leading buttons.
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .children(self.leading)
+                    .child(middle),
+            )
             .child(
                 row()
                     .gap(look.frame.inset)
@@ -133,19 +144,58 @@ impl<'a> Header<'a> {
 pub fn action(look: &Look, icon: IconName, label: &str) -> IconButton {
     IconButton::new(look.icon(icon))
         .variant(IconButtonVariant::Ghost)
-        .control_size(control_size(look.frame.control))
+        .control_size(control_size(look))
         .help(label.to_owned())
 }
 
-fn control_size(points: f32) -> ControlSize {
+/// Non-interactive warning icon for a pane or column header (e.g. partial listing).
+pub fn warning_icon(look: &Look, key: impl Into<String>, message: &str) -> El {
+    let size = look.icon_size.sm;
+    el().key(key.into())
+        .role("image")
+        .size(size, size)
+        .label(message.to_owned())
+        .description(message.to_owned())
+        .help(message.to_owned())
+        .center()
+        .child(
+            icon(look.icon(IconName::Warning), size)
+                .color(look.kit.c.icon_accent)
+                .a11y_hidden(),
+        )
+}
+
+/// Horizontal trailing inset for top-bar chrome so the rightmost square action button sits
+/// equidistant from the top and right edges across frame densities and text sizes.
+pub fn trailing_inset(look: &Look) -> f32 {
+    let bar_height = look.frame.bar + 2.0 * look.frame.inset;
+    let (_, button_size) = control_spec(look);
+    ((bar_height - 1.0 - button_size) / 2.0)
+        .round()
+        .max(look.space.xs)
+}
+
+fn control_size(look: &Look) -> ControlSize {
+    control_spec(look).0
+}
+
+fn control_spec(look: &Look) -> (ControlSize, f32) {
+    let m = look
+        .kit
+        .metrics
+        .icon_button
+        .unwrap_or_else(|| IconButtonMetrics::kit(&look.kit));
+    let points = look.frame.control;
     [
-        (16.0, ControlSize::Mini),
-        (20.0, ControlSize::Small),
-        (24.0, ControlSize::Regular),
-        (28.0, ControlSize::Large),
-        (36.0, ControlSize::ExtraLarge),
+        (m.mini.size, ControlSize::Mini),
+        (m.small.size, ControlSize::Small),
+        (m.regular.size, ControlSize::Regular),
+        (m.large.size, ControlSize::Large),
+        (m.extra_large.size, ControlSize::ExtraLarge),
     ]
     .into_iter()
     .min_by(|a, b| (a.0 - points).abs().total_cmp(&(b.0 - points).abs()))
-    .map_or(ControlSize::Regular, |(_, size)| size)
+    .map_or((ControlSize::Regular, m.regular.size), |(width, size)| {
+        (size, width)
+    })
 }

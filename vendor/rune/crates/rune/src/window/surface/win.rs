@@ -130,7 +130,9 @@ impl SurfaceRetries {
 }
 
 /// The open window. Fields drop in order: what's native to the OS, then the surface before its
-/// window.
+/// window. On Windows, `Drop` tears down `a11y`, swap-chain waits/tracking, video layers, `alpha`,
+/// and `surface` first so the DXGI swap chain drops before `native`'s DirectComposition `Handover`
+/// and `window` (`HWND`).
 pub(in crate::window) struct Win {
     /// The OS accessibility adapter, which goes before the window it answers for.
     pub(in crate::window) a11y: Option<crate::a11y::Adapter>,
@@ -157,6 +159,7 @@ pub(in crate::window) struct Win {
     /// When a hidden launcher renders the changes it hasn't yet.
     pub(in crate::window) hidden_pace: HiddenPace,
     pub(in crate::window) cursor: crate::cursor::os::OsCursor,
+    pub(in crate::window) pointer_grab: crate::window::pointer_lock::WindowPointerGrab,
     pub(in crate::window) alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     /// The pass that fades the content outside the arcs a Wayland client-side frame leaves its
     /// bottom corners (`surface::corners`), once a surface here composites alpha.
@@ -175,6 +178,21 @@ pub(in crate::window) struct Win {
     pub(in crate::window) covered_draw: CoveredDraw,
     /// Its next frame (`redraw`).
     pub(in crate::window) redraw: std::cell::Cell<Redraw>,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for Win {
+    fn drop(&mut self) {
+        // Release the accessibility adapter, swap-chain waits/tracking, video layers, and GPU
+        // surfaces before `native` (which owns the DirectComposition `Handover`) and `window`
+        // (`HWND`) drop.
+        self.a11y.take();
+        self.native.slot.reset();
+        self.native.dxgi_present.reset();
+        self.native.video_layers.release(None);
+        self.alpha.take();
+        self.surface.take();
+    }
 }
 
 impl Win {
@@ -217,13 +235,16 @@ impl Win {
         // semaphore and count; only a failed configure drops the swap chain.
         #[cfg(target_os = "windows")]
         self.native.slot.reconfigured(configured.is_ok());
+        #[cfg(target_os = "macos")]
+        if configured.is_ok() { self.note_surface_configured(); }
         if let Err(error) = configured {
             eprintln!("rune: a window's surface refused its new size: {error}");
             self.surface_ok = false;
+        } else {
+            if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }
+            #[cfg(target_os = "macos")]
+            if let Some(shadow) = &self.native.shadow { shadow.redraw(); }
         }
-        if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }
-        #[cfg(target_os = "macos")]
-        if let Some(shadow) = &self.native.shadow { shadow.redraw(); }
         true
     }
 }
@@ -319,9 +340,39 @@ fn launcher_hidden_resize_holds_reveal_until_the_resized_frame_draws() {
 }
 
 impl Win {
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn shrink_hidden_drawable(&mut self) {
+        for effect in self.native.hidden_drawable.step(super::HiddenDrawableEvent::Hide) {
+            if effect == super::HiddenDrawableEffect::Shrink
+                && let Some(surface) = &self.surface
+            {
+                crate::platform::macos::set_drawable_size(surface, 1, 1);
+                self.damage.reset();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn restore_hidden_drawable(&mut self) {
+        for effect in self.native.hidden_drawable.step(super::HiddenDrawableEvent::Wake) {
+            if effect == super::HiddenDrawableEffect::Restore
+                && let Some(surface) = &self.surface
+            {
+                crate::platform::macos::set_drawable_size(surface, self.config.width, self.config.height);
+                self.damage.reset();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn note_surface_configured(&mut self) {
+        let _ = self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured);
+    }
+
     pub(in crate::window) fn show(&mut self, focus: bool) {
         #[cfg(target_os = "macos")]
         {
+            self.restore_hidden_drawable();
             if let Some(shadow) = &self.native.shadow { shadow.shown(); }
             if let Some(panel) = &self.native.panel {
                 panel.show(std::time::Duration::ZERO);
@@ -353,7 +404,10 @@ impl Win {
 
     pub(in crate::window) fn hide(&self) {
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-        crate::file_dialog::window_focus(&self.window, false);
+        {
+            crate::file_dialog::window_focus(&self.window, false);
+            crate::file_dialog::window_hidden(&self.window);
+        }
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &self.native.shadow { shadow.hidden(); }
         #[cfg(target_os = "macos")]
@@ -409,7 +463,8 @@ impl Win {
     }
 
     /// Whether something other than events paces the window's redraws: the display link on
-    /// macOS, the present queue's vsync elsewhere.
+    /// macOS; elsewhere vsync (or an explicit `App::vsync(false)` opt-out, which should not trip
+    /// `SurfaceMeter`'s spun-surface bug warning).
     pub(in crate::window) fn paced_for_stats(&self) -> bool { !cfg!(target_os = "macos") || self.paced() }
 
     /// Steps the window's wait after a frame it couldn't draw, and carries out what that asks: a
@@ -432,7 +487,7 @@ impl Win {
         #[cfg(target_os = "macos")]
         return crate::platform::display_link::pacing(self.native.pacing.as_ref(), moving);
         #[cfg(not(target_os = "macos"))]
-        if moving { Pacing::Vsync } else { Pacing::Idle }
+        super::pacing_for_present_mode(moving, self.config.present_mode)
     }
 
     /// Minimized, as far as drawing goes. On macOS occlusion says it instead (the `Occluded`

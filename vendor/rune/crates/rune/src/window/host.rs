@@ -2,7 +2,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::ModifiersState;
@@ -11,7 +13,8 @@ use super::file_drop::FileDrop;
 use super::handle::WindowHandle;
 use super::state::{Life, ReopenState, Rest};
 use super::surface::Win;
-use super::{WakeEvent, sync_screen_origin_core};
+use super::{WakeEvent, WakeGate, sync_screen_origin_core};
+use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::surface_stats::SurfaceMeter;
 use crate::render::{Gpu, Renderer};
@@ -51,7 +54,7 @@ pub(in crate::window) struct Host {
     /// The app's waker ran and its event isn't handled yet (`WakeEvent::App`): work it brought (a
     /// streamed token, a tool's result) may already be readable, so no frame is loop-only until
     /// the event's `drain` has polled it.
-    pub(in crate::window) app_woken: Arc<AtomicBool>,
+    pub(in crate::window) app_woken: WakeGate,
     /// `App::chrome`, as the app set it (`chrome::frame_chrome` lays a titlebar over it).
     pub(in crate::window) chrome: Chrome,
     /// `App::titlebar`, unless the window is borderless.
@@ -59,6 +62,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) options: WindowOptions,
     /// Explicit logical outer position (`App::logical_position`, `WindowHandle::set_logical_position`).
     pub(in crate::window) logical_position: Option<(f64, f64)>,
+    /// Centre the window on its screen at initial creation (`App::centered`).
+    pub(in crate::window) centered: bool,
     pub(in crate::window) placement: Option<crate::windows::PlaceRequest>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(in crate::window) macos_window: crate::MacWindowOptions,
@@ -72,19 +77,28 @@ pub(in crate::window) struct Host {
     /// Requested whole-window system backdrop (`App::window_backdrop`, `Tx::set_window_backdrop`,
     /// `WindowHandle::set_window_backdrop`), retained across native window recreation.
     pub(in crate::window) window_backdrop: crate::WindowBackdrop,
+    /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
+    /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.
+    pub(in crate::window) resize_anchor: crate::ResizeAnchor,
+    /// Content aspect ratio (`App::aspect_ratio`, `Tx::set_window_aspect_ratio`,
+    /// `WindowHandle::set_aspect_ratio`), retained across native window recreation.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::window) aspect_ratio: Option<(f32, f32)>,
     /// Optional macOS swap-chain frame latency (`App::frame_latency`).
     pub(in crate::window) frame_latency: Option<u32>,
+    /// Opt-in wide-color extended-range linear sRGB surface (`App::wide_color`).
+    pub(in crate::window) wide_color: bool,
+    /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
+    pub(in crate::window) vsync: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,
-    pub(in crate::window) on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
-    pub(in crate::window) on_window: Option<crate::app::OnWindow>,
-    pub(in crate::window) on_ready: Option<crate::app::OnWindow>,
+    pub(in crate::window) hooks: super::geometry::WindowHooks,
     pub(in crate::window) frame_reports: crate::frame::encoded::FrameReports,
     pub(in crate::window) observability: crate::frame::stage::HostObservability,
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
     #[cfg(target_os = "macos")]
-    pub(in crate::window) ambient_period: Option<std::time::Duration>,
+    pub(in crate::window) pacing_config: PacingConfig,
     /// Shown, hidden or closed for good; `win` holds the window while it has one.
     pub(in crate::window) life: Life,
     /// False for windows `App::window` added: they live as long as the loop, never keep it.
@@ -109,15 +123,19 @@ pub(in crate::window) struct Host {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub(in crate::window) cpu_first: crate::CpuFirst,
     pub(in crate::window) keyboard_dispatch: crate::KeyboardDispatch,
+    pub(in crate::window) pointer_dispatch: crate::PointerDispatch,
     #[cfg(target_os = "windows")]
     pub(in crate::window) resize_sync: crate::ResizeSync,
     /// Per-window terminal GPU-loss state (`App::gpu_loss_policy`).
-    pub(in crate::window) terminal_loss: gpu_loss::TerminalLoss,
+    pub(in crate::window) terminal_loss: crate::render::loss_latch::TerminalLoss,
     pub(in crate::window) prewarm_effects: crate::PrewarmEffects,
     pub(in crate::window) open_at_start: bool,
     /// `App::float_on_open`: each window maps at a fixed size, then takes its own limits.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(in crate::window) float_on_open: bool,
+    /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(in crate::window) app_id: Option<String>,
     /// `App::open_inactive`: the first open leaves focus where it is.
     pub(in crate::window) open_inactive: bool,
     /// Opening mode (`App::maximized`, `App::full_screen`) and restored frame across recreation.
@@ -147,8 +165,13 @@ pub(in crate::window) struct Host {
     pub(in crate::window) started: bool,
     pub(in crate::window) clock: FrameClock,
     pub(in crate::window) idle: bool,
+    /// Non-blocking redraw hold armed by `Tx::hold_frame` while waiting for an off-thread reply.
+    pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     pub(in crate::window) rest: Rest,
+    /// What the GPU still has in flight after a give-back at rest (`give_back`), retired on later
+    /// turns without waiting on the UI thread.
+    pub(in crate::window) retire: super::retire::Retire,
     pub(in crate::window) mods: ModifiersState,
     pub(in crate::window) control_click: bool,
     pub(in crate::window) files: FileDrop,
@@ -176,7 +199,7 @@ pub(in crate::window) struct Host {
 }
 
 struct HostWaker {
-    app_woken: Arc<AtomicBool>,
+    app_woken: WakeGate,
     waker: Waker,
     live_proxy: EventLoopProxy<WakeEvent>,
     #[cfg(target_os = "macos")]
@@ -189,7 +212,7 @@ impl HostWaker {
         handle: Option<WindowHandle>,
         overlays: &mut Vec<Box<dyn crate::overlay::PendingOverlay>>,
         cx: super::Start<'_>,
-        standard_menus: bool,
+        standard_menus: bool, extract_startup_token: bool,
     ) -> (Self, WindowHandle, usize, Rc<RefCell<Weak<Gpu>>>, bool) {
         crate::video::enable_playback();
         cx.overlays.append(overlays);
@@ -200,16 +223,12 @@ impl HostWaker {
         crate::native_menu::install_standard_menus(standard_menus);
         #[cfg(not(target_os = "macos"))]
         let _ = standard_menus;
-        native_handle.bind(proxy.clone(), slot);
+        native_handle.bind(proxy.clone(), slot, extract_startup_token);
         let live_proxy = proxy.clone();
         #[cfg(target_os = "macos")]
         let frame_proxy = proxy.clone();
-        let app_woken = Arc::new(AtomicBool::new(false));
-        let woken = app_woken.clone();
-        let waker: Waker = Arc::new(move || {
-            woken.store(true, Ordering::Release);
-            proxy.send_event(WakeEvent::App(slot)).ok();
-        });
+        let app_woken = WakeGate::new();
+        let waker = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
         let prepared = Self {
             app_woken,
             waker,
@@ -230,21 +249,26 @@ struct HostInit {
     options: WindowOptions,
     logical_position: Option<(f64, f64)>,
     initial_placement: Option<crate::WindowPlacement>,
+    centered: bool,
     macos_window: crate::MacWindowOptions,
     windows_window: crate::WindowsWindowOptions,
     exclude_from_capture: Option<bool>,
     color_scheme: crate::ColorScheme,
     window_backdrop: crate::WindowBackdrop,
+    resize_anchor: crate::ResizeAnchor,
+    aspect_ratio: Option<(f32, f32)>,
     frame_latency: Option<u32>,
+    wide_color: bool,
+    vsync: bool,
     native_handle: WindowHandle,
-    on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
-    on_window: Option<crate::app::OnWindow>,
-    on_ready: Option<crate::app::OnWindow>,
+    hooks: super::geometry::WindowHooks,
     on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     observability: crate::frame::stage::HostObservability,
     on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
     #[cfg(target_os = "macos")]
     ambient_period: Option<std::time::Duration>,
+    #[cfg(target_os = "macos")]
+    unfocused_period: Option<std::time::Duration>,
     geometry: SpecGeometry,
     args: Args,
     keep_running: bool,
@@ -252,6 +276,7 @@ struct HostInit {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     cpu_first: crate::CpuFirst,
     keyboard_dispatch: crate::KeyboardDispatch,
+    pointer_dispatch: crate::PointerDispatch,
     #[cfg(target_os = "windows")]
     resize_sync: crate::ResizeSync,
     gpu_loss_policy: crate::GpuLossPolicy,
@@ -260,6 +285,7 @@ struct HostInit {
     open_at_start: bool,
     fit_height: bool,
     float_on_open: bool,
+    app_id: Option<String>,
     open_inactive: bool,
     open_as: crate::windows::OpenAs,
     shortcuts: crate::shortcuts::Guard,
@@ -288,11 +314,19 @@ impl Host {
         if let Some(hook) = app.on_displays.take() {
             cx.on_displays.push(hook);
         }
+        if let Some(mode) = args.font_smoothing {
+            app = app.font_smoothing(mode);
+            app.runtime.respect_user_font_smoothing = false;
+        }
         let (prepared, native_handle, slot, gpu_pool, wayland) =
-            HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus);
-        let (on_window, on_ready, on_frame_encoded, on_frame_drawn) = (
+            HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus, !(cfg!(target_os = "macos") && app.macos_window.launcher) && app.open && options.visible);
+        let hooks = super::geometry::WindowHooks::new(
+            on_created,
             app.on_window.take(),
+            app.on_window_released.take(),
             app.on_ready.take(),
+        );
+        let (on_frame_encoded, on_frame_drawn) = (
             app.on_frame_encoded.take(),
             app.on_frame_drawn.take(),
         );
@@ -303,31 +337,40 @@ impl Host {
         let on_frame_presented = app.on_frame_presented.take();
         #[cfg(target_os = "macos")]
         let ambient_period = app.ambient_period;
+        #[cfg(target_os = "macos")]
+        let unfocused_period = app.unfocused_period;
         let macos_window = std::mem::take(&mut app.macos_window);
         let windows_window = std::mem::take(&mut app.windows_window);
         let exclude_from_capture = app.exclude_from_capture;
         let color_scheme = app.color_scheme;
         let window_backdrop = app.window_backdrop;
+        let resize_anchor = app.resize_anchor;
+        let aspect_ratio = app.aspect_ratio;
         let frame_latency = app.frame_latency;
+        let wide_color = app.wide_color;
+        let vsync = app.vsync;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let cpu_first = app.cpu_first;
         let keyboard_dispatch = app.keyboard_dispatch;
+        let pointer_dispatch = app.pointer_dispatch;
         #[cfg(target_os = "windows")]
         let resize_sync = app.resize_sync;
         let (open, keep_running, release_gpu, prewarm_effects, fit_height, float_on_open) = (
             app.open, app.keep_running, app.release_gpu, app.prewarm_effects, app.fit_content_height, app.float_on_open,
         );
+        let app_id = app.app_id.take();
         let (open_inactive, open_as, chrome, titlebar) = (app.open_inactive, app.open_as, app.chrome, app.titlebar);
-        let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_quit, turn_scope) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_quit, app.turn_scope,
+        let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_power, on_quit, turn_scope) = (
+            app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.turn_scope,
         );
         let on_geometry = app.on_window_geometry;
         let crate::window::placement::AppPlacement {
             on_placement,
             logical_position,
             initial_placement,
+            centered,
         } = std::mem::take(&mut app.placement);
         let comp = app.compositor.take();
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
@@ -360,7 +403,7 @@ impl Host {
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
         let typed = Box::new(TypedWindowApp {
-            rt, shared, comp, on_frame_drawn, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_geometry, on_placement, turn_scope,
+            rt, shared, comp, on_frame_drawn, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_geometry, on_placement, turn_scope,
             keep_layout, kept_layout: layout_seed,
         });
         Self::from_app(typed, HostInit {
@@ -372,21 +415,26 @@ impl Host {
             options,
             logical_position,
             initial_placement,
+            centered,
             macos_window,
             windows_window,
             exclude_from_capture,
             color_scheme,
             window_backdrop,
+            resize_anchor,
+            aspect_ratio,
             frame_latency,
+            wide_color,
+            vsync,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             on_frame_encoded,
             observability,
             on_frame_presented,
             #[cfg(target_os = "macos")]
             ambient_period,
+            #[cfg(target_os = "macos")]
+            unfocused_period,
             geometry,
             args,
             keep_running,
@@ -394,6 +442,7 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             gpu_loss_policy,
@@ -402,6 +451,7 @@ impl Host {
             open_at_start: open,
             fit_height,
             float_on_open,
+            app_id,
             open_inactive,
             open_as,
             shortcuts,
@@ -430,21 +480,26 @@ impl Host {
             options,
             logical_position,
             initial_placement,
+            centered,
             macos_window,
             windows_window,
             exclude_from_capture,
             color_scheme,
             window_backdrop,
+            resize_anchor,
+            aspect_ratio,
             frame_latency,
+            wide_color,
+            vsync,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             on_frame_encoded,
             observability,
             on_frame_presented,
             #[cfg(target_os = "macos")]
             ambient_period,
+            #[cfg(target_os = "macos")]
+            unfocused_period,
             mut geometry,
             mut args,
             keep_running,
@@ -452,6 +507,7 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             gpu_loss_policy,
@@ -460,6 +516,7 @@ impl Host {
             open_at_start,
             fit_height,
             float_on_open,
+            app_id,
             open_inactive,
             open_as,
             shortcuts,
@@ -482,6 +539,7 @@ impl Host {
             track_presented || observability.wants_stages(),
             Some(native_handle.key()),
         );
+        app.rt_mut().host.set_resize_anchor(resize_anchor);
         if fit_height {
             let size = args.size.unwrap_or(geometry.size);
             geometry.min_size = options.fit_min_size(geometry.min_size);
@@ -519,19 +577,23 @@ impl Host {
             rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current().with_override(args.scroll_bars));
             rt.frame.enable_trace_channels(args.trace.is_some());
             rt.set_live_waker(Arc::new(move || { live_proxy.send_event(WakeEvent::Live(slot)).ok(); }));
+            let interactive = args.script.is_none() && args.window_script.is_none() && args.trace.is_none() && args.frames.is_none();
+            if interactive {
+                rt.enable_async_system_fallbacks();
+            }
             rt.set_os_drag(crate::drag_out::supported(wayland));
             rt.transparent = options.transparent;
             rt.track_marks = has_comp;
             rt.wall_start = Some(crate::time::now());
-            rt.host.open_urls_natively = args.script.is_none() && args.window_script.is_none() && args.trace.is_none() && args.frames.is_none();
+            rt.host.open_urls_natively = interactive;
             rt.frame.set_record_events(false);
             rt.host.surface_stats = Some(meter.shared());
             rt.host.represented_file.seed(macos_window.represented_file.clone());
             rt.host.document_edited.seed(macos_window.document_edited);
         }
         app.set_live_visible(false);
-        let terminal_loss = gpu_loss::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
-        terminal_loss.connect_wake(shared.clone(), waker.clone());
+        let mut terminal_loss = crate::render::loss_latch::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
+        terminal_loss.connect_wake(gpu_loss::publish_and_wake(shared.clone(), waker.clone()));
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
@@ -549,7 +611,7 @@ impl Host {
                 wayland,
             );
             reopen.seed_initial(
-                pos.filter(|_| options.position.is_none() && logical_position.is_none()),
+                pos.filter(|_| options.position.is_none() && logical_position.is_none() && !centered),
                 size.filter(|_| options.physical_size.is_none() && args.size.is_none() && !fit_height),
             );
         }
@@ -559,23 +621,26 @@ impl Host {
             titlebar,
             options,
             logical_position,
+            centered,
             placement: None,
             macos_window,
             windows_window,
             exclude_from_capture,
             color_scheme,
             window_backdrop,
+            resize_anchor,
+            aspect_ratio,
             frame_latency,
+            wide_color,
+            vsync,
             applied_theme: None,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             frame_reports,
             observability,
             frame_presented,
             #[cfg(target_os = "macos")]
-            ambient_period,
+            pacing_config: PacingConfig { ambient_period, unfocused_period, focused: true },
             life: Life::Unopened,
             keeps_loop,
             geometry,
@@ -592,12 +657,14 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             terminal_loss,
             prewarm_effects,
             open_at_start,
             float_on_open,
+            app_id,
             open_inactive,
             reopen,
             shared,
@@ -615,7 +682,9 @@ impl Host {
             started: false,
             clock: FrameClock::new(crate::time::now()),
             idle: true,
+            frame_hold: Default::default(),
             rest: Rest::default(),
+            retire: Default::default(),
             mods: ModifiersState::empty(),
             control_click: false,
             files: FileDrop::default(),
@@ -639,8 +708,8 @@ impl Host {
         }
     }
 
-    /// Notes live user input reaching this window so an opt-in `App::ambient_fps` cap lifts
-    /// immediately on the next display refresh.
+    /// Notes live user input reaching this window so an opt-in `App::ambient_fps` or
+    /// `App::unfocused_fps` cap lifts immediately on the next display refresh.
     pub(in crate::window) fn note_input(&mut self, at: Instant) {
         #[cfg(target_os = "macos")]
         if let Some(w) = &mut self.win
@@ -695,6 +764,28 @@ impl Host {
     pub(in crate::window) fn publish(&self) {
         let visible = self.life.shown() && self.win.is_some();
         self.shared.set_visible(visible);
+    }
+}
+
+/// Per-window macOS `DisplayLink` pacing configuration carried across link creation and retry.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::window) struct PacingConfig {
+    pub(in crate::window) ambient_period: Option<std::time::Duration>,
+    pub(in crate::window) unfocused_period: Option<std::time::Duration>,
+    pub(in crate::window) focused: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl PacingConfig {
+    pub(in crate::window) fn apply(
+        self,
+        pacing: crate::platform::display_link::DisplayLink,
+    ) -> crate::platform::display_link::DisplayLink {
+        pacing
+            .with_ambient_period(self.ambient_period)
+            .with_unfocused_period(self.unfocused_period)
+            .with_focused(self.focused)
     }
 }
 

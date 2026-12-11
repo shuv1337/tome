@@ -182,6 +182,7 @@ impl Demo {
                 }
             }
             DockIntent::Dismissed(id) => self.heard = format!("Dismissed {id}"),
+            DockIntent::Action(id) => self.heard = format!("Action {id}"),
         }
     }
 
@@ -546,6 +547,12 @@ pub fn view(g: &Gallery, cx: &mut Cx<Gallery>) -> El {
     }
     let look = g.look();
     let mut layer = Vec::new();
+    DockView::new("c16-dock", dock, dock_mut)
+        .on_intent(|g: &mut Gallery, intent, _tx: &mut Tx| {
+            let now = g.c16.now;
+            g.c16.hear(intent, now)
+        })
+        .build(g, look, &mut layer);
     let jobs = Jobs::new(
         "c16-jobs",
         |g: &Gallery| &g.c16.jobs_ui,
@@ -556,12 +563,6 @@ pub fn view(g: &Gallery, cx: &mut Cx<Gallery>) -> El {
     .return_focus("c16-cursor")
     .build(g, look, &mut layer);
     let base = window(g, look, jobs);
-    DockView::new("c16-dock", dock, dock_mut)
-        .on_intent(|g: &mut Gallery, intent, _tx: &mut Tx| {
-            let now = g.c16.now;
-            g.c16.hear(intent, now)
-        })
-        .build(g, look, &mut layer);
     if let Some(id) = g.c16.dialog {
         ProgressDialog::new("c16-progress", dock, dock_mut, id)
             .return_focus("c16-cursor")
@@ -576,6 +577,7 @@ pub fn view(g: &Gallery, cx: &mut Cx<Gallery>) -> El {
             g.c16.cancelled = None
         })
         .open(true)
+        .close_label("Close dialog")
         .icon(IconName::Info)
         .message(summary.clone())
         .primary("Close", |g: &mut Gallery| g.c16.cancelled = None)

@@ -17,7 +17,7 @@
 //! Windows start the session from the mouse-dragged event AppKit is delivering. Overlay panels
 //! track the pointer by polling, so there may be no such event; the overlay then builds a
 //! dragged event at the current mouse location. Both paths have GUI tests on a real desktop
-//! (`tests/macos_drag_out.rs`, and `tests/macos_overlay_drag_out.rs` for a non-activating
+//! (`tests/macos_harness/macos_drag_out.rs`, and `tests/macos_harness/macos_overlay_drag_out.rs` for a non-activating
 //! overlay that takes input only on its hit regions).
 
 use crate::color::Color;
@@ -30,6 +30,10 @@ use std::sync::Arc;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+mod start;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use start::{SnapshotSource, begin_from};
 
 /// Whether a host window on this platform starts OS drag sessions (`wayland` enables Linux
 /// Wayland `wl_data_source`; X11 remains unsupported).
@@ -76,11 +80,35 @@ pub struct DragItem {
     operations: u8,
     backing: Option<Color>,
     within_app: bool,
+    on_image: ImageSink,
 }
 
 impl Default for DragItem {
     fn default() -> Self {
-        Self { files: Vec::new(), png: None, text: None, custom: Vec::new(), image: None, operations: DragOperation::Copy.bit(), backing: None, within_app: false }
+        Self { files: Vec::new(), png: None, text: None, custom: Vec::new(), image: None, operations: DragOperation::Copy.bit(), backing: None, within_app: false, on_image: ImageSink::default() }
+    }
+}
+
+/// What [`DragItem::on_image`] runs.
+type ImageFn = Arc<dyn Fn(&DragImage) + Send + Sync>;
+
+/// [`DragItem::on_image`]'s callback, if any; items holding the same one compare equal.
+#[derive(Clone, Default)]
+struct ImageSink(Option<ImageFn>);
+
+impl std::fmt::Debug for ImageSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "ImageSink(Some(..))" } else { "ImageSink(None)" })
+    }
+}
+
+impl PartialEq for ImageSink {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -162,6 +190,30 @@ impl DragItem {
     pub fn image(mut self, image: DragImage) -> Self {
         self.image = Some(image);
         self
+    }
+
+    /// Runs `f` once as the session starts, on the UI thread, with the picture the drag shows:
+    /// the item's own [`DragItem::image`], else the element's snapshot. Not run when there is
+    /// neither (no GPU to take the snapshot) or the session never starts. An app keeps the
+    /// picture this way, say as the icon of the file the drag carries, written before the drop.
+    ///
+    /// ```
+    /// # use rune::DragItem;
+    /// let item = DragItem::new().text("row").on_image(|image| { let _png = image.png_data(); });
+    /// assert!(!item.is_empty());
+    /// ```
+    pub fn on_image(mut self, f: impl Fn(&DragImage) + Send + Sync + 'static) -> Self {
+        self.on_image = ImageSink(Some(Arc::new(f)));
+        self
+    }
+
+    /// Hands [`DragItem::on_image`] the picture the session shows: the item's own, else
+    /// `snapshot`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn image_shown(&self, snapshot: Option<&DragImage>) {
+        if let (Some(f), Some(image)) = (&self.on_image.0, self.image.as_ref().or(snapshot)) {
+            f(image);
+        }
     }
 
     /// Show the drag image composited over `color`, so it's opaque even where the element or
@@ -663,14 +715,14 @@ fn crop(rect: [f32; 4], scale: f32, size: (u32, u32)) -> Option<[u32; 4]> {
 #[cfg(not(target_arch = "wasm32"))]
 fn to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
     if bgra {
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
     }
     if srgb_target {
         crate::render::surface_alpha::straight_alpha(pixels);
     } else {
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             let a = p[3];
             if a == 0 {
                 p[..3].fill(0);

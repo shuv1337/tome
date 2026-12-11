@@ -3,213 +3,241 @@
 use rune::{Chord, ChordKey, ChordMod};
 use strata_desktop::keys::{
     Binding, CUSTOM_ACTIONS, Key, Keymap, Keys, Map,
-    bindings::{MEDIA_SEEK_BACK, MEDIA_SEEK_FORWARD, REFERENCE, REFERENCE_CATEGORIES, RENAME},
+    bindings::{
+        DOWN, ESCAPE, FOCUS_NEXT, MEDIA_SEEK_BACK, MEDIA_SEEK_FORWARD, REFERENCE,
+        REFERENCE_CATEGORIES, REFERENCE_LIST, REFERENCE_SEARCH, RENAME, UP,
+    },
     shown, use_keymap,
 };
 
 use super::{around_keys, caps, chord, labels, panel_keys, rows};
 use crate::shortcuts::contents::{ChooserRequest, ChooserScope, Mode};
 
-fn library() {
-    crate::startup::install_key_library().expect("the key library");
-}
-
 #[test]
-fn keycaps_read_as_gtk_labels_the_keys() {
-    library();
+fn shortcuts_data_keycaps_placeholders_chooser_scope_and_keymap_rebinds() {
+    crate::startup::install_key_library().expect("key library");
+    let no_ph = |ctx: &str, text: &str| assert!(!text.contains("%{"), "{ctx}: {text:?}");
+
+    // 1. Keycaps & context interpolation.
     let seek = Keys::Any(shown![MEDIA_SEEK_BACK, MEDIA_SEEK_FORWARD]);
-    let caps = caps(&seek);
-    assert_eq!(caps.0, [vec!["Ctrl+Alt+←"], vec!["→"]]);
-    assert_eq!(caps.text(), strata_desktop::keys::label(&seek));
-}
-
-#[test]
-fn a_context_puts_its_words_around_the_keys() {
-    assert_eq!(
-        around_keys("%{keys} at first pane"),
-        (String::new(), " at first pane".to_owned())
-    );
-    assert_eq!(
-        around_keys("%{keys} in %{go} / %{move_to} / %{copy_to}"),
+    let seek_caps = caps(&seek);
+    assert_eq!(seek_caps.0, [vec!["Ctrl+Alt+←"], vec!["→"]]);
+    assert_eq!(seek_caps.text(), strata_desktop::keys::label(&seek));
+    for (raw, suffix) in [
+        ("%{keys} at first pane", " at first pane"),
         (
-            String::new(),
-            " in go \u{203a} / move to \u{203a} / copy to \u{203a}".to_owned()
-        )
-    );
-    assert_eq!(
-        around_keys("%{keys} in %{jump} / %{recent}"),
+            "%{keys} in %{go} / %{move_to} / %{copy_to}",
+            " in go \u{203a} / move to \u{203a} / copy to \u{203a}",
+        ),
         (
-            String::new(),
-            " in jump \u{203a} / recent \u{203a}".to_owned()
-        )
-    );
-}
-
-fn assert_no_placeholder(context: &str, text: &str) {
-    assert!(!text.contains("%{"), "uninterpolated {context}: {text:?}");
-}
-
-fn assert_rows_have_no_placeholders(mode: Mode, tenxer: bool, chooser: Option<ChooserScope>) {
-    let data = rows(mode, tenxer, chooser, 1);
-    assert!(!data.sections.is_empty());
-    for section in &data.sections {
-        assert_no_placeholder("section title", &section.title);
-        for shortcut in &section.rows {
-            let tag = format!("{mode:?} (tenxer={tenxer}, chooser={chooser:?})");
-            assert_no_placeholder(&format!("action in {tag}"), &shortcut.action);
-            assert_no_placeholder(&format!("key_text in {tag}"), &shortcut.key_text());
-            for term in &shortcut.search {
-                assert_no_placeholder(&format!("search term in {tag}"), term);
-            }
-        }
-    }
-}
-
-#[test]
-fn no_reference_text_leaves_uninterpolated_placeholders() {
-    library();
-    let keymap = Keymap::defaults().with(
-        Map::Default,
-        CUSTOM_ACTIONS[0],
-        vec![Binding::ctrl_alt(Key::k)],
-    );
-    let _keymap = use_keymap(keymap);
-
-    let panel_labels = labels();
-    for text in [
-        &panel_labels.title,
-        &panel_labels.search,
-        &panel_labels.all,
-        &panel_labels.no_match,
-    ]
-    .into_iter()
-    .chain(&panel_labels.note)
-    {
-        assert_no_placeholder("label", text);
-    }
-
-    for tenxer in [false, true] {
-        for mode in [Mode::Columns, Mode::Icons, Mode::List] {
-            assert_rows_have_no_placeholders(mode, tenxer, None);
-        }
-    }
-    for request in [
-        ChooserRequest::Files,
-        ChooserRequest::Folders,
-        ChooserRequest::SaveFile,
-        ChooserRequest::SaveFiles,
+            "%{keys} in %{jump} / %{recent}",
+            " in jump \u{203a} / recent \u{203a}",
+        ),
     ] {
-        for multiple in [false, true] {
-            for confined in [false, true] {
-                assert_rows_have_no_placeholders(
-                    Mode::List,
-                    true,
-                    Some(ChooserScope {
-                        request,
-                        multiple,
-                        confined,
-                    }),
-                );
+        assert_eq!(around_keys(raw), (String::new(), suffix.to_owned()));
+    }
+
+    // 2. Labels, counts, custom keymap propagation, and placeholder-free rows across all modes & chooser scopes.
+    {
+        let _g = use_keymap(
+            Keymap::defaults()
+                .with(
+                    Map::Default,
+                    CUSTOM_ACTIONS[0],
+                    vec![Binding::ctrl_alt(Key::k)],
+                )
+                .with(Map::Default, RENAME, vec![Binding::ctrl(Key::e)]),
+        );
+        let p = labels();
+        assert_eq!(
+            ((p.count)(1), (p.count)(4)),
+            ("1 shortcut".into(), "4 shortcuts".into())
+        );
+        assert_eq!(
+            ((p.matches)(1), (p.matches)(2)),
+            ("1 matching shortcut".into(), "2 matching shortcuts".into())
+        );
+        for text in [
+            &p.title,
+            &p.search,
+            &p.categories,
+            &p.all,
+            &p.results,
+            &p.no_match,
+        ]
+        .into_iter()
+        .chain(&p.note)
+        {
+            assert!(!text.is_empty());
+            no_ph("label", text);
+        }
+        assert!(
+            rows(Mode::Columns, false, None, 1)
+                .sections
+                .iter()
+                .flat_map(|s| &s.rows)
+                .any(|r| r.action == "Rename" && r.key_text() == "Ctrl+E")
+        );
+
+        let check = |mode, tenxer, chooser| {
+            let data = rows(mode, tenxer, chooser, 1);
+            assert!(!data.sections.is_empty());
+            for s in &data.sections {
+                no_ph("section", &s.title);
+                for r in &s.rows {
+                    no_ph("action", &r.action);
+                    no_ph("keys", &r.key_text());
+                    for t in &r.search {
+                        no_ph("search", t);
+                    }
+                }
+            }
+        };
+        for tenxer in [false, true] {
+            for mode in [Mode::Columns, Mode::Icons, Mode::List] {
+                check(mode, tenxer, None);
+            }
+        }
+        for request in [
+            ChooserRequest::Files,
+            ChooserRequest::Folders,
+            ChooserRequest::SaveFile,
+            ChooserRequest::SaveFiles,
+        ] {
+            for multiple in [false, true] {
+                for confined in [false, true] {
+                    check(
+                        Mode::List,
+                        true,
+                        Some(ChooserScope {
+                            request,
+                            multiple,
+                            confined,
+                        }),
+                    );
+                }
             }
         }
     }
-}
 
-#[test]
-fn a_saved_keymap_moves_a_rows_keys() {
-    library();
-    let keymap = Keymap::defaults().with(Map::Default, RENAME, vec![Binding::ctrl(Key::e)]);
-    let _keymap = use_keymap(keymap);
-    let data = rows(Mode::Columns, false, None, 1);
-    let rename = data
+    // 3. Chooser reference lists global search only when unconfined and hides unavailable commands.
+    let collect = |request, confined| -> Vec<(String, String)> {
+        rows(
+            Mode::List,
+            true,
+            Some(ChooserScope {
+                request,
+                multiple: false,
+                confined,
+            }),
+            1,
+        )
         .sections
-        .iter()
-        .flat_map(|section| &section.rows)
-        .find(|row| row.action == "Rename")
-        .expect("a Rename row");
-    assert_eq!(rename.key_text(), "Ctrl+E");
-}
-
-#[test]
-fn chooser_reference_lists_global_search_only_when_unconfined() {
-    library();
-    let open = rows(
-        Mode::List,
-        true,
-        Some(ChooserScope {
-            request: ChooserRequest::Files,
-            multiple: false,
-            confined: false,
-        }),
-        1,
-    );
-    let open_rows: Vec<(&str, String)> = open
-        .sections
-        .iter()
-        .flat_map(|section| &section.rows)
-        .map(|row| (row.action.as_str(), row.key_text()))
-        .collect();
+        .into_iter()
+        .flat_map(|s| s.rows)
+        .map(|r| {
+            let k = r.key_text();
+            (r.action, k)
+        })
+        .collect()
+    };
+    let open = collect(ChooserRequest::Files, false);
     assert!(
-        open_rows
-            .iter()
-            .any(|(action, keys)| *action == "Open global search" && keys == "Ctrl+K"),
-        "unconfined chooser reference lists Ctrl+K global search"
+        open.iter()
+            .any(|(a, k)| a == "Open global search" && k == "Ctrl+K")
     );
-    assert!(
-        open_rows
-            .iter()
-            .any(|(action, _)| *action == "Choose the file"),
-        "chooser reference includes chooser request rows"
-    );
-    for unavailable in [
+    assert!(open.iter().any(|(a, _)| a == "Choose the file"));
+    for hidden in [
         "Yank / cut the selection, or the focused item",
         "Close the current window",
         "Toggle folder peek for the focused directory",
         "Toggle the focused item and move down",
     ] {
-        assert!(
-            !open_rows.iter().any(|(action, _)| *action == unavailable),
-            "chooser reference omits unavailable row {unavailable:?}"
+        assert!(!open.iter().any(|(a, _)| a == hidden), "{hidden}");
+    }
+    assert!(
+        !collect(ChooserRequest::Folders, true)
+            .iter()
+            .any(|(a, _)| a == "Open global search")
+    );
+
+    // 4. Panel keys & footer note follow rebinds and unbinds.
+    let ck = Chord::new;
+    {
+        let _g = use_keymap(Keymap::defaults().with(
+            Map::Default,
+            REFERENCE_CATEGORIES,
+            vec![Binding::ctrl(Key::g)],
+        ));
+        let keys = panel_keys(false);
+        assert_eq!(keys.toggle, [ck(ChordKey::Function(1))]);
+        assert_eq!(
+            keys.categories,
+            [ck(ChordKey::Char('g')).with(ChordMod::Ctrl)]
+        );
+        assert_eq!(
+            chord(REFERENCE.bindings_in(Map::Default)[0]),
+            Some(ck(ChordKey::Function(1)))
         );
     }
-
-    let confined = rows(
-        Mode::List,
-        true,
-        Some(ChooserScope {
-            request: ChooserRequest::Folders,
-            multiple: false,
-            confined: true,
-        }),
-        1,
-    );
-    assert!(
-        !confined
-            .sections
-            .iter()
-            .flat_map(|section| &section.rows)
-            .any(|row| row.action == "Open global search"),
-        "device-confined chooser reference omits global search"
-    );
-}
-
-#[test]
-fn the_panel_answers_the_keymaps_keys() {
-    library();
-    let keymap = Keymap::defaults().with(
-        Map::Default,
+    let ch = |c| ck(ChordKey::Char(c));
+    for (km, expected) in [
+        (
+            Keymap::defaults(),
+            vec![
+                ck(ChordKey::Function(1)),
+                ch('~'),
+                strata_components::footer::reference::tilde(),
+            ],
+        ),
+        (
+            Keymap::defaults().with(Map::Tenxer, REFERENCE, vec![]),
+            vec![],
+        ),
+        (
+            Keymap::defaults().with(Map::Tenxer, REFERENCE, vec![Binding::ctrl_shift(Key::h)]),
+            vec![ch('h').with(ChordMod::Ctrl).with(ChordMod::Shift)],
+        ),
+    ] {
+        let _g = use_keymap(km);
+        assert_eq!(panel_keys(true).toggle, expected);
+    }
+    let tail = ["j / k / ↑ / ↓ move", "Tab cycle", "Escape close"];
+    let cleared = [
         REFERENCE_CATEGORIES,
-        vec![Binding::ctrl(Key::g)],
-    );
-    let _keymap = use_keymap(keymap);
-    let keys = panel_keys(false);
-    assert_eq!(keys.toggle, [Chord::new(ChordKey::Function(1))]);
-    assert_eq!(
-        keys.categories,
-        [Chord::new(ChordKey::Char('g')).with(ChordMod::Ctrl)]
-    );
-    assert_eq!(
-        chord(REFERENCE.bindings_in(Map::Default)[0]),
-        Some(Chord::new(ChordKey::Function(1)))
-    );
+        REFERENCE_SEARCH,
+        REFERENCE_LIST,
+        UP,
+        DOWN,
+        FOCUS_NEXT,
+        ESCAPE,
+    ]
+    .into_iter()
+    .fold(Keymap::defaults(), |k, c| k.with(Map::Default, c, vec![]));
+    let rebound = Keymap::defaults()
+        .with(
+            Map::Default,
+            REFERENCE_CATEGORIES,
+            vec![Binding::ctrl(Key::g)],
+        )
+        .with(Map::Default, REFERENCE_SEARCH, vec![])
+        .with(Map::Default, REFERENCE_LIST, vec![]);
+    for (km, head) in [
+        (
+            Keymap::defaults(),
+            &["Ctrl+B categories", "Ctrl+F search", "Ctrl+L list"][..],
+        ),
+        (rebound, &["Ctrl+G categories"][..]),
+        (cleared, &[][..]),
+    ] {
+        let _g = use_keymap(km);
+        let note = labels().note;
+        let want: Vec<&str> = if head.is_empty() {
+            vec![]
+        } else {
+            [head, &tail].concat()
+        };
+        assert_eq!(note, want);
+        assert!(note.iter().all(|h| !h.starts_with(' ')));
+    }
 }

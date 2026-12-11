@@ -25,6 +25,7 @@ fn apply(app: &mut App, change: Change, tx: &mut Tx) -> bool {
         browser: &app.browser,
         look: &app.look,
         tx,
+        focus_on_enter: !app.chooser.name_focused(),
     };
     app.columns.apply(change, hands);
     for (from, to) in app.columns.take_relocated_thumbnails() {
@@ -40,7 +41,7 @@ impl Part for Columns {
             app.columns.rebuilding.set(false);
             app.columns.scale.set(scale);
             app.columns.thumbs.set_scale(scale);
-            let built = view(app).build(app);
+            let built = view(app).build(app, frame.cx);
             let host = rune::col()
                 .key("columns-host")
                 .w_full()
@@ -58,7 +59,11 @@ impl Part for Columns {
         supports_type_grouping: false,
         rechecks: VisibleDepths::All,
         apply,
-        returns: Some(|app| app.columns.mirrors()),
+        returns: Some(|app| {
+            app.columns
+                .refresh_mirror_preferences(shell::preferences(app));
+            app.columns.mirrors()
+        }),
         pointer_at: Some(|app, at| app.columns.pointer_at(at)),
         end_gestures: |app| app.columns.end_gestures(),
         rows: Rows {
@@ -67,15 +72,18 @@ impl Part for Columns {
             activate: intents::clicked_open,
             select_only: |app, at, tx| {
                 app.columns.select_only(at, &app.look, tx);
-                if app.columns.shows_hits(at.0) {
+                if app.columns.shows_hits(at.0) || crate::filter::shows_in_place(app, at.0) {
                     crate::filter::picked(app);
                 }
             },
-            select_all: |app, depth| app.columns.select_all(depth),
+            select_all: |app, depth| {
+                app.columns.select_all(depth);
+                app.columns.publish(&app.browser, None);
+            },
             reveal: |app, at, tx| app.columns.reveal_row(at, tx),
         },
         editing: Editing {
-            begin: |app, at, tx| app.columns.begin_rename(&mut app.rename.state, at, tx),
+            begin: |app, start, tx| app.columns.begin_rename(&mut app.rename.state, start, tx),
             tick: |app| app.columns.tick_rename(&mut app.rename.state),
             hold: Some(|app, editing| app.columns.hold_mirror(editing)),
             follow_now: Some(|app| app.columns.mirror_now(&app.browser)),
@@ -138,6 +146,10 @@ impl Part for Columns {
 
     fn caught_up(app: &mut App) {
         app.columns.caught_up();
+    }
+
+    fn tab_hidden(app: &mut App, _: &mut Tx) {
+        app.columns.clear_location_hold();
     }
 
     fn tab_shown(app: &mut App, tx: &mut Tx) {

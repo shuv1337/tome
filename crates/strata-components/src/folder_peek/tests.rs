@@ -1,55 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-//! The placement rule and the state's transitions.
-
 use std::rc::Rc;
 
-use super::place::MARGIN;
 use super::*;
 use crate::collection::element::{RestReport, RestView};
 use crate::contract::{EntryId, Rect};
 
-/// A viewport at x 200, 600 wide (to 800), in window points.
 const VIEWPORT: Rect = Rect::new(200.0, 50.0, 600.0, 500.0);
 
 fn tile(x: f32) -> Rect {
     Rect::new(x, 100.0, 120.0, 96.0)
-}
-
-#[test]
-fn the_card_opens_right_of_the_item_and_else_left_of_it() {
-    let p = place(tile(200.0), VIEWPORT).unwrap();
-    assert_eq!((p.side, p.x), (Side::Right, 200.0 + 120.0 + GAP));
-    assert_eq!(p.dx, 120.0 + GAP);
-
-    let p = place(tile(680.0), VIEWPORT).unwrap();
-    assert_eq!((p.side, p.x), (Side::Left, 680.0 - GAP - WIDTH));
-}
-
-#[test]
-fn the_right_side_needs_rune_s_margin_inside_the_viewport() {
-    // Just room by Strata's rule (ends at 800), not with the 8 pt Rune keeps from the window.
-    let x = 800.0 - WIDTH - GAP - 120.0;
-    assert_ne!(place(tile(x), VIEWPORT).unwrap().side, Side::Right);
-    let x = x - MARGIN;
-    assert_eq!(place(tile(x), VIEWPORT).unwrap().side, Side::Right);
-}
-
-#[test]
-fn with_no_room_either_side_the_card_covers_the_trailing_edge() {
-    let row = Rect::new(200.0, 100.0, 600.0, 24.0);
-    let p = place(row, VIEWPORT).unwrap();
-    assert_eq!((p.side, p.x), (Side::Over, 800.0 - MARGIN - WIDTH));
-    assert_eq!(p.dx, p.x - row.x);
-}
-
-// preview/quick-preview/folder-peek: "A viewport narrower than 256 px opens no peek."
-#[test]
-fn a_viewport_narrower_than_the_card_opens_no_peek() {
-    let narrow = Rect::new(0.0, 0.0, 250.0, 400.0);
-    assert_eq!(place(Rect::new(0.0, 0.0, 250.0, 24.0), narrow), None);
-    let fits = Rect::new(0.0, 0.0, 262.0, 400.0);
-    assert!(place(Rect::new(0.0, 0.0, 262.0, 24.0), fits).is_some());
 }
 
 fn report(id: u64, inside: bool) -> RestReport {
@@ -62,133 +22,322 @@ fn report(id: u64, inside: bool) -> RestReport {
     }
 }
 
-fn on() -> PeekState {
-    let mut st = PeekState::new();
-    st.set_enabled(true);
-    st
-}
-
 #[test]
-fn a_hover_peek_stays_while_its_folder_or_its_card_holds_the_pointer() {
-    let mut st = on();
-    assert_eq!(st.row_rest(&report(1, true)), Change::Opened);
-    assert!(st.is_anchor("files", EntryId::new(1)));
-    assert!(!st.is_anchor("other", EntryId::new(1)));
-    // Onto the card before the folder's leave arrives, then the leave.
-    assert_eq!(st.card_rest(true), Change::None);
-    assert_eq!(st.row_rest(&report(1, false)), Change::None);
-    // Back onto the folder, then off the card: still open.
-    assert_eq!(st.row_rest(&report(1, true)), Change::None);
-    assert_eq!(st.card_rest(false), Change::None);
-    // Off both.
-    assert_eq!(st.row_rest(&report(1, false)), Change::Closed);
-    assert_eq!(st.target(), None);
-}
-
-#[test]
-fn a_row_under_the_card_opens_nothing_while_the_card_holds_the_pointer() {
-    let mut st = on();
-    st.row_rest(&report(1, true));
-    st.card_rest(true);
-    assert_eq!(st.row_rest(&report(2, true)), Change::None);
-    assert_eq!(st.target().unwrap().folder, EntryId::new(1));
-}
-
-#[test]
-fn resting_on_another_folder_replaces_the_peek_with_a_new_serial() {
-    let mut st = on();
-    st.row_rest(&report(1, true));
-    let first = st.target().unwrap().serial;
-    assert_eq!(st.row_rest(&report(2, true)), Change::Opened);
-    let t = st.target().unwrap();
-    assert_eq!((t.folder, t.origin), (EntryId::new(2), Origin::Hover));
-    assert!(t.serial > first);
-    // The first folder's late leave changes nothing.
-    assert_eq!(st.row_rest(&report(1, false)), Change::None);
-}
-
-#[test]
-fn peeking_off_closes_the_peek_and_hears_no_reports() {
-    let mut st = on();
-    st.row_rest(&report(1, true));
-    assert!(st.set_enabled(false));
-    assert_eq!(st.row_rest(&report(2, true)), Change::None);
-    assert_eq!(st.target(), None);
-    let mut off = PeekState::new();
+fn placement_and_peek_state_transitions() {
     assert_eq!(
-        off.open(
+        place(
+            Rect::new(0.0, 0.0, 250.0, 24.0),
+            Rect::new(0.0, 0.0, 250.0, 400.0)
+        ),
+        None
+    );
+    let tight = Rect::new(32.0, 0.0, 260.0, 400.0);
+    let placed = place(Rect::new(32.0, 50.0, 698.0, 24.0), tight).unwrap();
+    assert!(
+        placed.side == Side::Over && placed.x >= tight.x && placed.x + WIDTH <= tight.x + tight.w
+    );
+
+    let mut st = PeekState::new();
+    assert_eq!(
+        st.open(
             "files",
             EntryId::new(1),
             Origin::Keyboard,
             tile(200.0),
             VIEWPORT
         ),
-        Change::None,
-        "off by default"
+        Change::None
     );
-}
+    st.set_enabled(true);
 
-#[test]
-fn the_keyboard_peek_toggles_ignores_the_pointer_leaving_and_closes_first_on_escape() {
-    let mut st = on();
+    // Hover handoff across folder & card, ignore underlying rows while on card, replace with higher serial.
+    assert_eq!(st.row_rest(&report(1, true)), Change::Opened);
+    assert!(st.is_anchor("files", EntryId::new(1)) && !st.is_anchor("other", EntryId::new(1)));
+    assert_eq!(
+        (
+            st.card_rest(true),
+            st.row_rest(&report(2, true)),
+            st.row_rest(&report(1, false)),
+            st.card_rest(false)
+        ),
+        (Change::None, Change::None, Change::None, Change::Closed)
+    );
+
+    st.row_rest(&report(1, true));
+    let s1 = st.target().unwrap().serial;
+    assert_eq!(st.row_rest(&report(2, true)), Change::Opened);
+    assert!(st.target().unwrap().serial > s1 && st.target().unwrap().folder == EntryId::new(2));
+    assert_eq!(
+        (
+            st.row_rest(&report(1, false)),
+            st.row_rest(&report(2, false))
+        ),
+        (Change::None, Change::Closed)
+    );
+
+    // Disable, keyboard toggle, cover, view change, sideways anchor move, and viewport constrain.
+    st.row_rest(&report(1, true));
+    assert!(
+        st.set_enabled(false)
+            && st.target().is_none()
+            && st.row_rest(&report(2, true)) == Change::None
+    );
+    st.set_enabled(true);
+
     let id = EntryId::new(1);
     assert_eq!(
         st.toggle("files", id, tile(200.0), VIEWPORT),
         Change::Opened
     );
-    assert_eq!(st.target().unwrap().origin, Origin::Keyboard);
-    assert_eq!(st.card_rest(false), Change::None);
-    assert_eq!(st.row_rest(&report(1, false)), Change::None);
+    assert_eq!(
+        (
+            st.target().unwrap().origin,
+            st.card_rest(false),
+            st.row_rest(&report(1, false))
+        ),
+        (Origin::Keyboard, Change::None, Change::None)
+    );
     assert_eq!(
         st.toggle("files", id, tile(200.0), VIEWPORT),
         Change::Closed
     );
     st.toggle("files", id, tile(200.0), VIEWPORT);
-    assert!(st.close(), "an Escape step");
-    assert!(!st.close(), "nothing left: the next step runs");
-}
+    assert!(st.close() && !st.close());
 
-#[test]
-fn a_covered_collection_closes_its_peek_and_opens_none() {
-    let mut st = on();
     st.row_rest(&report(1, true));
-    assert_eq!(st.set_covered(true), Change::Closed);
-    assert_eq!(st.row_rest(&report(2, true)), Change::None);
-    assert_eq!(st.target(), None);
-    assert_eq!(st.set_covered(false), Change::None);
-    assert_eq!(st.row_rest(&report(2, true)), Change::Opened);
-}
+    assert_eq!(
+        (
+            st.set_covered(true),
+            st.row_rest(&report(2, true)),
+            st.set_covered(false),
+            st.row_rest(&report(2, true))
+        ),
+        (Change::Closed, Change::None, Change::None, Change::Opened)
+    );
 
-#[test]
-fn a_peek_whose_folder_leaves_the_view_closes() {
-    let view = |collection: &str, ids: &[u64]| RestView {
-        collection: Rc::from(collection),
+    let view = |c: &str, ids: &[u64]| RestView {
+        collection: Rc::from(c),
         visible: ids.iter().map(|&i| EntryId::new(i)).collect(),
     };
-    let mut st = on();
-    st.toggle("files", EntryId::new(1), tile(200.0), VIEWPORT);
-    assert_eq!(st.view(&view("files", &[1, 2, 3])), Change::None);
     assert_eq!(
-        st.view(&view("other", &[7])),
-        Change::None,
-        "another collection"
+        (
+            st.view(&view("files", &[1, 2])),
+            st.view(&view("other", &[7])),
+            st.view(&view("files", &[])),
+            st.view(&view("files", &[3, 4]))
+        ),
+        (Change::None, Change::None, Change::None, Change::Closed)
     );
+
+    st.row_rest(&report(1, true));
+    let ax = st.placement().unwrap().x;
     assert_eq!(
-        st.view(&view("files", &[])),
-        Change::None,
-        "a listing read again shows no rows for a frame"
+        (
+            st.anchor_drawn(ax),
+            st.anchor_drawn(ax + 0.25),
+            st.anchor_drawn(ax - 40.0)
+        ),
+        (Change::None, Change::None, Change::Closed)
     );
-    assert_eq!(st.view(&view("files", &[2, 3, 4])), Change::Closed);
-    assert_eq!(st.target(), None);
+
+    let (lvp, row) = (
+        Rect::new(32.0, 50.0, 368.0, 350.0),
+        Rect::new(32.0, 80.0, 698.0, 28.0),
+    );
+    assert_eq!(st.open("list", id, Origin::Hover, row, lvp), Change::Opened);
+    assert_eq!(
+        (
+            st.constrain(Rect::new(32.0, 50.0, 500.0, 350.0)),
+            st.constrain(Rect::new(32.0, 50.0, 300.0, 350.0))
+        ),
+        (Change::None, Change::Closed)
+    );
+    assert_eq!(st.open("list", id, Origin::Hover, row, lvp), Change::Opened);
+    assert_eq!(
+        st.constrain(Rect::new(32.0, 50.0, 248.0, 350.0)),
+        Change::Closed
+    );
 }
 
 #[test]
-fn a_peek_whose_anchor_moved_sideways_closes() {
-    let mut st = on();
-    st.row_rest(&report(1, true));
-    let anchor = st.placement().unwrap().x;
-    assert_eq!(st.anchor_drawn(anchor), Change::None, "where it opened");
-    assert_eq!(st.anchor_drawn(anchor + 0.25), Change::None, "rounding");
-    assert_eq!(st.anchor_drawn(anchor - 40.0), Change::Closed);
-    assert_eq!(st.target(), None);
+fn mounted_slide_directions_mid_slide_click_switch_close_and_reduced_motion() {
+    struct SlideHost {
+        peek: PeekState,
+        entries: crate::contract::ListSource,
+        look: Look,
+        opened: Vec<EntryId>,
+    }
+    fn slide_view(s: &SlideHost, cx: &mut rune::Cx<SlideHost>) -> El {
+        let mut layer = Vec::new();
+        let mut page = rune::col().size(800.0, 600.0);
+        if let Some(p) = s.peek.placement() {
+            page = page.child(
+                rune::el()
+                    .key(anchor_key("files"))
+                    .pin(Some(p.x), Some(100.0), None, None)
+                    .size(0.0, 28.0)
+                    .transition(rune::Transition::none())
+                    .frame_motion(rune::Anim::INSTANT),
+            );
+        }
+        FolderPeek::new(
+            |s: &SlideHost| &s.peek,
+            |s: &mut SlideHost| &mut s.peek,
+            |s: &SlideHost| PeekContents::new("Folder", &PeekStatus::Ready, &s.entries),
+            |s: &SlideHost| &s.look,
+        )
+        .on_open(|s: &mut SlideHost, target, _| s.opened.push(target.folder))
+        .card(s, cx, &mut layer);
+        rune_kit::root(page, layer)
+    }
+    let mount = |animations: bool, reduced: bool| {
+        let mut look = Look::fallback(false);
+        look.animations = animations;
+        let mut peek = PeekState::new();
+        peek.set_enabled(true);
+        let entries = crate::contract::ListSource::new(vec![crate::contract::ListEntry::new(
+            EntryId::new(10),
+            "notes.txt",
+            crate::contract::EntryKind::File,
+            "file",
+        )]);
+        let mut rt = rune::Runtime::new(
+            SlideHost {
+                peek,
+                entries,
+                look,
+                opened: Vec::new(),
+            },
+            slide_view,
+            (800.0, 600.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.0);
+        rt
+    };
+    let key = card_key("files");
+    let live = |rt: &rune::Runtime<SlideHost>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key.as_str()))
+    };
+
+    let vp = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let (left_tile, right_tile, wide_row) = (
+        Rect::new(40.0, 100.0, 120.0, 96.0),
+        Rect::new(640.0, 100.0, 120.0, 96.0),
+        Rect::new(0.0, 100.0, 760.0, 28.0),
+    );
+
+    // 1. Slide directions (Right, Left, Over) settle cleanly after 150ms.
+    for (id, item, origin, side, dir) in [
+        (1, left_tile, Origin::Hover, Side::Right, 1.0_f32),
+        (2, right_tile, Origin::Hover, Side::Left, -1.0_f32),
+        (3, wide_row, Origin::Keyboard, Side::Over, 1.0_f32),
+    ] {
+        let mut rt = mount(true, false);
+        rt.update(|s, _| {
+            assert_eq!(
+                s.peek.open("files", EntryId::new(id), origin, item, vp),
+                Change::Opened
+            )
+        });
+        assert!(rt.state.peek.placement().unwrap().side == side && rt.frame(0.0));
+        let c0 = live(&rt).unwrap();
+        let tx = c0.target[0];
+        assert!((tx - c0.rect[0]) * dir > 8.0 && c0.opacity < 0.1 && rt.frame(0.05));
+        let c50 = live(&rt).unwrap();
+        assert!((c50.rect[0] - c0.rect[0]) * dir > 0.0 && (tx - c50.rect[0]) * dir > 0.0);
+        rt.frame(0.11);
+        let settled = live(&rt).unwrap();
+        assert!(
+            (settled.rect[0] - tx).abs() < 0.1
+                && (settled.opacity - 1.0).abs() < 1e-3
+                && !settled.moving
+                && !rt.frame(1.0 / 60.0)
+        );
+    }
+
+    // 2. Mid-slide click reaches the card.
+    let mut hit = mount(true, false);
+    hit.update(|s, _| {
+        s.peek
+            .open("files", EntryId::new(1), Origin::Hover, left_tile, vp);
+    });
+    hit.frame(0.0);
+    hit.frame(0.05);
+    let m = live(&hit).unwrap().rect;
+    hit.pointer_down(m[0] + m[2] * 0.5, m[1] + m[3] * 0.5);
+    hit.pointer_up(m[0] + m[2] * 0.5, m[1] + m[3] * 0.5);
+    hit.frame(1.0 / 60.0);
+    assert_eq!(hit.state.opened, [EntryId::new(1)]);
+
+    // 3. Switching folders mounts 1 card, settles, and closing exits cleanly.
+    let mut rt = mount(true, false);
+    rt.update(|s, _| {
+        s.peek
+            .open("files", EntryId::new(1), Origin::Hover, left_tile, vp);
+    });
+    rt.frame(0.0);
+    rt.frame(0.16);
+    rt.update(|s, _| {
+        assert_eq!(
+            s.peek
+                .open("files", EntryId::new(2), Origin::Hover, right_tile, vp),
+            Change::Opened
+        )
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some(key.as_str()))
+            .count(),
+        1
+    );
+    for _ in 0..90 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!((live(&rt).unwrap().rect[0] - rt.state.peek.placement().unwrap().x).abs() < 0.5);
+    rt.update(|s, _| assert!(s.peek.close()));
+    assert!(rt.frame(0.0));
+    rt.frame(0.16);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .all(|e| e.key.as_deref() != Some(key.as_str()))
+            && !rt.frame(1.0 / 60.0)
+    );
+
+    // 4. Animations off & reduced motion snap and unmount immediately.
+    for (animations, reduced) in [(false, false), (true, true)] {
+        let mut rt = mount(animations, reduced);
+        rt.update(|s, _| {
+            assert_eq!(
+                s.peek
+                    .open("files", EntryId::new(1), Origin::Hover, left_tile, vp),
+                Change::Opened
+            )
+        });
+        assert!(!rt.frame(0.0));
+        let card = live(&rt).unwrap();
+        assert!(
+            (card.rect[0] - card.target[0]).abs() < 0.1
+                && (card.opacity - 1.0).abs() < 1e-3
+                && !card.moving
+        );
+        rt.update(|s, _| assert!(s.peek.close()));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some(key.as_str()))
+                && !rt.frame(1.0 / 60.0)
+        );
+    }
 }

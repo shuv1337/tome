@@ -12,7 +12,7 @@ use super::data::{ItemId, SidebarData};
 use super::drag::{Block, Landing};
 use super::heading::heading;
 use super::intent::{DropSite, Gap, Section, SidebarIntent};
-use super::rows::{Ctx, Spec, device_row, folder_row, row_icon, trash_full, trash_icon};
+use super::rows::{Ctx, RowNav, Spec, device_row, folder_row, row_icon, trash_full, trash_icon};
 use super::state::{SidebarState, Step};
 use super::{ActionFn, Emit, drops};
 use crate::contract::dnd::{Dnd, DropAction, DropHover, DropOffer};
@@ -132,20 +132,49 @@ impl<'a, S: 'static> PlacesSidebar<'a, S> {
         self
     }
 
+    fn resize_grip(&self, look: &Look, width: f32) -> El {
+        grip(
+            &self.key,
+            look,
+            self.access,
+            GripSpec {
+                width,
+                resizing: self.state.resizing,
+                confined: self.confined_grip,
+            },
+        )
+    }
+
     pub fn build(self, look: &Look) -> El {
         let shown = self.state.width.shown();
         if self.state.last_shown.replace(Some(shown)) != Some(shown) || shown == Step::Hidden {
             self.state.scroll_bar.release();
         }
+        // Keep fill and border color attached while hidden (at zero width) so
+        // `Hidden -> Full` disclosure motion never interpolates from transparent.
         let root = col()
             .key(self.key.clone())
             .h_full()
             .min_h(0.0)
+            .fill(look.kit.c.bg_deep)
             .motion(look.kit.motion.disclosure);
         if shown == Step::Hidden {
-            return root.w(0.0).a11y_hidden();
+            return root
+                .w(0.0)
+                .border_sides([0.0; 4], look.kit.c.border_base)
+                .a11y_hidden();
         }
         let rail = shown == Step::Rail;
+        let bar_look = sidebar_bar_look(look, rail);
+        let bar_shown = self.state.sync_bar_shown(bar_look);
+        let action_row = (!rail && !self.state.devices_collapsed)
+            .then_some(self.state.action_row.as_ref())
+            .flatten()
+            .filter(|item| {
+                self.data.devices.iter().any(|d| {
+                    !d.pending && &d.item() == *item && (d.lock.is_some() || d.release.is_some())
+                })
+            });
         let ctx = Ctx {
             key: &self.key,
             look,
@@ -155,70 +184,91 @@ impl<'a, S: 'static> PlacesSidebar<'a, S> {
             dnd: &self.dnd,
             content: self.content,
             action: self.action.as_ref(),
+            action_row,
             reorder: self.reorder,
             rail,
+            bar_shown,
             new_tabs: self.new_tabs,
             tenxer: self.tenxer,
             labels: self.data.labels,
         };
-        let list = build_list(&ctx, &self.data, self.trash);
         let width = if rail {
             slot::rail_width(look)
         } else {
             self.state.width.pane.width()
         };
+        let grip = (!rail).then(|| self.resize_grip(look, width));
+        let list = build_list(&ctx, &self.data, bar_look, self.trash);
         let scroll = scroll_area(
             list,
             ScrollAreaSpec {
                 key: &self.key,
-                look,
+                access: self.access,
                 bar: &self.state.scroll_bar,
-                rail,
+                bar_look,
+                grip,
                 emit: &self.emit,
                 background_drag: self.background_drag,
             },
         );
         let mut root = root
             .w(width)
-            .fill(look.kit.c.bg_deep)
             .border_sides([0.0, 1.0, 0.0, 0.0], look.kit.c.border_base)
             .child(scroll);
         if let Some(f) = self.footer {
             root = root.child(f(shown));
         }
-        if !rail {
-            root = root.child(grip(
-                &self.key,
-                look,
-                self.access,
-                GripSpec {
-                    width,
-                    resizing: self.state.resizing,
-                    confined: self.confined_grip,
-                },
-            ));
-        }
-        self.dnd
-            .drop_zone_keyed(root, self.key.clone(), drops::background(self.access))
+        self.dnd.drop_zone_keyed(
+            root,
+            self.key.clone(),
+            drops::background(self.access, &self.emit),
+        )
     }
 }
 
 fn build_list<S: 'static>(
     ctx: &Ctx<'_, S>,
     data: &SidebarData<'_>,
+    bar_look: BarLook,
     trash_hook: Option<Box<dyn FnOnce(El) -> El + '_>>,
 ) -> El {
+    let fill_empty_pins = data.pins.is_empty() && ctx.state.dragging() && data.devices.is_empty();
+    let pad = slot::LIST_PAD;
+    let pr = list_trailing_pad(ctx.look, ctx.rail, ctx.bar_shown, bar_look);
+    let pl = if ctx.rail {
+        (slot::rail_width(ctx.look) - pr - slot::icon_box(ctx.look)).clamp(0.0, pad)
+    } else {
+        pad
+    };
+    let access = ctx.access;
     let mut list = col()
         .key(format!("{}-list", ctx.key))
         .role("list")
         .focus_group()
         .w_full()
-        .padding(ctx.look.space.xs)
+        .pt(pad + slot::row_gap(ctx.look))
+        .pb(pad)
+        .pl(pl)
+        .pr(pr)
+        .on_layout_tx(move |s: &mut S, rect, tx: &mut Tx| {
+            let st = access(s);
+            st.list_height = rect[3];
+            if st.sync_bar_shown_changed(bar_look) {
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        })
         .child(places(ctx, data, trash_hook));
-    if let Some(pinned) = pinned(ctx, data) {
-        list = list.child(pinned);
+    if fill_empty_pins {
+        list = list.grow(1.0);
     }
-    if let Some(devices) = devices(ctx, data) {
+    let mut has_above = !data.places.is_empty();
+    if let Some(pinned) = pinned(ctx, data, has_above, fill_empty_pins) {
+        list = list.child(pinned);
+        has_above = true;
+    }
+    if let Some(devices) = devices(ctx, data, has_above) {
         list = list.child(devices);
     }
     list
@@ -229,32 +279,33 @@ pub(crate) fn full_grip_width(look: &Look) -> f32 {
     look.space.sm + 1.0
 }
 
-pub(crate) fn full_bar_edge(look: &Look) -> f32 {
-    full_grip_width(look) + 1.0
-}
-
-pub(crate) fn full_row_trailing_pad(look: &Look) -> f32 {
-    let clear = full_bar_edge(look) + strata_kit::slots::scroll::bar_width(look) + look.space.xxs
-        - look.space.xs;
-    clear.max(look.space.md)
+/// Trailing padding on the list container: balanced `space.xs`, as GTK's overlay scrollbar
+/// rested in that margin at the pane's edge. The narrow rail makes room for its bar.
+fn list_trailing_pad(look: &Look, rail: bool, bar_shown: bool, bar_look: BarLook) -> f32 {
+    if !(rail && bar_shown) {
+        return slot::LIST_PAD;
+    }
+    let max_pr = (slot::rail_width(look) - slot::icon_box(look)).max(slot::LIST_PAD);
+    (bar_look.edge + bar_look.thickness + 1.0)
+        .min(max_pr)
+        .max(slot::LIST_PAD)
 }
 
 fn sidebar_bar_look(look: &Look, rail: bool) -> BarLook {
     let mut bar_look = BarLook::app(look);
     bar_look.ends = look.space.xs;
-    bar_look.edge = if rail {
-        look.space.xxs
-    } else {
-        full_bar_edge(look)
-    };
+    // The full sidebar's bar rests against the pane's 1 px right border, as GTK's did.
+    bar_look.edge = if rail { look.space.xxs } else { 1.0 };
     bar_look
 }
 
 struct ScrollAreaSpec<'a, S> {
     key: &'a str,
-    look: &'a Look,
+    access: fn(&mut S) -> &mut SidebarState,
     bar: &'a Bar,
-    rail: bool,
+    bar_look: BarLook,
+    /// The resize grip, under the bar so the bar's thumb stays draggable at the pane's edge.
+    grip: Option<El>,
     emit: &'a super::Emit<S>,
     background_drag: Option<DragFn<S>>,
 }
@@ -263,6 +314,8 @@ fn scroll_area<S: 'static>(list: El, spec: ScrollAreaSpec<'_, S>) -> El {
     let scroll_key = format!("{}-scroll", spec.key);
     let bar_key = format!("{}-scrollbar", spec.key);
     let emit = spec.emit.clone();
+    let access = spec.access;
+    let bar_look = spec.bar_look;
     let scroll = col()
         .key(scroll_key.clone())
         .w_full()
@@ -272,6 +325,15 @@ fn scroll_area<S: 'static>(list: El, spec: ScrollAreaSpec<'_, S>) -> El {
             stick_bottom: false,
         })
         .on_scroll_offset(spec.bar.watch())
+        .on_layout_tx(move |s: &mut S, rect, tx: &mut Tx| {
+            let st = access(s);
+            st.viewport_height = rect[3];
+            if st.sync_bar_shown_changed(bar_look) {
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        })
         .child(list)
         .on_secondary_press(move |s: &mut S, point: PointerPress, tx: &mut Tx| {
             emit(s, SidebarIntent::ContextMenu { item: None, point }, tx)
@@ -285,11 +347,7 @@ fn scroll_area<S: 'static>(list: El, spec: ScrollAreaSpec<'_, S>) -> El {
     };
     let bar_el = spec
         .bar
-        .build::<S>(
-            &bar_key,
-            &scroll_key,
-            sidebar_bar_look(spec.look, spec.rail),
-        )
+        .build::<S>(&bar_key, &scroll_key, bar_look)
         .wheel_scrolls(scroll_key);
     col()
         .w_full()
@@ -298,6 +356,7 @@ fn scroll_area<S: 'static>(list: El, spec: ScrollAreaSpec<'_, S>) -> El {
         .min_w(0.0)
         .clip_soft(0.0)
         .child(viewport)
+        .children(spec.grip)
         .child(anchor(0.0, 0.0, bar_el))
 }
 
@@ -325,6 +384,7 @@ fn places<S: 'static>(
             item,
             label: &p.label,
             selected,
+            disabled: false,
             accepts_drops: p.accepts_drops,
             new_tab: ctx.new_tabs,
             keycap: p.keycap.as_deref(),
@@ -349,7 +409,12 @@ fn places<S: 'static>(
     block
 }
 
-fn pinned<S: 'static>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>) -> Option<El> {
+fn pinned<S: 'static>(
+    ctx: &Ctx<'_, S>,
+    data: &SidebarData<'_>,
+    has_above: bool,
+    fill_empty: bool,
+) -> Option<El> {
     let look = ctx.look;
     let pins = data.pins;
     let n = pins.len();
@@ -363,8 +428,11 @@ fn pinned<S: 'static>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>) -> Option<El> {
         .role("group")
         .w_full()
         .motion(look.kit.motion.disclosure);
-    if ctx.rail {
-        section = section.child(separator(ctx));
+    if fill_empty {
+        section = section.grow(1.0);
+    }
+    if has_above {
+        section = section.child(separator(ctx, Section::Pinned));
     }
     section = section.child(heading(ctx, Section::Pinned, n, collapsed));
     let shown: Vec<usize> = if collapsed {
@@ -385,6 +453,7 @@ fn pinned<S: 'static>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>) -> Option<El> {
             item,
             label: &p.label,
             selected,
+            disabled: false,
             accepts_drops: p.accepts_drops,
             new_tab: ctx.new_tabs,
             keycap: p.keycap.as_deref(),
@@ -408,7 +477,7 @@ fn pinned<S: 'static>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>) -> Option<El> {
         section = section.child(gap(ctx, pins, i + 1, verdict));
     }
     if shown.is_empty() && n == 0 {
-        section = section.child(gap(ctx, pins, 0, verdict));
+        section = section.child(empty_pin_gap(ctx, verdict, fill_empty));
     }
     Some(section)
 }
@@ -425,6 +494,22 @@ pub(crate) fn gap_at(pins: &[super::Pin], i: usize) -> Gap {
     }
 }
 
+fn gap_open<S>(ctx: &Ctx<'_, S>, i: usize, verdict: super::PinVerdict) -> bool {
+    matches!(
+        ctx.state.drop_over(),
+        Some((DropSite::Gap(g), DropHover::Accepting)) if *g == i
+    ) && ctx.state.pin_check.shows(verdict)
+}
+
+fn gap_line(look: &Look) -> El {
+    let closed = slot::row_gap(look);
+    el().key("line")
+        .h(closed)
+        .w_full()
+        .radius(closed / 2.0)
+        .fill(look.kit.c.bg_accent)
+}
+
 fn gap<S: 'static>(
     ctx: &Ctx<'_, S>,
     pins: &[super::Pin],
@@ -432,10 +517,7 @@ fn gap<S: 'static>(
     verdict: super::PinVerdict,
 ) -> El {
     let look = ctx.look;
-    let open = matches!(
-        ctx.state.drop_over(),
-        Some((DropSite::Gap(g), DropHover::Accepting)) if *g == i
-    ) && ctx.state.pin_check.shows(verdict);
+    let open = gap_open(ctx, i, verdict);
     let closed = slot::row_gap(look);
     let height = if open { slot::gap_open(look) } else { closed };
     let reach = slot::gap_reach(look);
@@ -462,18 +544,65 @@ fn gap<S: 'static>(
         .motion(look.kit.motion.disclosure)
         .a11y_hidden();
     if open {
+        g = g.child(gap_line(look));
+    }
+    g.child(band)
+}
+
+/// Generous drop target below an empty `PINNED` heading revealed during a drag.
+/// Fills the remaining blank sidebar space when no `DEVICES` follow, and otherwise
+/// reserves one row height above `DEVICES` without overlapping device rows.
+fn empty_pin_gap<S: 'static>(ctx: &Ctx<'_, S>, verdict: super::PinVerdict, fill_below: bool) -> El {
+    let look = ctx.look;
+    let open = gap_open(ctx, 0, verdict);
+    let reach = slot::gap_reach(look);
+    let bottom = if fill_below {
+        -look.space.xs
+    } else {
+        -look.space.sm
+    };
+    let band_key = format!("{}-band-0", ctx.key);
+    let band = el()
+        .key(band_key.clone())
+        .pin(Some(0.0), Some(-reach), Some(0.0), Some(bottom));
+    let band = ctx.dnd.drop_zone_keyed(
+        band,
+        band_key,
+        drops::gap(
+            ctx.access,
+            &ctx.emit,
+            gap_at(&[], 0),
+            verdict,
+            &ctx.state.pin_check,
+        ),
+    );
+    let min_h = slot::row_height(look).max(slot::gap_open(look));
+    let mut g = col()
+        .key(format!("{}-gap-0", ctx.key))
+        .w_full()
+        .px(look.space.xs)
+        .paint_order(1)
+        .motion(look.kit.motion.disclosure)
+        .a11y_hidden();
+    g = if fill_below {
+        g.min_h(min_h).grow(1.0)
+    } else {
+        g.h(min_h)
+    };
+    if open {
         g = g.child(
-            el().key("line")
-                .h(closed)
+            col()
                 .w_full()
-                .radius(closed / 2.0)
-                .fill(look.kit.c.bg_accent),
+                .h(slot::gap_open(look))
+                .justify_center()
+                .a11y_hidden()
+                .child(gap_line(look)),
         );
     }
     g.child(band)
 }
 
-fn devices<S: 'static>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>) -> Option<El> {
+fn devices<S: 'static>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>, has_above: bool) -> Option<El> {
     let look = ctx.look;
     let n = data.devices.len();
     if n == 0 {
@@ -486,26 +615,109 @@ fn devices<S: 'static>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>) -> Option<El> {
         .w_full()
         .gap(slot::row_gap(look))
         .motion(look.kit.motion.disclosure);
-    if ctx.rail {
-        section = section.child(separator(ctx));
+    if has_above {
+        section = section.child(separator(ctx, Section::Devices));
     }
     section = section.child(heading(ctx, Section::Devices, n, collapsed));
     if collapsed {
         return Some(section);
     }
-    for d in data.devices {
-        section = section.child(device_row(ctx, d, data.current == Some(&d.item())));
+    let row_keys = focusable_row_keys(ctx, data);
+    for (index, d) in data.devices.iter().enumerate() {
+        if index > 0 && d.divider_before {
+            section = section.child(drive_divider(ctx, &d.id));
+        }
+        let nav = row_nav(&row_keys, d.item().key(ctx.key));
+        section = section.child(device_row(ctx, d, data.current == Some(&d.item()), &nav));
     }
     Some(section)
 }
 
-/// The rail's separator above a section, which the full sidebar's heading rule replaces.
-fn separator<S>(ctx: &Ctx<'_, S>) -> El {
+/// Ordered keys of every focusable row in `PlacesSidebar`'s roving `focus_group`.
+fn focusable_row_keys<S>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>) -> Vec<String> {
+    let mut keys: Vec<String> = data.places.iter().map(|p| p.item().key(ctx.key)).collect();
+    push_pinned_row_keys(ctx, data, &mut keys);
+    push_device_row_keys(ctx, data, &mut keys);
+    keys
+}
+
+fn push_pinned_row_keys<S>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>, keys: &mut Vec<String>) {
+    let pins = data.pins;
+    if pins.is_empty() && !ctx.state.dragging() {
+        return;
+    }
+    keys.push(format!("{}-heading-{}", ctx.key, Section::Pinned.id()));
+    let collapsed = ctx.state.pinned_collapsed && !pins.is_empty();
+    if collapsed {
+        if let Some(i) = data.current_pin() {
+            keys.push(pins[i].item().key(ctx.key));
+        }
+        return;
+    }
+    keys.extend(pins.iter().map(|p| p.item().key(ctx.key)));
+}
+
+fn push_device_row_keys<S>(ctx: &Ctx<'_, S>, data: &SidebarData<'_>, keys: &mut Vec<String>) {
+    if data.devices.is_empty() {
+        return;
+    }
+    keys.push(format!("{}-heading-{}", ctx.key, Section::Devices.id()));
+    if ctx.state.devices_collapsed {
+        return;
+    }
+    keys.extend(
+        data.devices
+            .iter()
+            .filter(|d| !d.pending)
+            .map(|d| d.item().key(ctx.key)),
+    );
+}
+
+fn row_nav(row_keys: &[String], row: String) -> RowNav {
+    let pos = row_keys.iter().position(|k| k == &row);
+    let prev = pos
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| row_keys.get(i))
+        .cloned();
+    let next = pos.and_then(|i| row_keys.get(i + 1)).cloned();
+    let first = row_keys.first().cloned().unwrap_or_else(|| row.clone());
+    let last = row_keys.last().cloned().unwrap_or(row);
+    RowNav {
+        prev,
+        next,
+        first,
+        last,
+    }
+}
+
+/// Subtle inset hairline separating consecutive drive groups in DEVICES.
+fn drive_divider<S>(ctx: &Ctx<'_, S>, id: &str) -> El {
     let look = ctx.look;
-    el().h(1.0)
-        .w_full()
-        .my(look.space.sm)
+    let inset = if ctx.rail { 2.0 } else { 10.0 };
+    el().key(format!("{}-device-divider-{id}", ctx.key))
+        .h(1.0)
+        .mx(inset)
+        .my(4.0)
         .fill(slot::divider_color(look))
+        .a11y_hidden()
+}
+
+/// Section separator above PINNED and DEVICES: reserves the same vertical slot in
+/// both modes and paints a hairline only in the rail, where headings hide their rule.
+fn separator<S>(ctx: &Ctx<'_, S>, section: Section) -> El {
+    let look = ctx.look;
+    let fill = if ctx.rail {
+        slot::divider_color(look)
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    el().key(format!("{}-separator-{}", ctx.key, section.id()))
+        .h(1.0)
+        .w_full()
+        // The block above ends in a row gap, as GTK's drop gaps did.
+        .mt(look.space.sm + slot::row_gap(look))
+        .mb(look.space.sm)
+        .fill(fill)
         .a11y_hidden()
 }
 

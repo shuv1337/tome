@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 mod apps;
+mod icons;
 pub(crate) mod launch;
 mod menu;
+mod portal;
 mod recent;
 mod view;
 
@@ -12,23 +14,25 @@ mod tests;
 use std::{cell::Cell, rc::Rc};
 
 use gio::prelude::*;
-use rune::{Key, KeyEvent, Mods, Tx};
+use rune::{KeyEvent, Tx};
 use strata_core::i18n::tr;
-use strata_desktop::keys::{Map, bindings::OPEN_WITH};
+use strata_desktop::keys::{
+    KeyPress, Map, Modifiers,
+    bindings::{BACKSPACE, DOWN, ENTER, ESCAPE_ANY, OPEN_WITH, UP},
+};
 use strata_fs::app::BrowserEvent;
 
 use crate::{
     App,
-    commands::{Action, Holds, Keys, Stage},
+    commands::{self, Action, Holds, Keys, Situation, Stage},
     error_dialog::{self, Error},
-    shell,
+    preview, shell,
     slots::{Later, Listener, Part, Place, Setup},
 };
 
-#[cfg(test)]
 pub(crate) use launch::open_location_at;
 pub(crate) use menu::{
-    RefusalReport, cancel_target_lookup, open_selection_default, open_targets, prepare_menu,
+    RefusalReport, cancel_target_lookup, open_selection_default, open_targets_in_view, prepare_menu,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +59,7 @@ pub(super) struct ChooserSpec {
 
 pub(crate) struct OpenWith {
     later: Later<App>,
+    icons: icons::IconStore,
     form: Option<view::Form>,
     open: bool,
     opened: u64,
@@ -95,6 +100,7 @@ impl Part for OpenWith {
         }
         Self {
             later: setup.later.clone(),
+            icons: icons::IconStore::default(),
             form: None,
             open: false,
             opened: 0,
@@ -105,6 +111,11 @@ impl Part for OpenWith {
         }
     }
 
+    fn poll(app: &mut App, _: f64, _: &mut Tx) -> bool {
+        let settled = app.open_with.icons.take_settled();
+        app.open_with.open && settled
+    }
+
     fn listen(_: &Setup<'_>) -> Option<Listener<App>> {
         Some(Box::new(|event, browser, heard| {
             if browser.is_chooser_mode() {
@@ -113,7 +124,8 @@ impl Part for OpenWith {
             if let BrowserEvent::OpenRequested { location } = event {
                 let location = location.clone();
                 heard.then(move |app: &mut App, tx: &mut Tx| {
-                    launch::open_location_at(app, &location, None);
+                    let position = preview::prepare_handoff(app, &location, tx);
+                    launch::open_location_at(app, &location, position);
                     shell::settle(app, tx);
                     true
                 });
@@ -139,15 +151,10 @@ impl Part for OpenWith {
         ])];
 }
 
-pub(super) fn foreign_modal_open(app: &App) -> bool {
-    shell::parts(app).active().any(|part| {
-        part.name != "open_with" && matches!((part.keyboard)(app), Some(Holds::Modal { .. }))
-    })
-}
-
 pub(super) fn show_chooser(app: &mut App, spec: ChooserSpec) {
     if apps::uses_portal() {
-        launch::launch_with_portal(spec.files, app.open_with.later.clone());
+        let always_ask = matches!(spec.context, OpenWithContext::Explicit);
+        launch::launch_with_portal(spec.files, always_ask, app.open_with.later.clone());
         return;
     }
     let open_with = &mut app.open_with;
@@ -203,17 +210,27 @@ fn search_changed(app: &mut App) {
 }
 
 fn search_key_pressed(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let composing = app
+        .open_with
+        .form
+        .as_ref()
+        .is_some_and(|form| form.search.is_composing());
+    if composing {
+        return false;
+    }
+    let at = Situation::of(app, tx);
+    let press = commands::read(app, ev, &at, tx).untyped();
     let Some(form) = app.open_with.form.as_mut() else {
         return false;
     };
-    if form.search.is_composing() {
-        return false;
-    }
-    if ev.key == Key::Escape {
+    if press.is(ESCAPE_ANY) {
         return handle_search_escape(form, tx);
     }
-    if ev.mods == Mods::default() && matches!(ev.key, Key::Down | Key::Up) {
-        return step_from_search(form, ev.key == Key::Down, tx);
+    if press.is(DOWN) {
+        return step_from_search(form, true, tx);
+    }
+    if press.is(UP) {
+        return step_from_search(form, false, tx);
     }
     false
 }
@@ -255,20 +272,24 @@ fn activate_row(app: &mut App, index: usize) {
 }
 
 fn list_key_pressed(app: &mut App, index: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let plain = ev.mods == Mods::default();
-    if ev.key == Key::Enter && plain {
+    let at = Situation::of(app, tx);
+    let press = commands::read(app, ev, &at, tx).untyped();
+    if press.is(ENTER) {
         if !tx.key_repeat() {
             submit(app, tx);
         }
         return true;
     }
-    if ev.key == Key::Escape {
+    if press.is(ESCAPE_ANY) {
         return handle_list_escape(app, tx);
     }
-    if plain && matches!(ev.key, Key::Up | Key::Down) {
-        return step_focused_row(app, index, ev.key == Key::Down, tx);
+    if press.is(DOWN) {
+        return step_focused_row(app, index, true, tx);
     }
-    redirect_list_typing(app, ev, tx)
+    if press.is(UP) {
+        return step_focused_row(app, index, false, tx);
+    }
+    redirect_list_typing(app, &press, ev, tx)
 }
 
 fn handle_list_escape(app: &mut App, tx: &mut Tx) -> bool {
@@ -309,37 +330,46 @@ fn step_focused_row(app: &mut App, index: usize, down: bool, tx: &mut Tx) -> boo
     true
 }
 
-fn has_command_modifier(mods: Mods) -> bool {
-    [mods.ctrl, mods.cmd, mods.alt, mods.logo]
-        .into_iter()
-        .any(|held| held)
-}
-
-fn redirect_list_typing(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if has_command_modifier(ev.mods) {
-        return false;
-    }
+fn redirect_list_typing(app: &mut App, press: &KeyPress, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(form) = app.open_with.form.as_mut() else {
         return false;
     };
     let generation = form.generation;
-    match &ev.key {
-        Key::Backspace => {
-            let mut next = form.search.text.clone();
-            next.pop();
-            form.search.replace_text(next);
-        }
-        Key::Text(ch) if !ch.chars().any(char::is_control) => {
-            let mut next = form.search.text.clone();
-            next.push_str(ch);
-            form.search.replace_text(next);
-        }
-        _ => return false,
+    if !apply_list_typing(&mut form.search.text, press, ev) {
+        return false;
     }
+    let updated = form.search.text.clone();
+    form.search.replace_text(updated);
     form.search.focused = true;
     form.sync_selection();
     tx.focus(view::search_key(generation), true);
     true
+}
+
+fn apply_list_typing(text: &mut String, press: &KeyPress, ev: &KeyEvent) -> bool {
+    if press.is(BACKSPACE.ignoring(Modifiers::SHIFT_MASK)) {
+        text.pop();
+        return true;
+    }
+    if let Some(ch) = press.text() {
+        text.push(ch);
+        return true;
+    }
+    if let Some(committed) = committed_text(ev) {
+        text.push_str(committed);
+        return true;
+    }
+    false
+}
+
+fn committed_text(ev: &KeyEvent) -> Option<&str> {
+    if [ev.mods.ctrl, ev.mods.alt, ev.mods.cmd, ev.mods.logo].contains(&true) {
+        return None;
+    }
+    let rune::Key::Text(text) = &ev.key else {
+        return None;
+    };
+    (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text.as_str())
 }
 
 fn submit(app: &mut App, _: &mut Tx) {

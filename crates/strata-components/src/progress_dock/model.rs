@@ -120,11 +120,15 @@ pub struct OpSpec {
     pub destination_description: Option<String>,
     /// The Cancel buttons' accessible name: "Cancel copying".
     pub cancel_label: String,
+    /// Whether the operation can be cancelled while running.
+    pub cancellable: bool,
     /// A copy or a move: Cancel warns that the device may still be writing, and stalls.
     pub transfer: bool,
     pub placement: Placement,
     /// Seconds before it shows ([`reveal_after`]); it never shows if it ends first.
     pub reveal_after: f64,
+    /// Optional footer action button label for a notice card (e.g. "Review").
+    pub action: Option<String>,
 }
 
 impl OpSpec {
@@ -133,6 +137,7 @@ impl OpSpec {
         OpSpec {
             icon,
             cancel_label: "Cancel operation".into(),
+            cancellable: true,
             title,
             subtitle: None,
             info: info.into(),
@@ -141,6 +146,7 @@ impl OpSpec {
             transfer: false,
             placement: Placement::Dock,
             reveal_after: 0.0,
+            action: None,
         }
     }
 }
@@ -199,7 +205,7 @@ pub struct EndShown {
     pub words: String,
     /// The countdown bar's fraction while it doesn't move (paused).
     pub left: f32,
-    /// Paused by hover or the pin: the countdown bar stands still.
+    /// Paused by hover, focus, or the pin: the countdown bar stands still.
     pub paused: bool,
     pub leaving: bool,
 }
@@ -261,6 +267,7 @@ pub struct Op {
     /// The fade before the card goes.
     pub(crate) fade: Option<Tween<f32>>,
     hovered: bool,
+    focused: bool,
 }
 
 impl std::fmt::Debug for Op {
@@ -327,12 +334,24 @@ pub struct DockNotice {
     since: Since,
 }
 
+/// A countdown card in the dock with a primary action button (e.g. "Review").
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoticeCard {
+    pub icon: IconName,
+    pub title: String,
+    pub text: String,
+    pub action: String,
+    pub shown_for: f64,
+}
+
 /// What the dock asks the host to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockIntent {
     Cancel(OpId),
     /// The user dismissed this finished card (Complete or X). It is already gone.
     Dismissed(OpId),
+    /// The user pressed a notice card's action button (e.g. "Review"). It is already gone.
+    Action(OpId),
 }
 
 #[derive(Debug, Default)]
@@ -392,6 +411,18 @@ impl Dock {
         self.ops.iter().find(|o| o.id == id)
     }
 
+    /// Moves an existing operation between `Placement::Dialog` and `Placement::Dock`.
+    pub fn set_placement(&mut self, id: OpId, placement: Placement) -> bool {
+        let Some(op) = self.op_mut(id) else {
+            return false;
+        };
+        if op.spec.placement == placement {
+            return false;
+        }
+        op.spec.placement = placement;
+        true
+    }
+
     fn op_mut(&mut self, id: OpId) -> Option<&mut Op> {
         self.ops.iter_mut().find(|o| o.id == id)
     }
@@ -422,6 +453,7 @@ impl Dock {
             rate: RateMeter::new(),
             phase: Phase::Running,
             hovered: false,
+            focused: false,
             title,
             shown: Shown::default(),
             live: CardLive::default(),
@@ -482,6 +514,20 @@ impl Dock {
         self.end(id, EndKind::Complete, title.into(), None, COMPLETE_FOR, tx)
     }
 
+    /// Completes `id` with `title` and replaces its info line while preserving its destination.
+    pub fn complete_with_info(
+        &mut self,
+        id: OpId,
+        title: impl Into<String>,
+        info: impl Into<String>,
+        tx: &mut Tx,
+    ) -> bool {
+        if let Some(op) = self.op_mut(id) {
+            op.spec.info = info.into();
+        }
+        self.end(id, EndKind::Complete, title.into(), None, COMPLETE_FOR, tx)
+    }
+
     pub fn close_as_notice(
         &mut self,
         id: OpId,
@@ -536,6 +582,7 @@ impl Dock {
             countdown: {
                 let mut c = Countdown::new(shown_for, animations);
                 c.set_hovered(op.hovered);
+                c.set_focused(op.focused);
                 c
             },
         };
@@ -543,6 +590,42 @@ impl Dock {
         op.shown = op.derive(&words);
         tx.wake_after(Duration::ZERO);
         true
+    }
+
+    /// Shows an already-ended notice card with a countdown bar and an action button.
+    pub fn notice_card(&mut self, id: OpId, card: NoticeCard, tx: &mut Tx) {
+        self.ops.retain(|o| o.id != id);
+        let order = self.take_order();
+        let animations = !self.still;
+        let words = self.words.clone();
+        let mut spec = OpSpec::new(card.icon, card.title.clone(), card.text);
+        spec.action = Some(card.action);
+        let mut op = Op {
+            id,
+            order,
+            reveal: None,
+            revealed: true,
+            spec,
+            sample: None,
+            rate: RateMeter::new(),
+            phase: Phase::Ended {
+                kind: EndKind::Notice,
+                countdown: Countdown::new(card.shown_for, animations),
+            },
+            hovered: false,
+            focused: false,
+            title: card.title,
+            shown: Shown::default(),
+            live: CardLive::default(),
+            fraction: None,
+            track: None,
+            countdown_bar: None,
+            fade: None,
+        };
+        op.publish(&words);
+        op.shown = op.derive(&words);
+        self.ops.push(op);
+        tx.wake_after(Duration::ZERO);
     }
 
     pub fn remove(&mut self, id: OpId) {
@@ -572,7 +655,7 @@ impl Dock {
         let Some(op) = self.op_mut(id) else {
             return false;
         };
-        if op.phase != Phase::Running {
+        if op.phase != Phase::Running || !op.spec.cancellable {
             return false;
         }
         op.phase = Phase::Cancelling {
@@ -624,6 +707,23 @@ impl Dock {
         };
         let changed = countdown.set_hovered(hovered);
         if changed {
+            tx.wake_after(Duration::ZERO);
+        }
+        changed
+    }
+
+    pub fn focus(&mut self, id: OpId, focused: bool, tx: &mut Tx) -> bool {
+        let words = self.words.clone();
+        let Some(op) = self.op_mut(id) else {
+            return false;
+        };
+        op.focused = focused;
+        let Phase::Ended { countdown, .. } = &mut op.phase else {
+            return false;
+        };
+        let changed = countdown.set_focused(focused);
+        if changed {
+            op.shown = op.derive(&words);
             tx.wake_after(Duration::ZERO);
         }
         changed
@@ -875,14 +975,14 @@ impl Op {
 
     fn publish_fill(&self) {
         if let (Some([w, h]), Some(f)) = (self.track, self.fraction) {
-            self.live.fill.set([0.0, 0.0, w * f, h]);
+            // GTK's progress bar fills whole pixels, rounding down.
+            self.live.fill.set([0.0, 0.0, (w * f).floor(), h]);
         }
     }
 
     fn labels(&self, words: &Words) -> Labels {
         let mut out = Labels::default();
         let percent_of = |f: f64, started: bool| (words.percent)(format::whole_percent(f, started));
-        let ended = matches!(self.phase, Phase::Ended { .. });
         let sample = self.sample.as_ref();
         match sample.map(|s| s.progress) {
             Some(Progress::Transfer(t)) => {
@@ -929,16 +1029,33 @@ impl Op {
                 out.status = words.preparing.clone();
             }
         }
+        self.override_labels(&mut out, words);
+        out
+    }
+
+    /// Busy, cancelling and ended states take over the live labels.
+    fn override_labels(&self, out: &mut Labels, words: &Words) {
+        let sample = self.sample.as_ref();
+        let ended = matches!(self.phase, Phase::Ended { .. });
+        // A transfer dialog shows these in its speed line, and "…" or the last percentage in
+        // its big status, as GTK did.
+        let transfer = matches!(sample.map(|s| s.progress), Some(Progress::Transfer(_)));
         if let Some(busy) = sample.and_then(|s| s.busy.clone()) {
             out.right = words.busy_mark.clone();
             out.meta = busy.clone();
-            out.status = busy;
+            out.status = if transfer {
+                words.busy_mark.clone()
+            } else {
+                busy
+            };
         }
         if self.cancelling() {
             out.right = words.busy_mark.clone();
             if self.spec.transfer {
                 out.meta = words.waiting_for_device.clone();
-                out.status = words.waiting_for_device.clone();
+                if !transfer {
+                    out.status = words.waiting_for_device.clone();
+                }
             }
         }
         if ended {
@@ -948,7 +1065,6 @@ impl Op {
             };
             out.meta.clear();
         }
-        out
     }
 
     /// What the views read: Strata's `sync_compact` and the dialog's labels.
@@ -1025,7 +1141,7 @@ impl Op {
             transfer,
             bytes: transfer.then(|| labels.bytes.clone()),
             subtitle,
-            cancel_enabled: self.running(),
+            cancel_enabled: self.running() && self.spec.cancellable,
             cancel_words: if self.running() {
                 words.cancel.clone()
             } else {

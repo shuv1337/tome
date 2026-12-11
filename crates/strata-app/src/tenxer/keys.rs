@@ -3,14 +3,15 @@
 use rune::{Key, KeyEvent, Mods, Tx};
 use strata_components::{
     collection::keyboard::{Command as Nav, RangeKind, Target, Vertical},
+    context_menu::menu_chord,
     contract::Direction,
 };
-use strata_core::i18n::tr;
+use strata_core::{i18n::tr, model::FileEntry};
 use strata_desktop::keys::{self as key_catalog, KeyPress, Map, Modifiers, bindings::*};
 
 use super::{
-    ChordKind, arm_default_chord, bookmarks, cancel_chord, chords, end_active_range, end_session,
-    preview_keys, prompts::find, run_collection_command, shows, verbs,
+    ChordKind, arm_default_chord, bookmarks, cancel_chord, chords, end_active_range, preview_keys,
+    prompts::find, run_collection_command, shows, verbs,
 };
 use crate::{
     App,
@@ -18,10 +19,16 @@ use crate::{
     filter, preview, shell,
 };
 
+pub(super) fn reads_press(press: &KeyPress) -> bool {
+    !press.is_modifier() && !press.is_void()
+}
+
+const HEADER_FIRST: &str = "header-sidebar-toggle";
+
 pub(super) const COMMANDS: &[Action<App>] = &[
     Action::new("tenxer-entry", bookmarks::on_entry_key).keys(&[Keys {
         stage: Stage::Entry,
-        reads: Reads::Press(|press| !press.is_modifier()),
+        reads: Reads::Press(reads_press),
         when: |_, _| true,
     }]),
     Action::new("tenxer-mode", toggle_mode)
@@ -44,15 +51,59 @@ pub(super) const COMMANDS: &[Action<App>] = &[
         ]),
     Action::new("tenxer-keys", tenxer_stage).keys(&[Keys {
         stage: Stage::TenxerKeys,
-        reads: Reads::Press(|press| !press.is_modifier()),
+        reads: Reads::Press(reads_press),
         when: tenxer_active,
     }]),
+    Action::new("tenxer-tab-next", tenxer_tab_next)
+        .command(FOCUS_NEXT)
+        .keys(&[Keys::at(
+            Stage::FocusNavigation,
+            &[FOCUS_NEXT.ignoring(Modifiers::empty())],
+        )
+        .when(in_tenxer_browser_tab)]),
+    Action::new("tenxer-tab-previous", tenxer_tab_previous)
+        .command(FOCUS_PREVIOUS)
+        .keys(&[Keys::at(
+            Stage::FocusNavigation,
+            &[FOCUS_PREVIOUS.ignoring(Modifiers::empty())],
+        )
+        .when(in_tenxer_browser_tab)]),
     Action::new("tenxer-swallow-typing", swallow_unclaimed_typing).keys(&[Keys {
         stage: Stage::ItemNavigation,
         reads: Reads::Press(claims_file_list_typing),
         when: in_tenxer_listing,
     }]),
 ];
+
+fn in_tenxer_browser_tab(app: &App, at: &Situation) -> bool {
+    !app.chooser.is_active()
+        && shell::preferences(app).tenxer_mode
+        && at.holds().is_none()
+        && !at.within("preview")
+}
+
+fn tenxer_tab_next(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
+    tenxer_tab_step(app, true, tx);
+    Outcome::Ran
+}
+
+fn tenxer_tab_previous(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
+    tenxer_tab_step(app, false, tx);
+    Outcome::Ran
+}
+
+fn tenxer_tab_step(app: &mut App, forward: bool, tx: &mut Tx) {
+    let at = Situation::of(app, tx);
+    if at.in_view() {
+        if forward {
+            tx.focus(HEADER_FIRST, true);
+        }
+        return;
+    }
+    if let Some(view) = shell::view_focus(app) {
+        tx.focus(view, true);
+    }
+}
 
 fn outside_modal(_: &App, at: &Situation) -> bool {
     !matches!(at.holds(), Some(Holds::Modal { .. }))
@@ -81,18 +132,8 @@ fn swallow_unclaimed_typing(_: &mut App, _: &Call<'_>, _: &mut Tx) -> Outcome {
 
 fn toggle_mode(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
     let in_view = Situation::of(app, tx).in_view();
-    let mut enabled = false;
-    shell::saved(app).change(|settings| {
-        settings.tenxer_mode = !settings.tenxer_mode;
-        enabled = settings.tenxer_mode;
-    });
-    shell::live_keys(app).follow(shell::preferences(app));
-    if enabled {
-        crate::tenxer_fx::trigger(app, tx);
-    } else {
-        end_session(app, tx);
-        crate::tenxer_fx::cancel(app);
-    }
+    let enabled = !shell::preferences(app).tenxer_mode;
+    super::set_mode(app, enabled, tx);
     if in_view && let Some(view) = shell::view_focus(app) {
         tx.focus_when_shown(view, true);
     }
@@ -108,9 +149,13 @@ fn tenxer_stage(app: &mut App, call: &Call<'_>, tx: &mut Tx) -> Outcome {
         cancel_chord(app);
         return Outcome::Declined;
     }
+    let input = preview_keys::Input {
+        press,
+        event: call.event,
+    };
     window_or_chord(app, press, &at, tx)
-        .or_else(|| chrome_or_escape(app, press, &at, tx))
-        .or_else(|| listing_or_unbound(app, press, &at, tx))
+        .or_else(|| chrome_or_escape(app, input, &at, tx))
+        .or_else(|| listing_or_unbound(app, input, &at, tx))
         .unwrap_or(Outcome::Declined)
 }
 
@@ -121,6 +166,11 @@ fn window_or_chord(
     tx: &mut Tx,
 ) -> Option<Outcome> {
     if app.tenxer.armed.is_some() {
+        if at.within("sidebar")
+            && let Some(outcome) = open_sidebar_context_menu(app, press, tx)
+        {
+            return Some(outcome);
+        }
         return Some(chords::handle_armed_chord(app, press, tx));
     }
     if let Some(outcome) = crate::chooser::refuse_key(app, press, at, tx) {
@@ -135,43 +185,104 @@ fn window_or_chord(
 
 fn chrome_or_escape(
     app: &mut App,
-    press: &KeyPress,
+    input: preview_keys::Input<'_>,
     at: &Situation,
     tx: &mut Tx,
 ) -> Option<Outcome> {
     if at.within("sidebar")
-        && let Some(outcome) = tenxer_sidebar(app, press, tx)
+        && let Some(outcome) = tenxer_sidebar(app, input, tx)
     {
         return Some(outcome);
     }
-    if press.is(ESCAPE_ANY_SHIFT) && at.holds() != Some(Holds::Edit) {
+    if in_tenxer_header(at)
+        && let Some(outcome) = tenxer_header(app, input.press, tx)
+    {
+        return Some(outcome);
+    }
+    if input.press.is(ESCAPE_ANY_SHIFT) && at.holds() != Some(Holds::Edit) {
         escape_ladder(app, tx);
         return Some(Outcome::Ran);
     }
     None
 }
 
-fn tenxer_sidebar(app: &mut App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
+fn in_tenxer_header(at: &Situation) -> bool {
+    if at.in_top_bar() || at.within("tabs") || at.within("window-close") {
+        return true;
+    }
+    if at.in_view() {
+        return false;
+    }
+    at.within(crate::columns::VIEW)
+        || at.within(crate::list::VIEW)
+        || at.within(crate::icons::VIEW)
+        || at.within("head")
+        || at.within("surface")
+}
+
+fn tenxer_header(app: &mut App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
     let held = press.modifiers();
     if held.intersects(Modifiers::CONTROL_MASK | Modifiers::ALT_MASK | Modifiers::SUPER_MASK) {
         return None;
     }
-    if held.contains(Modifiers::SHIFT_MASK) {
+    // The held Shift, including one that typed a symbol, swallows the key.
+    if held.contains(Modifiers::SHIFT_MASK) && !press.is(FOCUS_PREVIOUS) {
         return Some(Outcome::Ran);
     }
-    sidebar_chord_outcome(app, press, tx)
-        .or_else(|| sidebar_swallows(press).then_some(Outcome::Ran))
-}
-
-fn sidebar_swallows(press: &KeyPress) -> bool {
-    press.is(RIGHT) || press.is(MOVE_TO_TRASH.in_map(Map::Default))
-}
-
-fn sidebar_chord_outcome(app: &App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
-    if press.is(LEFT.or_alternates()) || press.is(BACKSPACE) {
+    if press.is_any(&[LEFT.alternates(), DOWN.alternates()]) {
         if let Some(view) = shell::view_focus(app) {
             tx.focus(view, true);
         }
+        Some(Outcome::Ran)
+    } else if press.is(ENTER) || press.is(SPACE) {
+        Some(Outcome::Left)
+    } else if press.is(MOVE_TO_TRASH.in_map(Map::Default)) {
+        Some(Outcome::Ran)
+    } else {
+        None
+    }
+}
+
+fn open_sidebar_context_menu(app: &mut App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
+    if !press.is(CONTEXT_MENU) {
+        return None;
+    }
+    if crate::sidebar::open_focused_context_menu(app, tx) {
+        cancel_chord(app);
+        return Some(Outcome::Ran);
+    }
+    None
+}
+
+fn tenxer_sidebar(app: &mut App, input: preview_keys::Input<'_>, tx: &mut Tx) -> Option<Outcome> {
+    let press = input.press;
+    if let Some(outcome) = open_sidebar_context_menu(app, press, tx) {
+        return Some(outcome);
+    }
+    if press.is(SIDEBAR_FOCUS) {
+        return None;
+    }
+    let held = press.modifiers();
+    if held.intersects(Modifiers::CONTROL_MASK | Modifiers::ALT_MASK | Modifiers::SUPER_MASK) {
+        return None;
+    }
+    if held.contains(Modifiers::SHIFT_MASK) && !press.is(FOCUS_PREVIOUS) {
+        return Some(Outcome::Ran);
+    }
+    sidebar_chord_outcome(app, press, tx)
+        .or_else(|| sidebar_swallows(input).then_some(Outcome::Ran))
+}
+
+fn sidebar_swallows(input: preview_keys::Input<'_>) -> bool {
+    let press = input.press;
+    press.is(RIGHT)
+        || press.is(MOVE_TO_TRASH.in_map(Map::Default))
+        || input.event.is_some_and(|event| menu_chord(event).is_some())
+}
+
+fn sidebar_chord_outcome(app: &mut App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
+    if press.is(LEFT.or_alternates()) || press.is(BACKSPACE) {
+        crate::sidebar::restore_focus(app, tx);
         return Some(Outcome::Ran);
     }
     if press.is(ENTER) || press.is(SPACE) {
@@ -211,15 +322,16 @@ fn send_plain(tx: &mut Tx, key: Key) {
 
 fn listing_or_unbound(
     app: &mut App,
-    press: &KeyPress,
+    input: preview_keys::Input<'_>,
     at: &Situation,
     tx: &mut Tx,
 ) -> Option<Outcome> {
     if at.within("preview")
-        && let Some(outcome) = preview_keys::in_preview(app, press, at, tx)
+        && let Some(outcome) = preview_keys::in_preview(app, input, at, tx)
     {
         return Some(outcome);
     }
+    let press = input.press;
     let mut in_view = at.in_view();
     if routes_typing_to_listing(in_view, at, press)
         && let Some(view) = shell::view_focus(app)
@@ -230,7 +342,29 @@ fn listing_or_unbound(
     if in_view && let Some(outcome) = listing_keys(app, press, tx) {
         return Some(outcome);
     }
+    if !in_view
+        && !at.within("preview")
+        && let Some(outcome) = chrome_browser_keys(app, press, tx)
+    {
+        return Some(outcome);
+    }
     claims_unbound_command(press).then_some(Outcome::Ran)
+}
+
+fn chrome_browser_keys(app: &mut App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
+    if press.binding().is_none_or(|binding| binding.is_typed()) {
+        return None;
+    }
+    let id = if press.is(HIDDEN_FILES) {
+        "hidden"
+    } else if press.is(HISTORY_BACK) {
+        "history-back"
+    } else if press.is(HISTORY_FORWARD) {
+        "history-forward"
+    } else {
+        return None;
+    };
+    Some(commands::run(app, id, On::Focus, tx))
 }
 
 fn routes_typing_to_listing(in_view: bool, at: &Situation, press: &KeyPress) -> bool {
@@ -275,11 +409,13 @@ fn end_results_range(app: &App) -> bool {
     filter::results_shown(app) && end_active_range(app)
 }
 
-fn listing_keys(app: &mut App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
-    if press.is(PREVIEW) && crate::peek::toggle_at_cursor(app) {
+pub(super) fn listing_keys(app: &mut App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
+    if press.is(PREVIEW) {
+        preview_at_cursor(app, tx);
         return Some(Outcome::Ran);
     }
     let outcome = preview_keys::scroll(app, press, tx)
+        .or_else(|| preview_keys::media_step(app, press, tx))
         .or_else(|| verbs::prompt_keys(app, press, tx))
         .or_else(|| file_keys(app, press, tx))
         .or_else(|| verbs::file_verbs(app, press, tx))
@@ -369,6 +505,35 @@ fn rows_keys(app: &mut App, press: &KeyPress, tx: &mut Tx) -> Option<Outcome> {
     run_collection(app, press, false, tx)
 }
 
+fn cursor_for_preview(app: &App) -> Option<(usize, FileEntry)> {
+    let depth = super::focused_listing_depth(app)?;
+    if filter::targets::selected_with_depth(app).is_some_and(|(_, hits_depth)| hits_depth == depth)
+    {
+        return filter::targets::under_cursor(app);
+    }
+    app.browser.cursor_entry(depth).map(|entry| (depth, entry))
+}
+
+fn preview_at_cursor(app: &mut App, tx: &mut Tx) {
+    shell::publish(app);
+    if let Some((depth, entry)) = cursor_for_preview(app) {
+        if !entry.is_directory() {
+            if !preview::toggle_file_without_focus(app, entry, Some(depth), tx) {
+                app.tenxer.flash.show(tr("Nothing to preview"), tx);
+            }
+            return;
+        }
+        if shows(app, "columns") {
+            app.browser.show_child(depth, entry.location);
+            shell::settle(app, tx);
+            return;
+        }
+    }
+    if !shows(app, "columns") {
+        let _ = crate::peek::toggle_at_cursor(app);
+    }
+}
+
 fn enter_or_open_folder(app: &mut App, tx: &mut Tx) {
     let search = filter::targets::selected(app).is_some();
     let entry = if search {
@@ -409,12 +574,20 @@ fn non_native_step(press: &KeyPress, icons: bool) -> Option<Direction> {
     step_direction(press, icons)
 }
 
+const SWALLOWED_COMMANDS_ON_HITS: [key_catalog::Command; 6] = [
+    FIRST_ITEM,
+    PAGE_UP,
+    PAGE_DOWN,
+    HALF_PAGE_UP,
+    HALF_PAGE_DOWN,
+    INVERT_SELECTION,
+];
+
+const SWALLOWED_KEYS_ON_HITS: [key_catalog::Binding; 3] = [END_KEY, PAGE_UP_KEY, PAGE_DOWN_KEY];
+
 fn swallowed_on_hits(app: &App, press: &KeyPress) -> bool {
     filter::search_active(app)
-        && (press.is(FIRST_ITEM)
-            || press.is(END_KEY)
-            || press.is(PAGE_UP_KEY)
-            || press.is(PAGE_DOWN_KEY))
+        && (press.is_any(&SWALLOWED_COMMANDS_ON_HITS) || press.is_any(&SWALLOWED_KEYS_ON_HITS))
 }
 
 fn mapped_collection_command(app: &App, press: &KeyPress) -> Option<Nav> {
@@ -475,3 +648,6 @@ fn claims_unbound_command(press: &KeyPress) -> bool {
             press.is(command.in_map(Map::Default)) && !press.is(command.in_map(Map::Tenxer))
         })
 }
+
+#[cfg(test)]
+mod tests;

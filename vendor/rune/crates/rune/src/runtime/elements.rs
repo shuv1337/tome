@@ -190,7 +190,7 @@ impl types::TreeState {
             !parents[i] && n.text.is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none()
                 && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
                 && v.shadows.is_empty() && v.surface.is_none() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
-                && v.outline.is_none() && v.shape.is_none() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
+                && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
                 && v.hover().a == 0.0 && v.press().a == 0.0
         }).map(|(_, n)| n.path.as_str()).collect()
     }
@@ -206,7 +206,7 @@ impl types::TreeState {
     /// adapters should use this alongside [`Runtime::elements`] to report protected content.
     /// Unknown paths (including synthetic flight/link paths) return false.
     pub(crate) fn element_is_secure(&self, path: &str) -> bool {
-        self.nodes.iter().find(|n| n.path == path).is_some_and(Node::is_secure)
+        self.find_path(path, |_| true).is_some_and(|i| self.nodes[i].is_secure())
     }
 
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
@@ -264,6 +264,28 @@ impl RuntimeCore {
         }).collect()
     }
 
+    /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
+        let mut out = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
+                continue;
+            }
+            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
+            let offset_y = match st.drawn {
+                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
+                other => other.y(),
+            };
+            out.push(crate::motion_gate::check::ScrollSample {
+                path: n.path.clone(),
+                offset_y,
+                max_y: st.max as f32,
+                pinned: st.pinned(),
+            });
+        }
+        out
+    }
+
     pub fn elements(&self) -> Vec<ElementInfo> {
         #[cfg(test)]
         ELEMENTS_BUILDS.with(|c| c.set(c.get() + 1));
@@ -289,7 +311,7 @@ impl RuntimeCore {
                 let exiting = self.subtree_exiting(i);
                 let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                 let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                let drawn = self.paint.drawn.get(i).copied().unwrap_or([p.rect.x, p.rect.y, p.rect.w, p.rect.h]);
+                let drawn = self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]);
                 // A flight carries the destination's laid-out text, which can be narrower than
                 // its box. Report the box carried along with it, so the element lands on its own
                 // frame instead of jumping out to it when the flight ends.
@@ -385,7 +407,13 @@ impl RuntimeCore {
                     }
                     let laid = n.text_layout.as_ref()?;
                     let l = laid.view();
-                    let w = text_width(if spec.wrap { l.width() } else { l.full_width() }) / s;
+                    // Parley shapes an empty string as a synthetic space to hold line metrics;
+                    // without inline boxes, an empty text node has zero laid-out width.
+                    let w = if spec.content.is_empty() && spec.cold.inline_boxes.is_empty() {
+                        0.0
+                    } else {
+                        text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
+                    };
                     let h = l.spec_height(spec.style, s, spec.exact_lines) / s;
                     Some([w, h])
                 }).flatten();
@@ -511,12 +539,19 @@ impl RuntimeCore {
         if key.is_empty() { return None; }
         let has_slash = key.contains('/');
         (0..self.tree.nodes.len()).find(|&i| {
-            let n = &self.tree.nodes[i];
-            let matched = n.named(key)
-                || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || keyed_suffix(&n.path, key)));
-            matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
-                && n.parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
+            self.live_node_matches(i, key, has_slash)
+                && self.tree.nodes[i].parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
         })
+    }
+
+    /// Whether live (non-exiting, mounted) node `i` matches `key`: [`Node::named`] (key, full
+    /// path, or keyed-ancestor suffix such as `slider/knob`), or a `/`-separated path suffix
+    /// when `has_slash` (its caller's `key.contains('/')`).
+    pub(in crate::runtime) fn live_node_matches(&self, i: usize, key: &str, has_slash: bool) -> bool {
+        let n = &self.tree.nodes[i];
+        let matched = n.named(key)
+            || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || element_path::keyed_suffix_matches(&n.path, key)));
+        matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
     }
 
     /// Centre of the first element whose key is `key`, or whose path ends with `key` when it
@@ -586,9 +621,8 @@ impl RuntimeCore {
     /// without building the inspection list.
     pub fn presented_focus_key(&self) -> Option<&str> {
         let path = self.kbd.focus.path()?;
-        let (i, n) = self.tree.nodes.iter().enumerate().find(|&(i, n)| {
-            n.path == path && !self.subtree_exiting(i) && self.scene.presented(n.id).is_some()
-        })?;
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
+        let n = &self.tree.nodes[i];
         if let Some(spec) = n.text.as_ref().filter(|t| !t.cold.links.is_empty()) {
             let k = self.edit.link_focus()?;
             let link = spec.cold.links.get(k)?;
@@ -627,11 +661,18 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
-        for read in std::mem::take(&mut tx.pick_reads) {
+        for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
                     let picked = self.element_at_within(within.as_deref(), x, y, pick);
                     if let Some(f) = f.take() {
+                        f(app.states(), picked, tx);
+                        self.commit.dirty = true;
+                    }
+                }
+                crate::el::PickRead::Stack { within, x, y, pick, f } => {
+                    if let Some(f) = f.take() {
+                        let picked = self.elements_at_within(within.as_deref(), x, y, pick);
                         f(app.states(), picked, tx);
                         self.commit.dirty = true;
                     }
@@ -675,7 +716,8 @@ impl RuntimeCore {
             }
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
-        self.frame.pending.pick_reads.append(&mut tx.pick_reads);
+        let again = tx.take_cold(|cold| &mut cold.pick_reads);
+        if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
     }
 
     /// The presented rotation, scale and shadows of the element keyed `key`, exiting or not, as
@@ -746,14 +788,8 @@ impl RuntimeCore {
         if self.transparent { return None; }
         let n = self.tree.nodes.get(self.tree.app_root())?;
         let c = self.color(n.id, P_FILL, n.vis.fill);
-        (c.a > 0.5).then(|| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25)
+        (c.a > 0.5).then_some(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25)
     }
-}
-
-/// Whether `path`'s keyed segments end with `key`'s: `slider/knob` matches
-/// `form/#2/slider/#0/knob`, since the `#n` segments stand for elements without keys.
-fn keyed_suffix(path: &str, key: &str) -> bool {
-    element_path::keyed_suffix_matches(path, key)
 }
 
 #[cfg(test)]

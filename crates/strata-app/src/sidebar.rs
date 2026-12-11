@@ -16,12 +16,14 @@ use strata_core::{
 use strata_fs::{
     adapters::bookmarks::{self, BookmarkWatch},
     app::{Browser, BrowserEvent},
+    services::io_error_message,
 };
 use strata_kit::look::Look;
 
 use crate::{
     App,
     commands::{self, Action, Holds, On},
+    error_dialog::{self, Error},
     shell,
     slots::{self, Frame, Later, Listener, Part, Place, Setup},
 };
@@ -31,13 +33,32 @@ mod drops;
 mod header;
 mod keys;
 mod menu;
+mod pin;
 mod places;
 mod reorder;
 mod trash;
+pub(crate) mod update_notice;
 mod width;
 
+pub(crate) use devices::unlock_argument;
 pub(crate) use drops::spring_open;
+pub(crate) use keys::restore_focus;
+pub(crate) use menu::open_focused as open_focused_context_menu;
 pub(crate) use width::toggle_face;
+
+pub(crate) fn refresh_trash(app: &mut App) {
+    trash::refresh(app);
+}
+
+/// Element key of the sidebar's Trash icon target for flight and pulse motion effects.
+pub(crate) fn trash_target() -> String {
+    strata_components::sidebar::trash_target_key(KEY)
+}
+
+/// Element key of the sidebar's scroll viewport for clipping Trash flight targets.
+pub(crate) fn scroll_viewport() -> String {
+    format!("{KEY}-scroll")
+}
 
 use menu::OPEN_IN_TAB;
 use places::{Environment, Listed, Navigation};
@@ -49,11 +70,23 @@ pub(crate) enum PinState {
     Unavailable,
 }
 
+/// Whether the full sidebar fits beside the content, and whether a preview took part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SidebarFit {
+    pub(crate) fits: bool,
+    pub(crate) preview: bool,
+}
+
 /// The key every element of the sidebar's starts with.
 const KEY: &str = "sidebar";
 
 /// The sidebar's list: what takes the keyboard from the view while no row is open.
 const LIST: &str = "sidebar-list";
+
+/// How long `SIDEBAR_FOCUS` waits for a hidden or freshly started sidebar to mount and take focus
+/// before dropping a pending `previous_focus` (covers disclosure animation and avoids sticking if
+/// Rune drops `focus_when_shown` on intervening input).
+pub(super) const REVEAL_FOCUS_GRACE_SECONDS: f64 = 1.0;
 
 pub(crate) struct Sidebar {
     state: SidebarState,
@@ -65,16 +98,30 @@ pub(crate) struct Sidebar {
     later: Later<App>,
     /// Held while the sidebar shows: the store calls only the watches still held.
     watch: Option<BookmarkWatch>,
+    /// Live watcher for desktop recent-files tracking (`org.gnome.desktop.privacy`).
+    recent_watch: Option<places::RecentTrackingWatch>,
+    #[cfg(test)]
+    recent_backend_override: Option<bool>,
     /// The element Up left for the header's toggle, which Down from the header comes back to.
     header_entry: Option<String>,
+    /// The element focused before entering the sidebar via `SIDEBAR_FOCUS`.
+    previous_focus: Option<String>,
+    /// Deadline (`Tx::clock`) until which `SIDEBAR_FOCUS` waits for a reveal/mount to take focus.
+    awaiting_reveal_until: Option<f64>,
     /// A row's context menu ([`menu`]).
     menu: ContextMenuState,
+    /// Tracks whether the sidebar menu was open on the last poll so closing over a vanished anchor
+    /// never leaves focus at `None`.
+    menu_was_open: bool,
+    /// Deferred focus fallback when a stale sidebar menu closes outside a `Tx` (`prefer_device`).
+    menu_focus_fallback: Option<bool>,
     /// What the Trash holds, for its menu ([`trash`]).
     trash: trash::Probe,
     /// Validated folder names for the latest foreign drag over `PINNED` gaps.
     foreign_pins: drops::ForeignPinCache,
     /// DEVICES ([`devices`]).
     devices: devices::Devices,
+    last_fit: Option<SidebarFit>,
     started: bool,
 }
 
@@ -96,7 +143,9 @@ impl Part for Sidebar {
     });
 
     const COMMANDS: &'static [Action<App>] = &[
+        pin::ACTION,
         width::TOGGLE,
+        keys::FOCUS,
         keys::TO_LEFT,
         keys::TO_DOWN,
         keys::TO_UP,
@@ -115,11 +164,19 @@ impl Part for Sidebar {
             current: None,
             later: setup.later.clone(),
             watch: None,
+            recent_watch: None,
+            #[cfg(test)]
+            recent_backend_override: None,
             header_entry: None,
+            previous_focus: None,
+            awaiting_reveal_until: None,
             menu: ContextMenuState::default(),
+            menu_was_open: false,
+            menu_focus_fallback: None,
             trash: trash::Probe::default(),
-            foreign_pins: None,
+            foreign_pins: drops::ForeignPinCache::default(),
             devices: devices::Devices::default(),
+            last_fit: None,
             started: false,
         }
     }
@@ -144,42 +201,108 @@ impl Part for Sidebar {
     }
 
     fn tab_hidden(app: &mut App, _tx: &mut Tx) {
+        app.sidebar.clear_previous_focus();
         app.sidebar.state.scroll_bar.release();
     }
 
-    fn tab_shown(app: &mut App, _tx: &mut Tx) {
+    fn tab_shown(app: &mut App, tx: &mut Tx) {
         if !app.sidebar.started {
-            start(app);
+            start(app, Some(tx));
             return;
         }
-        let saved = shell::preferences(app);
-        let step = saved_step(saved.sidebar_expanded, saved.sidebar_compact);
-        let collapsed = (
-            saved.sidebar_pinned_collapsed,
-            saved.sidebar_devices_collapsed,
-        );
-        let state = &mut app.sidebar.state;
-        if state.width.chosen() != step {
-            state.width.choose(step);
-            state.scroll_bar.release();
-        }
-        (state.pinned_collapsed, state.devices_collapsed) = collapsed;
-        relist(app);
+        sync_preferences(app, tx);
+        relist(app, Some(tx));
+        devices::refresh_if_stale(app, Some(tx));
     }
 
-    fn poll(app: &mut App, _clock: f64, _tx: &mut Tx) -> bool {
-        if app.sidebar.started {
-            return false;
+    fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
+        if !app.sidebar.started {
+            start(app, Some(tx));
+            return true;
         }
-        start(app);
-        true
+        let focused = menu::sync_closed_focus(app, tx);
+        sync_previous_focus(app, clock, tx);
+        focused
+    }
+}
+
+fn focus_in_sidebar(tx: &Tx) -> bool {
+    tx.focused().is_some_and(|key| key.starts_with(KEY))
+}
+
+fn sync_previous_focus(app: &mut App, clock: f64, tx: &Tx) {
+    if app.sidebar.previous_focus.is_none() {
+        app.sidebar.awaiting_reveal_until = None;
+        return;
+    }
+    if app.sidebar.state.width.shown() == Step::Hidden || app.chooser.is_confined() {
+        app.sidebar.clear_previous_focus();
+        return;
+    }
+    let focused = tx.focused();
+    if focused.is_some_and(|key| key.starts_with(KEY)) {
+        app.sidebar.awaiting_reveal_until = None;
+        return;
+    }
+    if !awaiting_reveal(&app.sidebar, focused, clock) {
+        app.sidebar.clear_previous_focus();
+    }
+}
+
+fn awaiting_reveal(sidebar: &Sidebar, focused: Option<&str>, clock: f64) -> bool {
+    let Some(until) = sidebar.awaiting_reveal_until else {
+        return focused.is_none();
+    };
+    clock < until && focused.is_none_or(|key| Some(key) == sidebar.previous_focus.as_deref())
+}
+
+pub(super) fn leave_hidden_sidebar(app: &mut App, tx: &mut Tx) {
+    app.sidebar.menu.close();
+    app.sidebar.clear_previous_focus();
+    if focus_in_sidebar(tx)
+        && let Some(view) = shell::view_focus(app)
+    {
+        tx.focus(view, true);
+    }
+}
+
+/// Applies shared sidebar width and collapsed-section settings to an already started sidebar.
+/// Choosers keep their own unsaved width step (`docs/preferences.md`).
+pub(crate) fn sync_preferences(app: &mut App, tx: &mut Tx) {
+    if !app.sidebar.started {
+        return;
+    }
+    let saved = shell::preferences(app);
+    let step = saved_step(saved.sidebar_expanded, saved.sidebar_compact);
+    let collapsed = (
+        saved.sidebar_pinned_collapsed,
+        saved.sidebar_devices_collapsed,
+    );
+    let sync_width = !app.browser.is_chooser_mode() && app.sidebar.state.width.chosen() != step;
+    let state = &mut app.sidebar.state;
+    if sync_width {
+        state.width.choose(step);
+        state.scroll_bar.release();
+    }
+    (state.pinned_collapsed, state.devices_collapsed) = collapsed;
+    if sync_width && step == Step::Hidden {
+        leave_hidden_sidebar(app, tx);
+    }
+    menu::places_changed(app, Some(tx));
+    devices::redress(app, Some(tx));
+}
+
+/// Refreshes sidebar device display names (e.g. after updating Strata device labels).
+pub(crate) fn redress_devices(app: &mut App) {
+    if app.sidebar.started {
+        devices::redress(app, None);
     }
 }
 
 /// Rebuilds the active tab's sidebar rows when sidebar settings changed while it is shown.
 pub(crate) fn relist_if_started(app: &mut App) {
     if app.sidebar.started {
-        relist(app);
+        relist(app, None);
     }
 }
 
@@ -204,12 +327,21 @@ fn saved_step(expanded: bool, compact: bool) -> Step {
     }
 }
 
-fn start(app: &mut App) {
+/// The step a sidebar starts on: full in chooser mode, otherwise the saved preference.
+fn initial_step(app: &App) -> Step {
+    if app.browser.is_chooser_mode() {
+        Step::Full
+    } else {
+        let saved = shell::preferences(app);
+        saved_step(saved.sidebar_expanded, saved.sidebar_compact)
+    }
+}
+
+fn start(app: &mut App, mut tx: Option<&mut Tx>) {
+    let initial = initial_step(app);
     let saved = shell::preferences(app);
     let mut state = SidebarState::new(&app.look);
-    state
-        .width
-        .choose(saved_step(saved.sidebar_expanded, saved.sidebar_compact));
+    state.width.choose(initial);
     state.pinned_collapsed = saved.sidebar_pinned_collapsed;
     state.devices_collapsed = saved.sidebar_devices_collapsed;
     let sidebar = &mut app.sidebar;
@@ -221,10 +353,24 @@ fn start(app: &mut App) {
         heard_pins(&later, pins);
         true
     }));
+    let later = sidebar.later.clone();
+    sidebar.recent_watch = places::RecentTrackingWatch::start(move || {
+        heard_recent_tracking(&later);
+    });
     sidebar.pins = bookmarks::current();
-    relist(app);
-    devices::start(app);
+    relist(app, tx.as_deref_mut());
+    devices::start(app, tx);
     trash::start(app);
+}
+
+fn heard_recent_tracking(later: &Later<App>) {
+    later.then(|app: &mut App, tx: &mut Tx| {
+        if app.sidebar.started {
+            relist(app, Some(tx));
+        }
+        true
+    });
+    crate::host::queues::wake_pending();
 }
 
 /// The store read the bookmarks file again, or could not.
@@ -232,12 +378,12 @@ fn heard_pins(later: &Later<App>, pins: Result<&Vec<(Location, String)>, &io::Er
     match pins {
         Ok(pins) => {
             let pins = pins.clone();
-            later.then(move |app: &mut App, _: &mut Tx| {
+            later.then(move |app: &mut App, tx: &mut Tx| {
                 if app.sidebar.pins == pins {
                     return false;
                 }
                 app.sidebar.pins = pins;
-                relist(app);
+                relist(app, Some(tx));
                 true
             });
         }
@@ -245,18 +391,34 @@ fn heard_pins(later: &Later<App>, pins: Result<&Vec<(Location, String)>, &io::Er
     }
 }
 
-fn relist(app: &mut App) {
-    let listed = places::listed(
-        shell::preferences(app),
-        &app.sidebar.pins,
-        &Environment::current().local_only(app.browser.is_chooser_mode()),
-    );
+fn relist_environment(app: &App) -> Environment {
+    let env = Environment::current(app.sidebar.recent_watch.as_ref())
+        .local_only(app.browser.is_chooser_mode());
+    #[cfg(test)]
+    if let Some(backend) = app.sidebar.recent_backend_override {
+        let tracking = app
+            .sidebar
+            .recent_watch
+            .as_ref()
+            .is_none_or(places::RecentTrackingWatch::is_enabled);
+        return Environment {
+            recent: tracking && backend,
+            ..env
+        };
+    }
+    env
+}
+
+fn relist(app: &mut App, mut tx: Option<&mut Tx>) {
+    let env = relist_environment(app);
+    let listed = places::listed(shell::preferences(app), &app.sidebar.pins, &env);
     app.sidebar.listed = listed;
     // A drag held across the change would carry a row that may no longer be where it was.
     app.sidebar.state.places_reorder.cancel();
     app.sidebar.state.pins_reorder.cancel();
+    menu::places_changed(app, tx.as_deref_mut());
     // A device's label is a setting too.
-    devices::redress(app);
+    devices::redress(app, tx);
 }
 
 impl Sidebar {
@@ -283,8 +445,13 @@ impl Sidebar {
         self.started
     }
 
+    pub(crate) fn clear_previous_focus(&mut self) {
+        self.previous_focus = None;
+        self.awaiting_reveal_until = None;
+    }
+
     pub(crate) fn pin_state(&self, location: &Location) -> PinState {
-        if Environment::current().is_standard(location) {
+        if Environment::directories().is_standard(location) {
             return PinState::Unavailable;
         }
         let pins = if self.started {
@@ -299,18 +466,39 @@ impl Sidebar {
         }
     }
 
-    pub(crate) fn chosen_full(&self) -> bool {
-        self.state.width.chosen() == Step::Full
+    pub(crate) fn full_width(&self) -> f32 {
+        self.state.width.full_width()
+    }
+
+    pub(crate) fn shown_width(&self, look: &Look) -> f32 {
+        if !self.started {
+            return 0.0;
+        }
+        match self.state.width.shown() {
+            Step::Full => self.state.width.full_width(),
+            Step::Rail => strata_kit::slots::sidebar::rail_width(look),
+            Step::Hidden => 0.0,
+        }
     }
 
     pub(crate) fn is_auto_railed(&self) -> bool {
         self.state.width.auto_rail()
     }
 
-    /// Applies the preview split's fit rule to a full sidebar, returning whether it changed.
-    pub(crate) fn set_auto_rail(&mut self, rail: bool) -> bool {
+    /// Applies an edge-triggered fit verdict to a full sidebar, returning whether auto-rail changed.
+    pub(crate) fn observe_fit(&mut self, fit: SidebarFit) -> bool {
+        let prev = self.last_fit.replace(fit);
+        if prev == Some(fit) {
+            return false;
+        }
         let before = self.state.width.auto_rail();
-        self.state.width.set_auto_rail(rail);
+        if fit.fits {
+            self.state.width.set_auto_rail(false);
+        } else if self.state.width.chosen() == Step::Full
+            && prev.is_none_or(|prev| prev.fits || (!prev.preview && fit.preview))
+        {
+            self.state.width.set_auto_rail(true);
+        }
         let changed = self.state.width.auto_rail() != before;
         if changed {
             self.state.scroll_bar.release();
@@ -328,12 +516,27 @@ impl Sidebar {
                 .map(|row| row.location.clone())
                 .collect();
         }
-        let env = Environment::current();
+        let env = Environment::directories();
         bookmarks::current()
             .into_iter()
             .map(|(location, _)| location)
             .filter(|location| !env.is_standard(location))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn watch_recent_tracking_in(
+        &mut self,
+        source: &gio::SettingsSchemaSource,
+        backend: &gio::SettingsBackend,
+        backend_supported: bool,
+    ) {
+        let later = self.later.clone();
+        self.recent_watch =
+            places::RecentTrackingWatch::start_in(Some(source), Some(backend), move || {
+                heard_recent_tracking(&later)
+            });
+        self.recent_backend_override = Some(backend_supported);
     }
 
     pub(crate) fn drop_over(&self) -> Option<&(DropSite, DropHover)> {
@@ -383,6 +586,11 @@ impl Sidebar {
 }
 
 #[cfg(test)]
+pub(crate) fn pin_key(location: &Location) -> String {
+    ItemId::Pin(places::pin_id(location)).key(KEY)
+}
+
+#[cfg(test)]
 impl Sidebar {
     pub(crate) fn places(&self) -> &[strata_components::sidebar::Place] {
         &self.listed.places
@@ -390,6 +598,18 @@ impl Sidebar {
 
     pub(crate) fn first_place_location(&self) -> Location {
         self.listed.rows[0].location.clone()
+    }
+
+    pub(crate) fn step(&self) -> Step {
+        self.state.width.shown()
+    }
+
+    pub(crate) fn collapsed_sections(&self) -> (bool, bool) {
+        (self.state.pinned_collapsed, self.state.devices_collapsed)
+    }
+
+    pub(crate) fn keycaps_shown(&self) -> bool {
+        self.state.keycaps
     }
 }
 
@@ -431,7 +651,7 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
 }
 
 fn element(app: &App, look: &Look, data: SidebarData<'_>) -> El {
-    PlacesSidebar::new(
+    let mut sidebar = PlacesSidebar::new(
         &app.sidebar.state,
         |app: &mut App| &mut app.sidebar.state,
         data,
@@ -445,9 +665,13 @@ fn element(app: &App, look: &Look, data: SidebarData<'_>) -> El {
     // A middle click opens a row in a new tab once a part registers the command.
     .open_in_new_tab(!app.browser.is_chooser_mode() && commands::has(app, OPEN_IN_TAB.id))
     .tenxer(shell::preferences(app).tenxer_mode)
+    .trash_icon(|el| crate::motion::dress_trash_icon(app, el))
     .on_background_drag(crate::pointer::leading_origin_drag)
-    .on_intent(heard)
-    .build(look)
+    .on_intent(heard);
+    if let Some(notice) = update_notice::for_sidebar(app) {
+        sidebar = sidebar.footer(move |step| update_notice::build(look, &notice, step));
+    }
+    sidebar.build(look)
 }
 
 /// What the sidebar asked for.
@@ -463,15 +687,13 @@ fn heard(app: &mut App, intent: SidebarIntent, tx: &mut Tx) {
         SidebarIntent::ContextMenu {
             item: Some(item),
             point,
-        } => menu::open(app, &item, point, tx),
+        } => {
+            menu::open(app, &item, Some(point), tx);
+        }
         SidebarIntent::Unlock(id) => devices::unlock(app, &id),
         SidebarIntent::Lock(id) => devices::lock(app, &id),
         SidebarIntent::Eject(id) => devices::release(app, &id, tx),
-        SidebarIntent::LeaveToFiles => {
-            if let Some(view) = shell::view_focus(app) {
-                tx.focus(view, true);
-            }
-        }
+        SidebarIntent::LeaveToFiles => restore_focus(app, tx),
         SidebarIntent::MovePlace { from, landing, .. } => reorder::move_place(app, from, landing),
         SidebarIntent::MovePin { from, landing, .. } => reorder::move_pin(app, from, landing),
         SidebarIntent::DropInto { item, dropped } => drops::drop_into(app, &item, dropped, tx),
@@ -479,7 +701,15 @@ fn heard(app: &mut App, intent: SidebarIntent, tx: &mut Tx) {
             serial,
             uris,
             local,
-        } => drops::pin_hover(app, serial, uris, local),
+        } => drops::pin_hover(
+            app,
+            drops::PinHover {
+                serial,
+                uris,
+                local,
+            },
+            tx,
+        ),
         SidebarIntent::PinDrop { gap, dropped } => drops::pin_drop(app, gap, dropped, tx),
         SidebarIntent::RowDragStart { item } => drops::row_drag_start(app, &item),
         SidebarIntent::RowDragMove { landing, at, .. } => {
@@ -488,6 +718,14 @@ fn heard(app: &mut App, intent: SidebarIntent, tx: &mut Tx) {
         SidebarIntent::RowDragEnd {
             dropped_outside, ..
         } => drops::row_drag_end(app, dropped_outside, tx),
+        SidebarIntent::DropHover {
+            site: DropSite::Background,
+            hover,
+        } if hover != DropHover::Left && app.sidebar.listed.pins.is_empty() => {
+            // Entering blank sidebar space with zero pins mounts the revealed PINNED section on
+            // the next frame; repick so the empty pin drop zone underneath activates immediately.
+            crate::dnd::repick(app, tx);
+        }
         SidebarIntent::SectionToggled { section, collapsed } => {
             shell::saved(app).change(|settings| match section {
                 Section::Pinned => settings.sidebar_pinned_collapsed = collapsed,
@@ -500,7 +738,7 @@ fn heard(app: &mut App, intent: SidebarIntent, tx: &mut Tx) {
 
 pub(crate) fn show_keycaps(app: &mut App, shown: bool) {
     if shown && app.sidebar.started {
-        relist(app);
+        relist(app, None);
     }
     app.sidebar.state.keycaps = shown;
 }
@@ -512,8 +750,28 @@ pub(crate) fn sync_pins_from_store(app: &mut App) {
     let pins = bookmarks::current();
     if app.sidebar.pins != pins {
         app.sidebar.pins = pins;
-        relist(app);
+        relist(app, None);
     }
+}
+
+/// Persists a bookmarks edit via the shared store, showing an error dialog if saving fails.
+pub(crate) fn update_bookmarks_or_report(
+    later: Later<App>,
+    edit: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+) {
+    glib::MainContext::default().spawn_local(async move {
+        if let Err(error) = bookmarks::update(edit).await {
+            let detail = io_error_message(&error);
+            later.then(move |app: &mut App, _: &mut Tx| {
+                error_dialog::show(
+                    app,
+                    Error::new(tr("Unable to update pinned folders"), detail),
+                );
+                true
+            });
+            crate::host::queues::wake_pending();
+        }
+    });
 }
 
 /// Opens a row's location, with its row marked before the folder opens.
@@ -537,6 +795,9 @@ fn open(app: &mut App, item: &ItemId, via: Via, tx: &mut Tx) {
     }
     shell::settle(app, tx);
     let moved = app.browser.active_location() != before;
+    if moved {
+        app.sidebar.clear_previous_focus();
+    }
     if returns_focus_to_view(tenxer, via, moved)
         && let Some(view) = shell::view_focus(app)
     {

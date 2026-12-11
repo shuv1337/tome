@@ -1372,7 +1372,7 @@ impl Win {
         let wiring = self.wiring.clone();
         match &self.tab(tab).pane {
             Pane::Columns { key, .. } => {
-                let strip = Win::columns_view(tab, &wiring).build(self);
+                let strip = Win::columns_view(tab, &wiring).build(self, cx);
                 let host = col()
                     .key(format!("{key}-host"))
                     .w_full()
@@ -1552,7 +1552,7 @@ pub fn view(w: &Win, cx: &mut Cx<Win>) -> El {
             .child(active),
     );
     if matches!(w.tab(w.active).pane, Pane::List(_) | Pane::Icons(_)) {
-        peek().card(w, &mut layer);
+        peek().card(w, cx, &mut layer);
     }
 
     let page = col()

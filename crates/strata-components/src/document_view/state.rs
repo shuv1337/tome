@@ -9,16 +9,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rune::{Pixels, TextSelection, Tx};
+use rune::{Drag, Live, Phase, Pixels, TextSelection, Tx};
 use rune_kit::SortDir;
 
+use super::caret::{self, DocPos};
 use super::copy;
 use super::find::{Index, Match};
 use super::model::{Document, Unit, UnitKind};
 use super::shown::{Insert, Shown, math_inserts};
-use super::table::{self, TableFonts, TableState};
+use super::table::{self, CellRange, TableFonts, TableLayout, TableState};
 use crate::preview_drawer::{DocumentView, FindStatus, HostedPreview};
-use crate::scroll::Bar;
+use crate::scroll::position::{Position, PositionSync};
+use crate::scroll::{Bar, ScrollFeed};
 
 /// The double-click time until the host sets the desktop's: Rune's fixed 0.5 s on Linux.
 pub const DOUBLE_CLICK: f64 = 0.5;
@@ -42,9 +44,17 @@ pub enum MediaState {
 /// A selection or scroll the view asks for, applied by [`DocumentState::flush`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Request {
-    Select(String, Range<usize>),
+    Select(DocPos, DocPos),
     Clear,
     Reveal(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpectedSelect {
+    /// Text unit selection `(unit, start, end)` on `{key}-u{unit}/t`.
+    Unit(usize, usize, usize),
+    /// Table cell selection `(unit, display_row, col, start, end)` on `{key}-u{unit}/r{dr}c{c}`.
+    Cell(usize, usize, usize, usize, usize),
 }
 
 static NEXT_CONTENT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -56,28 +66,65 @@ pub(crate) struct Content {
     pub doc: Arc<Document>,
     /// What each unit's text element shows, for the units where that isn't the model's text.
     shown: Vec<Option<Shown>>,
+    /// Indices of the widest text/code units, measured for unwrapped horizontal scroll width.
+    pub widest: Vec<usize>,
     /// Ctrl+A selected the whole document, and nothing has changed the selection since.
     pub all: Cell<bool>,
+    /// Active keyboard selection `(lo, hi)` when `lo < hi`.
+    pub keyboard_range: Cell<Option<(DocPos, DocPos)>>,
+    pub expected_select: Cell<Option<ExpectedSelect>>,
     /// Interactive state for each table unit, keyed by unit index; cleared on `set_document`.
     pub tables: RefCell<HashMap<usize, TableState>>,
 }
 
 impl Content {
     fn new(key: String, doc: Arc<Document>) -> Content {
+        let shown: Vec<Option<Shown>> = doc.units.iter().map(shown_for).collect();
+        let widest = super::render::widest_units(&doc.units, &shown);
         Content {
-            shown: doc.units.iter().map(shown_for).collect(),
+            shown,
+            widest,
             key,
             scroll_gen: NEXT_CONTENT_GEN.fetch_add(1, Ordering::Relaxed),
             doc,
             all: Cell::new(false),
+            keyboard_range: Cell::new(None),
+            expected_select: Cell::new(None),
             tables: RefCell::new(HashMap::new()),
         }
     }
 
     fn release_tables(&self) {
         for table in self.tables.borrow().values() {
-            table.bar.release();
+            table.release_bars();
         }
+    }
+
+    fn ensure_table(&self, i: usize) {
+        let Some(UnitKind::Table { rows, .. }) = self.doc.units.get(i).map(|u| &u.kind) else {
+            return;
+        };
+        self.tables
+            .borrow_mut()
+            .entry(i)
+            .or_insert_with(|| TableState::new(rows));
+    }
+
+    pub(crate) fn is_virtualized_table(&self, i: usize) -> bool {
+        let Some(UnitKind::Table { rows, .. }) = self.doc.units.get(i).map(|u| &u.kind) else {
+            return false;
+        };
+        let body = rows
+            .len()
+            .saturating_sub(usize::from(table::has_header(rows)));
+        body > table::VIRTUAL_ROW_THRESHOLD
+    }
+
+    pub(crate) fn table_visible_rows(&self, i: usize) -> Option<Range<usize>> {
+        self.tables
+            .borrow()
+            .get(&i)
+            .and_then(|t| t.layout.visible_range())
     }
 
     /// The shown text of unit `i`, and its spans.
@@ -95,24 +142,31 @@ impl Content {
     /// Copy text for unit `i`, respecting any active sort order on an embedded table.
     pub fn unit_copy_text(&self, i: usize) -> Cow<'_, str> {
         let unit = &self.doc.units[i];
-        if let UnitKind::Table { rows, .. } = &unit.kind
-            && let Some(table) = self.tables.borrow().get(&i)
-            && table.is_sorted()
-        {
-            return Cow::Owned(table.copy_text(rows));
+        if let UnitKind::Table { rows, .. } = &unit.kind {
+            self.ensure_table(i);
+            if let Some(table) = self.tables.borrow().get(&i)
+                && table.is_sorted()
+            {
+                return Cow::Owned(table.copy_text(rows));
+            }
         }
         Cow::Borrowed(unit.copy_text.as_str())
     }
 
     /// Source row indices of displayed body rows for table unit `i`.
     pub fn table_body_rows(&self, i: usize) -> Vec<usize> {
-        let Some(UnitKind::Table { rows, .. }) = self.doc.units.get(i).map(|u| &u.kind) else {
+        if !matches!(
+            self.doc.units.get(i).map(|u| &u.kind),
+            Some(UnitKind::Table { .. })
+        ) {
             return Vec::new();
-        };
-        if let Some(table) = self.tables.borrow().get(&i) {
-            return table.body_source_rows();
         }
-        (usize::from(table::has_header(rows))..rows.len()).collect()
+        self.ensure_table(i);
+        self.tables
+            .borrow()
+            .get(&i)
+            .map(TableState::body_source_rows)
+            .unwrap_or_default()
     }
 
     /// Every unit's copy text: the whole document as Ctrl+A then Ctrl+C copies it.
@@ -127,6 +181,11 @@ impl Content {
     pub fn copy(&self, sel: &TextSelection) -> String {
         if self.all.get() && copy::reads_whole(self, sel) {
             return self.copy_all();
+        }
+        if copy::matches_expected(self, Some(sel))
+            && let Some((lo, hi)) = self.keyboard_range.get()
+        {
+            return copy::copy_range(self, lo, hi);
         }
         copy::copy(self, sel)
     }
@@ -146,9 +205,13 @@ pub struct DocumentState {
     current: Option<usize>,
     pending: Vec<Request>,
     pub(crate) visible: Range<usize>,
+    /// Read-only keyboard caret `(anchor, head)` in document unit coordinates.
+    caret: Option<(DocPos, DocPos)>,
     /// The code block (or diagram, equation) whose Copy button was pressed, and when.
     pub(crate) copied: Option<(usize, f64)>,
-    pub(crate) bar: Bar,
+    pub(crate) position: Position,
+    pub(crate) position_sync: PositionSync,
+    pub(crate) sideways: Bar,
     colourable: Vec<bool>,
     /// The host's clock at its last poll ([`DocumentState::tick`]).
     now: f64,
@@ -180,8 +243,11 @@ impl DocumentState {
             current: None,
             pending: Vec::new(),
             visible: 0..0,
+            caret: None,
             copied: None,
-            bar: Bar::new(),
+            position: Position::default(),
+            position_sync: PositionSync::default(),
+            sideways: Bar::new(),
             colourable: Vec::new(),
             now: 0.0,
             last_link: None,
@@ -232,9 +298,13 @@ impl DocumentState {
         self.media.clear();
         self.failed_text.clear();
         self.copied = None;
+        self.caret = None;
         self.matches = self.run_find();
         self.current = None;
         self.pending.retain(|r| *r == Request::Clear);
+        self.position.reset();
+        self.position_sync.reset_content();
+        self.sideways.release();
     }
 
     pub fn document(&self) -> &Arc<Document> {
@@ -256,11 +326,25 @@ impl DocumentState {
     }
 
     pub fn set_wrap(&mut self, wrap: Option<bool>) {
+        let was_wrapping = self.wraps();
         self.wrap = wrap;
+        if self.wraps() != was_wrapping {
+            self.sideways.release();
+            self.position.reset();
+        }
     }
 
     pub(crate) fn wraps(&self) -> bool {
         self.wrap.unwrap_or(true)
+    }
+
+    pub(crate) fn widest_units(&self) -> &[usize] {
+        &self.content.widest
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sideways_bar(&self) -> &Bar {
+        &self.sideways
     }
 
     /// The pixels for media unit `unit`, as they arrive (or fail).
@@ -295,6 +379,7 @@ impl DocumentState {
     }
 
     pub(crate) fn set_visible(&mut self, rows: Range<usize>) -> bool {
+        self.position.set_visible(rows.clone());
         let old = std::mem::replace(&mut self.visible, rows.clone());
         let reach = |r: &Range<usize>| (r.len() * 2).max(8);
         let from = old
@@ -309,10 +394,6 @@ impl DocumentState {
 
     pub(crate) fn all_selected(&self) -> bool {
         self.content.all.get()
-    }
-
-    pub(crate) fn clear_all_selected(&mut self) {
-        self.content.all.set(false);
     }
 
     pub(crate) fn reads_whole(&self, sel: &TextSelection) -> bool {
@@ -353,20 +434,25 @@ impl DocumentState {
 
     /// A Copy button on `unit` was pressed: it shows its check from the host's last poll.
     pub(crate) fn mark_copied(&mut self, unit: usize) {
-        self.content.all.set(false);
+        self.on_pointer_press();
         self.copied = Some((unit, self.now));
     }
 
     pub fn flush(&mut self, tx: &mut Tx) -> bool {
-        let any = !self.pending.is_empty();
-        for r in self.pending.drain(..) {
+        let pending = std::mem::take(&mut self.pending);
+        let mut changed = !pending.is_empty();
+        for r in pending {
             match r {
-                Request::Select(key, range) => tx.select_text(key, range),
-                Request::Clear => tx.clear_text_selection(),
+                Request::Select(lo, hi) => self.apply_caret(lo, hi, tx),
+                Request::Clear => {
+                    self.on_pointer_press();
+                    tx.clear_text_selection();
+                }
                 Request::Reveal(key) => tx.scroll_into_view(key),
             }
         }
-        any
+        changed |= self.position_sync.poll(&self.position, changed, false, tx);
+        changed
     }
 
     #[cfg(test)]
@@ -384,12 +470,12 @@ impl DocumentState {
 
     /// The viewport's latest [`rune::ScrollPos`].
     pub fn scroll_pos(&self) -> rune::ScrollPos {
-        self.bar.pos()
+        self.position.scroll_pos()
     }
 
     /// The viewport's vertical scroll offset, as Rune last reported it.
     pub fn scroll_offset(&self) -> f32 {
-        self.bar.pos().offset[1]
+        self.position.offset()
     }
 
     /// Whether the document has any selectable text (prose or tables).
@@ -399,9 +485,18 @@ impl DocumentState {
 
     /// The currently selected text belonging to this document, if any.
     pub fn selected_text(&self, sel: Option<&TextSelection>) -> Option<String> {
+        if let Some(text) = self.copy_table_selection() {
+            return Some(text);
+        }
         if self.all_selected() && sel.is_some_and(|s| copy::reads_whole(&self.content, s)) {
             let text = self.copy_all();
             return (!text.is_empty()).then_some(text);
+        }
+        if copy::matches_expected(&self.content, sel)
+            && let Some(text) = self.copy_keyboard()
+            && !text.is_empty()
+        {
+            return Some(text);
         }
         let sel = sel?;
         if !copy::has_selection_in(&self.content, sel) {
@@ -416,19 +511,269 @@ impl DocumentState {
         sel.is_some_and(|s| copy::reads_whole(&self.content, s))
     }
 
+    /// Active keyboard selection range `(lo, hi)`, if any.
+    pub fn keyboard_selection(&self) -> Option<(DocPos, DocPos)> {
+        self.content.keyboard_range.get()
+    }
+
+    /// Active keyboard selection range `(lo, hi)` when `sel` still matches Rune's selection.
+    pub fn keyboard_selection_for(&self, sel: Option<&TextSelection>) -> Option<(DocPos, DocPos)> {
+        copy::matches_expected(&self.content, sel)
+            .then(|| self.content.keyboard_range.get())
+            .flatten()
+    }
+
+    /// Restores a previously saved keyboard selection range, ignoring invalid endpoints.
+    pub fn restore_selection_range(&mut self, lo: DocPos, hi: DocPos, tx: &mut Tx) {
+        let Some(lo) = caret::clamp_pos(&self.content, lo) else {
+            return;
+        };
+        let Some(hi) = caret::clamp_pos(&self.content, hi) else {
+            return;
+        };
+        if lo < hi {
+            self.apply_caret(lo, hi, tx);
+        }
+    }
+
     /// Selects the entire document in Rune and arms model-backed whole-document copying.
     pub fn select_all_text(&mut self, tx: &mut Tx) {
+        self.clear_table_selection();
         self.content.all.set(self.has_text());
+        self.content.keyboard_range.set(None);
+        self.content.expected_select.set(None);
+        self.caret = caret::doc_bounds(&self.content);
         tx.select_all_text(self.list_key());
+    }
+
+    /// Clears model-backed keyboard, table cell-range, and select-all state on pointer interaction.
+    /// Returns `true` when an active highlight was cleared and needs a commit.
+    pub(crate) fn on_pointer_press(&mut self) -> bool {
+        let had_keyboard = self.content.keyboard_range.get().is_some();
+        let had_table = self.clear_table_selection();
+        self.content.all.set(false);
+        self.content.keyboard_range.set(None);
+        self.content.expected_select.set(None);
+        self.caret = None;
+        had_keyboard || had_table
+    }
+
+    /// Reconciles model-backed keyboard and table selections when Rune's selection changes.
+    /// Returns `true` when visible selection highlights were cleared and need a commit.
+    pub(crate) fn on_selection_change(&mut self, sel: Option<&TextSelection>) -> bool {
+        let cleared_table = sel.is_some() && self.clear_table_selection();
+        if self.content.keyboard_range.get().is_some() {
+            if copy::matches_expected(&self.content, sel) {
+                return cleared_table;
+            }
+            self.clear_stale_keyboard_selection(sel);
+            return true;
+        }
+        if self.content.all.get() && !sel.is_some_and(|s| copy::reads_whole(&self.content, s)) {
+            self.content.all.set(false);
+            self.caret = sel.and_then(|s| copy::span(&self.content, s));
+        }
+        cleared_table
+    }
+
+    fn clear_stale_keyboard_selection(&mut self, sel: Option<&TextSelection>) {
+        self.content.keyboard_range.set(None);
+        self.content.expected_select.set(None);
+        self.caret = sel.and_then(|s| copy::span(&self.content, s));
+    }
+
+    pub(crate) fn sync_caret_from_selection(&mut self, sel: Option<&TextSelection>) {
+        if self.content.all.get() {
+            if sel.is_some_and(|s| copy::reads_whole(&self.content, s)) {
+                return;
+            }
+            self.content.all.set(false);
+            self.caret = sel.and_then(|s| copy::span(&self.content, s));
+            return;
+        }
+        if self.content.keyboard_range.get().is_some() {
+            if copy::matches_expected(&self.content, sel) {
+                return;
+            }
+            self.clear_stale_keyboard_selection(sel);
+            return;
+        }
+        if let Some(span) = sel.and_then(|s| copy::span(&self.content, s)) {
+            self.caret = Some(span);
+        }
+    }
+
+    pub(crate) fn caret(&self) -> Option<(DocPos, DocPos)> {
+        self.caret
+    }
+
+    pub(crate) fn caret_or_selection(
+        &self,
+        sel: Option<&TextSelection>,
+    ) -> Option<(DocPos, DocPos)> {
+        if let Some(pair) = self.caret {
+            return Some(pair);
+        }
+        if let Some(span) = sel.and_then(|s| copy::span(&self.content, s)) {
+            return Some(span);
+        }
+        let (start, _) = caret::doc_bounds(&self.content)?;
+        Some((start, start))
+    }
+
+    /// Returns the active non-empty selection endpoints `(anchor, head)` from keyboard,
+    /// select-all, or pointer drag selection.
+    pub(crate) fn active_selection(&self, sel: Option<&TextSelection>) -> Option<(DocPos, DocPos)> {
+        if let Some((lo, hi)) = self.content.keyboard_range.get()
+            && lo < hi
+        {
+            return Some((lo, hi));
+        }
+        if let Some((anchor, head)) = self.caret
+            && anchor != head
+        {
+            return Some((anchor, head));
+        }
+        sel.and_then(|s| copy::span(&self.content, s))
+            .filter(|(a, b)| a < b)
+    }
+
+    pub(crate) fn apply_caret(&mut self, anchor: DocPos, head: DocPos, tx: &mut Tx) {
+        self.clear_table_selection();
+        let (Some(anchor), Some(head)) = (
+            caret::clamp_pos(&self.content, anchor),
+            caret::clamp_pos(&self.content, head),
+        ) else {
+            self.on_pointer_press();
+            tx.clear_text_selection();
+            return;
+        };
+        self.caret = Some((anchor, head));
+        self.content.all.set(false);
+        let (lo, hi) = if anchor <= head {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        if lo < hi {
+            self.apply_nonempty_range(lo, hi, tx);
+        } else {
+            self.content.keyboard_range.set(None);
+            self.content.expected_select.set(None);
+            tx.clear_text_selection();
+        }
+    }
+
+    fn apply_nonempty_range(&mut self, lo: DocPos, hi: DocPos, tx: &mut Tx) {
+        let prev_expected = self.content.expected_select.get();
+        let already_synced = copy::matches_expected(&self.content, tx.text_selection());
+        self.content.keyboard_range.set(Some((lo, hi)));
+        if let Some((next, selector, range)) = self.first_nonempty_rune_select(lo, hi) {
+            self.content.expected_select.set(Some(next));
+            if !(already_synced && prev_expected == Some(next)) {
+                tx.select_text(selector, range);
+            }
+        } else {
+            self.content.expected_select.set(None);
+            if !(already_synced && prev_expected.is_none()) {
+                tx.clear_text_selection();
+            }
+        }
+    }
+
+    fn text_selector(&self, unit: usize) -> String {
+        format!("{}/t", self.row_key(unit))
+    }
+
+    fn cell_selector(&self, unit: usize, dr: usize, col: usize) -> String {
+        let row = self.row_key(unit);
+        if self.content.is_virtualized_table(unit) {
+            format!(
+                "{row}/{row}-table/{row}-tscroll-{}/{row}-trows/{row}-tr{dr}/r{dr}c{col}",
+                self.content.scroll_gen
+            )
+        } else {
+            format!(
+                "{row}/{row}-table/{row}-tscroll-{}/r{dr}c{col}",
+                self.content.scroll_gen
+            )
+        }
+    }
+
+    fn first_nonempty_rune_select(
+        &self,
+        lo: DocPos,
+        hi: DocPos,
+    ) -> Option<(ExpectedSelect, String, Range<usize>)> {
+        let last = hi.unit.min(self.content.doc.units.len().saturating_sub(1));
+        for unit in lo.unit..=last {
+            if let Some(r) = caret::unit_local_range(&self.content, lo, hi, unit) {
+                let expected = ExpectedSelect::Unit(unit, r.start, r.end);
+                return Some((expected, self.text_selector(unit), r));
+            }
+            if caret::is_table_selected(lo, hi, unit)
+                && let Some((dr, c, len)) = copy::first_table_cell(&self.content, unit)
+            {
+                let expected = ExpectedSelect::Cell(unit, dr, c, 0, len);
+                return Some((expected, self.cell_selector(unit, dr, c), 0..len));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn copy_keyboard(&self) -> Option<String> {
+        let (lo, hi) = self.content.keyboard_range.get()?;
+        if lo >= hi {
+            return None;
+        }
+        let text = copy::copy_range(&self.content, lo, hi);
+        (!text.is_empty()).then_some(text)
+    }
+
+    pub(crate) fn copy_keyboard_if_valid(&mut self, sel: Option<&TextSelection>) -> Option<String> {
+        self.content.keyboard_range.get()?;
+        if copy::matches_expected(&self.content, sel) {
+            return self.copy_keyboard();
+        }
+        self.clear_stale_keyboard_selection(sel);
+        None
+    }
+
+    /// Paint-only highlight range for text unit `unit` when part of a multi-unit keyboard
+    /// selection (omitting the unit that Rune natively highlights to avoid double-blending).
+    pub(crate) fn unit_highlight(&self, unit: usize) -> Option<Range<usize>> {
+        let (lo, hi) = self.content.keyboard_range.get()?;
+        let r = caret::unit_local_range(&self.content, lo, hi, unit)?;
+        if self.content.expected_select.get() == Some(ExpectedSelect::Unit(unit, r.start, r.end)) {
+            return None;
+        }
+        Some(r)
+    }
+
+    /// Paint-only highlight range for a table body cell when part of a keyboard selection.
+    pub(crate) fn cell_highlight(
+        &self,
+        unit: usize,
+        (dr, col): (usize, usize),
+        len: usize,
+    ) -> Option<Range<usize>> {
+        if len == 0 {
+            return None;
+        }
+        let (lo, hi) = self.content.keyboard_range.get()?;
+        if !caret::is_table_selected(lo, hi, unit) {
+            return None;
+        }
+        if self.content.expected_select.get() == Some(ExpectedSelect::Cell(unit, dr, col, 0, len)) {
+            return None;
+        }
+        Some(0..len)
     }
 
     /// Scrolls the document viewport to the top (`end == false`) or bottom (`end == true`).
     pub fn scroll_to_edge(&self, end: bool, tx: &mut Tx) {
-        if end {
-            tx.scroll_to_bottom_instant(self.scroll_key());
-        } else {
-            tx.scroll_to_y(self.scroll_key(), 0.0);
-        }
+        self.position
+            .go_step(if end { f64::INFINITY } else { 0.0 }, tx);
     }
 
     pub fn scroll_key(&self) -> String {
@@ -467,16 +812,16 @@ impl DocumentState {
         let Some(m) = self.current.map(|c| self.matches[c]) else {
             return;
         };
-        let len = self.shown(m.start.unit).0.len();
-        let end = if m.end.unit == m.start.unit {
-            m.end.offset
-        } else {
-            len
-        };
-        let row = self.row_key(m.start.unit);
-        self.pending.push(Request::Reveal(row.clone()));
+        let lo = DocPos::new(m.start.unit, m.start.offset);
+        let hi = DocPos::new(m.end.unit, m.end.offset);
+        let reveal_unit =
+            self.first_nonempty_rune_select(lo, hi)
+                .map_or(m.start.unit, |(expected, _, _)| match expected {
+                    ExpectedSelect::Unit(u, _, _) | ExpectedSelect::Cell(u, _, _, _, _) => u,
+                });
         self.pending
-            .push(Request::Select(format!("{row}/t"), m.start.offset..end));
+            .push(Request::Reveal(self.row_key(reveal_unit)));
+        self.pending.push(Request::Select(lo, hi));
     }
 
     /// Copying the whole document, as Ctrl+A then Ctrl+C takes it: every unit's copy text.
@@ -491,6 +836,7 @@ impl DocumentState {
 
     /// Active sort specification for table unit `unit` (empty when unsorted or not a table).
     pub fn table_sort(&self, unit: usize) -> Vec<(usize, SortDir)> {
+        self.content.ensure_table(unit);
         self.content
             .tables
             .borrow()
@@ -531,10 +877,28 @@ impl DocumentState {
         Some(TableSnapshot {
             scroll_gen: self.content.scroll_gen,
             header: table.header,
+            virtualized: table.is_virtualized(),
             widths,
             sort: table.sort().to_vec(),
             order: table.order().to_vec(),
+            selected: table.selected_range(),
+            layout: table.layout.clone(),
+            feed: table.feed.clone(),
             bar: table.bar.clone(),
+            vbar: table.vbar.clone(),
+            strip_x: table.strip_x.clone(),
+        })
+    }
+
+    pub(crate) fn table_row_snapshot(&self, unit: usize, dr: usize) -> Option<TableRowSnapshot> {
+        let tables = self.content.tables.borrow();
+        let table = tables.get(&unit)?;
+        let &src_offset = table.order().get(dr)?;
+        Some(TableRowSnapshot {
+            src: usize::from(table.header) + src_offset as usize,
+            widths: table.drawn().to_vec(),
+            selected: table.selected_range(),
+            layout: table.layout.clone(),
         })
     }
 
@@ -544,17 +908,105 @@ impl DocumentState {
             return;
         };
         let shift = tx.mods().shift;
-        {
+        let scroll_reset = {
             let mut tables = self.content.tables.borrow_mut();
             let table = tables.entry(unit).or_insert_with(|| TableState::new(rows));
             table.click_header(rows, column, shift);
+            table.is_virtualized().then(|| table.feed.get().offset[0])
+        };
+        if let Some(x) = scroll_reset {
+            let key = format!("{}-tscroll-{}", self.row_key(unit), self.content.scroll_gen);
+            tx.scroll_to_instant(key, x, 0.0);
         }
         tx.clear_text_selection();
+        self.on_pointer_press();
+    }
+
+    pub(crate) fn drag_table_cells(&mut self, unit: usize, d: &Drag, tx: &mut Tx) -> bool {
+        if !matches!(
+            self.content.doc.units.get(unit).map(|u| &u.kind),
+            Some(UnitKind::Table { .. })
+        ) {
+            return false;
+        }
+        match d.phase {
+            Phase::Down => {
+                tx.focus(self.view_key().to_owned(), false);
+                tx.clear_text_selection();
+                let mut changed = self.clear_non_table_selections();
+                changed |= self.clear_other_table_selections(unit);
+                self.content.ensure_table(unit);
+                if let Some(table) = self.content.tables.borrow_mut().get_mut(&unit) {
+                    changed |= table.press_cell(d.x, d.y, tx.mods().shift);
+                }
+                changed
+            }
+            Phase::Move => self
+                .content
+                .tables
+                .borrow_mut()
+                .get_mut(&unit)
+                .is_some_and(|t| t.drag_cell(d.x, d.y)),
+            Phase::Up if d.cancelled() => self
+                .content
+                .tables
+                .borrow_mut()
+                .get_mut(&unit)
+                .is_some_and(TableState::clear_selection),
+            Phase::Up => self
+                .content
+                .tables
+                .borrow_mut()
+                .get_mut(&unit)
+                .is_some_and(|t| t.drag_cell(d.x, d.y)),
+        }
+    }
+
+    fn clear_non_table_selections(&mut self) -> bool {
+        let had_keyboard = self.content.keyboard_range.get().is_some();
         self.content.all.set(false);
+        self.content.keyboard_range.set(None);
+        self.content.expected_select.set(None);
+        self.caret = None;
+        had_keyboard
+    }
+
+    fn clear_other_table_selections(&mut self, keep: usize) -> bool {
+        let mut had_range = false;
+        for (&unit, table) in self.content.tables.borrow_mut().iter_mut() {
+            if unit != keep {
+                had_range |= table.clear_selection();
+            }
+        }
+        had_range
+    }
+
+    /// Clears any active cell-range selection across embedded tables.
+    /// Returns `true` when a visible cell-range highlight was cleared.
+    pub(crate) fn clear_table_selection(&mut self) -> bool {
+        let mut had_range = false;
+        for table in self.content.tables.borrow_mut().values_mut() {
+            had_range |= table.clear_selection();
+        }
+        had_range
+    }
+
+    /// Active rectangular cell-range selection formatted as TSV, if any table holds one.
+    pub(crate) fn copy_table_selection(&self) -> Option<String> {
+        let tables = self.content.tables.borrow();
+        for (&unit, table) in tables.iter() {
+            if let Some(UnitKind::Table { rows, .. }) =
+                self.content.doc.units.get(unit).map(|u| &u.kind)
+                && let Some(text) = table.copy_selected_range(rows)
+            {
+                return Some(text);
+            }
+        }
+        None
     }
 
     pub(crate) fn begin_table_resize(&mut self, unit: usize, column: usize) -> f32 {
-        self.content.all.set(false);
+        self.on_pointer_press();
         let Some(UnitKind::Table { rows, .. }) = self.content.doc.units.get(unit).map(|u| &u.kind)
         else {
             return table::MIN_WIDTH;
@@ -606,6 +1058,24 @@ impl DocumentState {
     }
 
     #[cfg(test)]
+    pub(crate) fn table_vbar(&self, unit: usize) -> Option<Bar> {
+        self.content
+            .tables
+            .borrow()
+            .get(&unit)
+            .map(|t| t.vbar.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_selected_range(&self, unit: usize) -> Option<CellRange> {
+        self.content
+            .tables
+            .borrow()
+            .get(&unit)
+            .and_then(TableState::selected_range)
+    }
+
+    #[cfg(test)]
     pub(crate) fn table_is_manually_sized(&self, unit: usize) -> bool {
         self.content
             .tables
@@ -619,10 +1089,24 @@ impl DocumentState {
 pub(crate) struct TableSnapshot {
     pub(crate) scroll_gen: u64,
     pub(crate) header: bool,
+    pub(crate) virtualized: bool,
     pub(crate) widths: Vec<f32>,
     pub(crate) sort: Vec<(usize, SortDir)>,
     pub(crate) order: Vec<u32>,
+    pub(crate) selected: Option<CellRange>,
+    pub(crate) layout: TableLayout,
+    pub(crate) feed: ScrollFeed,
     pub(crate) bar: Bar,
+    pub(crate) vbar: Bar,
+    pub(crate) strip_x: Live<[f32; 2]>,
+}
+
+/// Per-row layout snapshot used when a virtualized embedded table mounts a body row on demand.
+pub(crate) struct TableRowSnapshot {
+    pub(crate) src: usize,
+    pub(crate) widths: Vec<f32>,
+    pub(crate) selected: Option<CellRange>,
+    pub(crate) layout: TableLayout,
 }
 
 /// Whether find searches a unit of this kind.
@@ -674,8 +1158,9 @@ impl HostedPreview for DocumentState {
         self.matches = self.run_find();
         self.current = (!self.matches.is_empty()).then_some(0);
         // Each edit to the query clears the selection; the first match then takes it.
+        self.pending.clear();
         self.pending.push(Request::Clear);
-        self.content.all.set(false);
+        self.on_pointer_press();
         self.select_current();
     }
 
@@ -689,7 +1174,8 @@ impl HostedPreview for DocumentState {
             Some(c) => (c + n - 1) % n,
             None => 0,
         });
-        self.content.all.set(false);
+        self.pending.retain(|r| *r == Request::Clear);
+        self.on_pointer_press();
         self.select_current();
     }
 

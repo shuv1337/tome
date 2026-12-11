@@ -2,9 +2,10 @@
 
 use std::fmt::Write;
 
+use taffy::geometry::Line;
 use taffy::style::{
-    CompactLength, Display, FlexDirection, FlexWrap, GridTemplateComponent, Overflow, Position, RepetitionCount, Style,
-    TrackSizingFunction,
+    CompactLength, Display, FlexDirection, FlexWrap, GridPlacement, GridTemplateComponent, Overflow, Position, RepetitionCount,
+    Style, TrackSizingFunction,
 };
 
 use super::escape;
@@ -115,6 +116,8 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     if let Some(cols) = grid_tracks(&s.grid_template_columns) {
         d.push(("grid-template-columns", cols));
     }
+    if let Some(v) = place(&s.grid_column) { d.push(("grid-column", v)); }
+    if let Some(v) = place(&s.grid_row) { d.push(("grid-row", v)); }
     if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }
     if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", kebab(format!("{:?}", s.flex_wrap)))); }
     let align = |keyword: String, safe: bool| if safe { format!("safe {}", kebab(keyword)) } else { kebab(keyword) };
@@ -187,6 +190,17 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     d
 }
 
+/// A grid child's place in columns or rows (`El::grid_place`, `El::grid_cell`): `3 / span 2`.
+fn place(l: &Line<GridPlacement>) -> Option<String> {
+    match (&l.start, &l.end) {
+        (GridPlacement::Line(a), GridPlacement::Span(n)) => Some(format!("{} / span {n}", a.as_i16())),
+        (GridPlacement::Line(a), GridPlacement::Line(b)) => Some(format!("{} / {}", a.as_i16(), b.as_i16())),
+        (GridPlacement::Line(a), GridPlacement::Auto) => Some(a.as_i16().to_string()),
+        (GridPlacement::Span(n), GridPlacement::Auto) => Some(format!("span {n}")),
+        _ => None,
+    }
+}
+
 /// Fill, gradients, border, corners, shadows, opacity, blurs and soft clips, for an element
 /// `size` points big.
 pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d: &mut Decls) {
@@ -248,8 +262,10 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
     if !shadows.is_empty() { d.push(("box-shadow", shadows.join(","))); }
     let opacity = v.opacity * v.layer_opacity;
     if opacity < 0.999 { d.push(("opacity", num(opacity))); }
-    if v.cold.clip.is_some() || v.cold.clip_radius.is_some() {
-        if !d.iter().any(|(p, _)| p.starts_with("overflow")) { d.push(("overflow", "hidden".into())); }
+    if (v.cold.clip.is_some() || v.cold.clip_radius.is_some())
+        && !d.iter().any(|(p, _)| p.starts_with("overflow"))
+    {
+        d.push(("overflow", "hidden".into()));
     }
     if v.cold.backdrop_blur > 0.0 && !reduced_transparency { d.push(("backdrop-filter", format!("blur({})", px(v.cold.backdrop_blur)))); }
     if v.blur > 0.0 { d.push(("filter", format!("blur({})", px(v.blur)))); }
@@ -317,6 +333,9 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     d.push(("line-height", px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 })));
     if s.tracking != 0.0 { d.push(("letter-spacing", px(s.tracking))); }
     if s.italic { d.push(("font-style", "italic".into())); }
+    if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case) {
+        d.push(("text-transform", tt.into()));
+    }
     d.push(("color", color(spec.color)));
     match spec.align {
         crate::el::Align::Start => {}
@@ -345,31 +364,48 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 pub(super) fn text_html(spec: &TextSpec) -> String {
     let content = &spec.content;
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
-        .map(|l| crate::open_url::check_href(l.href.as_deref().unwrap_or(&l.id)).ok())
+        .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
         .collect();
     let mut cuts: Vec<usize> = vec![0, content.len()];
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
+    for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
     for (k, l) in spec.cold.links.iter().enumerate() {
         if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
     }
-    cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c));
+    // A labelled image says its label once: no piece starts inside it.
+    let images: Vec<(usize, usize)> = spec.labelled_images().map(|(a, b, _)| (a as usize, b as usize)).collect();
+    cuts.extend(images.iter().flat_map(|&(a, b)| [a, b]));
+    cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c) && !images.iter().any(|&(a, b)| a < c && c < b));
     cuts.sort_unstable();
     cuts.dedup();
     let mut out = String::new();
     let mut open_link: Option<usize> = None;
+    let mut open_nowrap: Option<usize> = None;
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let link = spec.cold.links.iter().enumerate()
             .find(|&(k, l)| hrefs[k].is_some() && (l.start as usize) <= a && b <= l.end as usize)
             .map(|(k, _)| k);
+        let nowrap = spec.cold.no_wrap_ranges.iter().enumerate()
+            .find(|&(_, &(s, e))| (s as usize) <= a && b <= e as usize)
+            .map(|(k, _)| k);
         if link != open_link {
+            if open_nowrap.take().is_some() { out.push_str("</span>"); }
             if open_link.is_some() { out.push_str("</a>"); }
             if let Some(k) = link && let Some(href) = &hrefs[k] {
                 write!(out, "<a href=\"{}\">", escape(href)).ok();
             }
             open_link = link;
         }
-        let piece = escape(&content[a..b]);
+        if nowrap != open_nowrap {
+            if open_nowrap.is_some() { out.push_str("</span>"); }
+            if nowrap.is_some() { out.push_str("<span style=\"white-space:pre\">"); }
+            open_nowrap = nowrap;
+        }
+        // What a reader of the page sees: no uncopied bytes, an image by its label.
+        let Some(text) = spec.extract_slice(a as u32, b as u32, crate::el::Extract::EXPORT) else { continue };
+        if text.is_empty() { continue; }
+        let piece = escape(&text);
         let mut style = String::new();
         if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
             if let Some(w) = s.weight { write!(style, "font-weight:{};", num(w)).ok(); }
@@ -386,6 +422,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
             write!(out, "<span style=\"{}\">{piece}</span>", style.trim_end_matches(';')).ok();
         }
     }
+    if open_nowrap.is_some() { out.push_str("</span>"); }
     if open_link.is_some() { out.push_str("</a>"); }
     out
 }
@@ -409,6 +446,16 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                 if fill.as_ref().is_some_and(|(fc, _)| fc != c) { flush(&mut out, &mut fill); }
                 let d = &mut fill.get_or_insert_with(|| (*c, String::new())).1;
                 write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
+            }
+            crate::shape::Op::Tris { points: pts, colors } => {
+                if colors.is_empty() { continue; }
+                for (i, tri) in pts.as_chunks::<3>().0.iter().enumerate() {
+                    if tri.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) { continue; }
+                    let c = colors[i.min(colors.len() - 1)];
+                    if fill.as_ref().is_some_and(|(fc, _)| *fc != c) { flush(&mut out, &mut fill); }
+                    let d = &mut fill.get_or_insert_with(|| (c, String::new())).1;
+                    write!(d, "M{}Z", points(tri).replace(' ', "L")).ok();
+                }
             }
             crate::shape::Op::FillCompound { .. } | crate::shape::Op::FillArea { .. } => {
                 let (contours, rule, c) = match op {
@@ -436,6 +483,35 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                 let cap = if *cap == crate::shape::LineCap::Round { "round" } else { "butt" };
                 write!(out, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/>",
                     color(*c), num(*width), points(pts)).ok();
+            }
+            crate::shape::Op::Rect { rect: [rx, ry, rw, rh], radii, color: c } => {
+                flush(&mut out, &mut fill);
+                let [mut tl, mut tr, mut br, mut bl] = radii.map(|r| r.max(0.0));
+                let mut f = 1.0f32;
+                if tl + tr > *rw { f = f.min(*rw / (tl + tr)); }
+                if bl + br > *rw { f = f.min(*rw / (bl + br)); }
+                if tl + bl > *rh { f = f.min(*rh / (tl + bl)); }
+                if tr + br > *rh { f = f.min(*rh / (tr + br)); }
+                [tl, tr, br, bl] = [tl * f, tr * f, br * f, bl * f];
+                if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
+                    write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"/>",
+                        num(*rx), num(*ry), num(*rw), num(*rh), color(*c)).ok();
+                } else if tl == tr && tr == br && br == bl {
+                    write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{}\"/>",
+                        num(*rx), num(*ry), num(*rw), num(*rh), num(tl), num(tl), color(*c)).ok();
+                } else {
+                    let (x0, y0, x1, y1) = (*rx, *ry, *rx + *rw, *ry + *rh);
+                    write!(
+                        out,
+                        "<path fill=\"{}\" d=\"M{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} Z\"/>",
+                        color(*c),
+                        num(x0 + tl), num(y0),
+                        num(x1 - tr), num(tr), num(tr), num(x1), num(y0 + tr),
+                        num(y1 - br), num(br), num(br), num(x1 - br), num(y1),
+                        num(x0 + bl), num(bl), num(bl), num(x0), num(y1 - bl),
+                        num(y0 + tl), num(tl), num(tl), num(x0 + tl), num(y0),
+                    ).ok();
+                }
             }
         }
     }

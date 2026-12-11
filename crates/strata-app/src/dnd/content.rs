@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use rune::Tx;
-use strata_components::contract::dnd::{DropOffer, DropZone, URI_LIST};
+use strata_components::contract::dnd::{DropOffer, DropZone, URI_LIST, names};
 use strata_core::{i18n::tr, model::Location};
 use strata_fs::services::{DroppedFile, io_error_message, save_dropped_files};
 
@@ -18,7 +18,10 @@ mod decode;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use classify::{Got, Reads, content_zone_takes, next_read, read};
+pub(crate) use classify::{
+    Got, Reads, UriList, classify_uri_list, content_zone_takes, is_file_uri, next_read, read,
+};
+pub(crate) use decode::png_of;
 
 const FILE_CONTENTS: &str = "application/octet-stream";
 
@@ -30,6 +33,7 @@ pub(crate) const CONTENT_TYPES: &[&str] = &[
     "image/bmp",
     "image/tiff",
     "image/webp",
+    "image/x-icon",
     "text/plain;charset=utf-8",
     "text/plain",
     "UTF8_STRING",
@@ -47,7 +51,22 @@ pub(crate) enum Content {
 }
 
 pub(crate) fn offered(offer: &DropOffer) -> bool {
-    !offer.local && !offer.offers(URI_LIST) && CONTENT_TYPES.iter().any(|mime| offer.offers(mime))
+    !offer.offers(URI_LIST) && offers_any(offer)
+}
+
+pub(crate) fn offers_any(offer: &DropOffer) -> bool {
+    !offer.local && CONTENT_TYPES.iter().any(|mime| offer.offers(mime))
+}
+
+pub(crate) fn offers_image(offer: &DropOffer) -> bool {
+    !offer.local
+        && offer.mime_types.iter().any(|mime| {
+            classify::is_file_contents(mime)
+                || CONTENT_TYPES
+                    .iter()
+                    .filter(|listed| listed.starts_with("image/"))
+                    .any(|listed| names(listed, mime))
+        })
 }
 
 pub(crate) fn zone_takes<S: 'static>(zone: &DropZone<S>) -> bool {
@@ -68,6 +87,24 @@ pub(crate) fn takes(destination: &Location, content: &Content) -> bool {
 }
 
 pub(crate) fn commit(app: &mut App, destination: Location, content: Content, tx: &mut Tx) -> bool {
+    commit_with_reveal(app, (destination, content), true, tx)
+}
+
+pub(crate) fn commit_without_reveal(
+    app: &mut App,
+    destination: Location,
+    content: Content,
+    tx: &mut Tx,
+) -> bool {
+    commit_with_reveal(app, (destination, content), false, tx)
+}
+
+fn commit_with_reveal(
+    app: &mut App,
+    (destination, content): (Location, Content),
+    allow_reveal: bool,
+    tx: &mut Tx,
+) -> bool {
     match content {
         Content::Refused => false,
         Content::Unreadable(reason) => {
@@ -78,15 +115,20 @@ pub(crate) fn commit(app: &mut App, destination: Location, content: Content, tx:
             let Some(directory) = destination.native_path().map(PathBuf::from) else {
                 return false;
             };
-            save(app, (destination, directory), files);
+            save(app, (destination, directory), files, allow_reveal);
             shell::settle(app, tx);
             true
         }
     }
 }
 
-fn save(app: &App, (destination, directory): (Location, PathBuf), files: Vec<DroppedFile>) {
-    let reveal = shell::preferences(app).open_folder_after_drop;
+fn save(
+    app: &App,
+    (destination, directory): (Location, PathBuf),
+    files: Vec<DroppedFile>,
+    allow_reveal: bool,
+) {
+    let reveal = allow_reveal && shell::preferences(app).open_folder_after_drop;
     let navigation = app.browser.navigation_generation();
     let later = transfer::later(app);
     glib::MainContext::default().spawn_local(async move {

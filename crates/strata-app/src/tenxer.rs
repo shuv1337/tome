@@ -17,7 +17,7 @@ use strata_desktop::keys::{
 
 use crate::{
     App,
-    commands::{Action, Holds},
+    commands::{Action, Holds, Situation},
     filter, shell,
     slots::{Frame, Later, Listener, Part, Place, Setup},
 };
@@ -33,7 +33,7 @@ mod prompts;
 mod tests;
 mod verbs;
 
-pub(crate) use prompts::{PromptKind, finish_filter_descent};
+pub(crate) use prompts::{PromptKind, finish_filter_descent, has_pending_filter_descent};
 
 const FLASH_KEY: &str = "footer-flash";
 const CHORD_KEY: &str = "footer-chord";
@@ -68,13 +68,13 @@ impl ChordKind {
         format!("{}-", key_catalog::label(&prefix))
     }
 
-    pub(crate) fn options(self) -> Vec<(String, String)> {
+    pub(crate) fn options(self, chooser: bool) -> Vec<(String, String)> {
         let step = |cmd: KeyCommand, action: &str| {
             (key_catalog::label(&Keys::One(cmd.shown())), tr(action))
         };
         match self {
-            Self::Go => go_options("First item"),
-            Self::PreviewTop => go_options("Top"),
+            Self::Go => go_options("First item", chooser),
+            Self::PreviewTop => go_options("Top", chooser),
             Self::Copy => vec![
                 step(bindings::COPY_AS_PATH, "Copy path"),
                 step(bindings::COPY_AS_NAME, "Copy name"),
@@ -98,8 +98,16 @@ impl ChordKind {
     }
 }
 
-fn go_options(first: &str) -> Vec<(String, String)> {
-    let one = |cmd: KeyCommand| Keys::One(cmd.shown());
+fn go_options(first: &str, chooser: bool) -> Vec<(String, String)> {
+    const fn one(cmd: KeyCommand) -> Keys {
+        Keys::One(cmd.shown())
+    }
+    // Choosers open only local folders and Recent, and keep pins as they are.
+    const CHOOSER_REFUSES: [Keys; 3] = [
+        one(bindings::GO_TRASH),
+        one(bindings::GO_NETWORK),
+        Keys::Any(shown![bindings::GO_PIN, bindings::GO_UNPIN]),
+    ];
     let rows = [
         (one(bindings::GO_FIRST), first),
         (one(bindings::GO_FOLLOW), "Follow search result"),
@@ -121,6 +129,7 @@ fn go_options(first: &str) -> Vec<(String, String)> {
         (one(bindings::GO_PROMPT), "Type a path"),
     ];
     rows.into_iter()
+        .filter(|(keys, _)| !(chooser && CHOOSER_REFUSES.contains(keys)))
         .map(|(keys, action)| (key_catalog::label(&keys), tr(action)))
         .collect()
 }
@@ -198,24 +207,36 @@ impl Part for Tenxer {
 
     fn tab_hidden(app: &mut App, _: &mut Tx) {
         cancel_chord(app);
+        app.tenxer.prompt_state.clear_filter_descent();
     }
 
     fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         let enabled = shell::preferences(app).tenxer_mode;
         let mut changed = false;
+        if app.tenxer.was_enabled != enabled {
+            shell::live_keys(app);
+            shell::sync_preserve_fill_on_removal(app, enabled);
+            crate::preview::sync_media_keys(app);
+        }
         if app.tenxer.was_enabled && !enabled {
             end_session(app, tx);
             changed = true;
         }
         app.tenxer.was_enabled = enabled;
         let reference_open = app.shortcuts.reference.is_open();
-        app.tenxer.prompt.hold_open(reference_open);
+        app.tenxer
+            .prompt
+            .hold_open(reference_open || crate::menus::field_menu_open(app, tx));
         if reference_open {
             changed |= cancel_chord(app);
         }
         let polled = app.tenxer.prompt.tick();
         changed |= polled.changed;
         prompts::prompt_builder(app).route(app, polled, tx);
+        if app.tenxer.bookmark_pending && !Situation::of(app, tx).in_view() {
+            changed |= cancel_chord(app);
+        }
+        prompts::cancel_stale_filter_descent(app, tx);
         changed |= app.tenxer.flash.tick(clock, tx);
         changed
     }
@@ -227,7 +248,11 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
         .chord
         .armed()
         .is_some_and(|map| !map.options.is_empty());
-    if has_options && let Some(panel) = chord::panel(&app.look, CHORD_KEY, &app.tenxer.chord) {
+    let viewport_width = app.window_size().map(|(w, _)| w as f32);
+    if has_options
+        && let Some(panel) =
+            chord::panel_in(&app.look, CHORD_KEY, &app.tenxer.chord, viewport_width)
+    {
         frame.layer.push(panel);
     }
     None
@@ -235,17 +260,18 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
 
 /// Cancels any armed chord on `app`.
 pub(crate) fn cancel_chord(app: &mut App) -> bool {
-    if std::mem::replace(&mut app.tenxer.bookmark_pending, false) {
+    let pending = std::mem::replace(&mut app.tenxer.bookmark_pending, false);
+    if pending {
         app.tenxer.bookmark_revision = app.tenxer.bookmark_revision.wrapping_add(1);
     }
     crate::sidebar::show_keycaps(app, false);
     app.tenxer.armed = None;
-    app.tenxer.chord.clear()
+    app.tenxer.chord.clear() || pending
 }
 
 /// Arms `kind` with its default catalog options.
 pub(crate) fn arm_default_chord(app: &mut App, kind: ChordKind) {
-    let options = kind.options();
+    let options = kind.options(app.browser.is_chooser_mode());
     arm_chord(app, kind, options);
 }
 
@@ -254,7 +280,7 @@ pub(crate) fn arm_chord(app: &mut App, kind: ChordKind, rows: Vec<(String, Strin
     if kind != ChordKind::BookmarkGo && std::mem::replace(&mut app.tenxer.bookmark_pending, false) {
         app.tenxer.bookmark_revision = app.tenxer.bookmark_revision.wrapping_add(1);
     }
-    crate::sidebar::show_keycaps(app, kind == ChordKind::Go);
+    crate::sidebar::show_keycaps(app, matches!(kind, ChordKind::Go | ChordKind::PreviewTop));
     let options = rows
         .into_iter()
         .filter(|(cap, _)| !cap.is_empty())
@@ -269,10 +295,26 @@ pub(crate) fn arm_chord(app: &mut App, kind: ChordKind, rows: Vec<(String, Strin
     });
 }
 
+/// Saves and applies a live 10xer mode change in this window.
+pub(crate) fn set_mode(app: &mut App, enabled: bool, tx: &mut Tx) {
+    shell::saved(app).change(|settings| settings.tenxer_mode = enabled);
+    shell::live_keys(app).follow(shell::preferences(app));
+    shell::sync_preserve_fill_on_removal(app, enabled);
+    crate::preview::sync_media_keys(app);
+    if enabled {
+        crate::tenxer_fx::trigger(app, tx);
+    } else {
+        end_session(app, tx);
+        crate::tenxer_fx::cancel(app);
+    }
+}
+
 /// Ends an active 10xer session when leaving 10xer mode (`end_tenxer_session`).
 pub(crate) fn end_session(app: &mut App, tx: &mut Tx) {
+    app.tenxer.was_enabled = false;
     cancel_chord(app);
     crate::open_with::cancel_target_lookup(app);
+    crate::peek::close(app);
     app.tenxer.prompt_state.reset_all();
     let prompt_had_focus = app.tenxer.prompt.focused();
     let polled = app.tenxer.prompt.close();
@@ -282,6 +324,7 @@ pub(crate) fn end_session(app: &mut App, tx: &mut Tx) {
     if prompt_had_focus && let Some(view) = shell::view_focus(app) {
         tx.focus_when_shown(view, true);
     }
+    crate::preview::release_focus_on_mode_exit(app, tx);
 }
 
 /// Shows `"Nothing to select"` in the footer flash.

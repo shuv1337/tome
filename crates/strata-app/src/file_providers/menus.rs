@@ -5,8 +5,8 @@ use std::{
     path::PathBuf,
 };
 
-use strata_components::context_menu::{ContextMenuState, Item, MenuModel, Section};
-use strata_fs::services::file_providers::{self as protocol, MenuAction};
+use strata_components::context_menu::{ContextMenuState, Item, MenuIcon, MenuModel, Section};
+use strata_fs::services::file_providers::{self as protocol, MenuAction, Placement};
 
 use super::Provider;
 
@@ -20,14 +20,18 @@ pub(crate) const ACTION_PREFIX: &str = "provider:";
 #[derive(Default)]
 pub(super) struct OpenMenu {
     key: Option<MenuKey>,
+    send_to_available: bool,
     sections: Vec<Section>,
+    send_to: Vec<Item>,
     leaves: Leaves,
 }
 
 impl OpenMenu {
     pub(super) fn clear(&mut self) {
         self.key = None;
+        self.send_to_available = false;
         self.sections.clear();
+        self.send_to.clear();
         self.leaves.clear();
     }
 
@@ -35,23 +39,42 @@ impl OpenMenu {
         self.key.as_ref()
     }
 
+    pub(super) fn send_to_available(&self) -> bool {
+        self.send_to_available
+    }
+
     /// Starts watching a newly opened menu and returns its initial cached provider sections.
+    #[cfg(test)]
     pub(super) fn begin(
         &mut self,
         key: Option<MenuKey>,
         built: (Vec<Section>, Leaves),
     ) -> Vec<Section> {
-        self.clear();
-        let Some(key) = key else {
-            return Vec::new();
-        };
         let (sections, leaves) = built;
-        self.key = Some(key);
-        self.sections = sections.clone();
-        self.leaves = leaves;
-        sections
+        self.begin_with_send_to(key, false, (sections, Vec::new(), leaves))
+            .0
     }
 
+    pub(super) fn begin_with_send_to(
+        &mut self,
+        key: Option<MenuKey>,
+        send_to_available: bool,
+        built: (Vec<Section>, Vec<Item>, Leaves),
+    ) -> (Vec<Section>, Vec<Item>) {
+        self.clear();
+        let Some(key) = key else {
+            return (Vec::new(), Vec::new());
+        };
+        let (sections, send_to, leaves) = built;
+        self.key = Some(key);
+        self.send_to_available = send_to_available;
+        self.sections = sections.clone();
+        self.send_to = send_to.clone();
+        self.leaves = leaves;
+        (sections, send_to)
+    }
+
+    #[cfg(test)]
     pub(super) fn refresh(
         &mut self,
         state: &mut ContextMenuState,
@@ -59,23 +82,35 @@ impl OpenMenu {
         built: (Vec<Section>, Leaves),
     ) -> bool {
         let (sections, leaves) = built;
+        self.refresh_with_send_to(
+            state,
+            provider_slot,
+            (sections, Vec::new(), leaves),
+            |_, _| {},
+        )
+    }
+
+    pub(super) fn refresh_with_send_to(
+        &mut self,
+        state: &mut ContextMenuState,
+        provider_slot: usize,
+        built: (Vec<Section>, Vec<Item>, Leaves),
+        apply_send_to: impl FnOnce(&mut MenuModel, Vec<Item>),
+    ) -> bool {
+        let (sections, send_to, leaves) = built;
         // Always update leaf context tokens in place, even when labels and structure match.
         self.leaves = leaves;
-        if sections_equal(&self.sections, &sections) {
+        if self.sections == sections && self.send_to == send_to {
             return false;
         }
         let Some(mut model) = state.model().cloned() else {
             return false;
         };
-        let open_branches = open_branch_ids(&model, state.submenu());
         self.sections = sections.clone();
+        self.send_to = send_to.clone();
         splice_provider_sections(&mut model, provider_slot, sections);
-        let reopened = resolve_branch_ids(&model, &open_branches);
+        apply_send_to(&mut model, send_to);
         state.update_model(model);
-        state.close_submenu(0);
-        if !reopened.is_empty() {
-            state.open_submenu(&reopened);
-        }
         true
     }
 
@@ -149,121 +184,139 @@ fn format_action_id(provider: usize, id: &str) -> String {
     format!("{ACTION_PREFIX}{provider}:{id}")
 }
 
+fn format_submenu_id(provider: usize) -> String {
+    format!("{ACTION_PREFIX}{provider}:send-to")
+}
+
+/// The provider's declared manifest artwork, or its category fallback icon.
+pub(super) fn provider_icon(provider: &Provider) -> MenuIcon {
+    match &provider.heading_icon {
+        Some(artwork) => MenuIcon::Pixels(artwork.clone()),
+        None => MenuIcon::Named(super::category_icon(provider.category)),
+    }
+}
+
+/// Placement only applies to root actions, and only where `Send to…` exists.
+fn placed(action: &mut MenuAction, root: bool, send_to_available: bool) {
+    if !root || !send_to_available {
+        action.placement = None;
+    }
+    for child in action.children.iter_mut().flatten() {
+        placed(child, false, send_to_available);
+    }
+}
+
+fn single_entry(actions: &[MenuAction]) -> bool {
+    matches!(
+        actions,
+        [action] if action.placement == Some(Placement::SendToEntry) && action.children.is_none()
+    )
+}
+
+#[cfg(test)]
 pub(super) fn build_sections_and_leaves(
     providers: &[Provider],
     result: MenuResult,
 ) -> (Vec<Section>, Leaves) {
-    let mut grouped: BTreeMap<usize, Vec<MenuAction>> = BTreeMap::new();
-    for (provider, action) in result {
-        grouped.entry(provider).or_default().push(action);
+    let (sections, _send_to, leaves) = build_menu(providers, result, false);
+    (sections, leaves)
+}
+
+pub(super) fn build_menu(
+    providers: &[Provider],
+    result: MenuResult,
+    send_to_available: bool,
+) -> (Vec<Section>, Vec<Item>, Leaves) {
+    let mut section_groups: BTreeMap<usize, Vec<MenuAction>> = BTreeMap::new();
+    let mut send_to_groups: BTreeMap<usize, Vec<MenuAction>> = BTreeMap::new();
+    for (provider, mut action) in result {
+        placed(&mut action, true, send_to_available);
+        let target = match action.placement {
+            Some(Placement::SendTo | Placement::SendToEntry) => &mut send_to_groups,
+            Some(Placement::Unrecognized) | None => &mut section_groups,
+        };
+        target.entry(provider).or_default().push(action);
     }
     let mut leaves = HashMap::new();
-    let mut sections = Vec::with_capacity(grouped.len());
-    for (provider, actions) in grouped {
+    let sections = build_inline_sections(providers, section_groups, &mut leaves);
+    let send_to = build_send_to_items(providers, send_to_groups, &mut leaves);
+    (sections, send_to, leaves)
+}
+
+fn build_inline_sections(
+    providers: &[Provider],
+    groups: BTreeMap<usize, Vec<MenuAction>>,
+    leaves: &mut Leaves,
+) -> Vec<Section> {
+    let mut sections = Vec::with_capacity(groups.len());
+    for (provider, actions) in groups {
         let Some(info) = providers.get(provider) else {
             continue;
         };
         let built: Vec<Item> = actions
             .iter()
-            .map(|action| build_item(provider, action, &mut leaves))
+            .map(|action| build_item(provider, info, action, leaves))
             .collect();
         if !built.is_empty() {
-            sections.push(Section::new(built).labelled(info.name.clone()));
+            let mut section = Section::new(built).labelled(info.name.clone());
+            if let Some(icon) = &info.heading_icon {
+                section = section.icon(icon.clone());
+            }
+            sections.push(section);
         }
     }
-    (sections, leaves)
+    sections
 }
 
-fn build_item(provider: usize, action: &MenuAction, leaves: &mut Leaves) -> Item {
+fn build_send_to_items(
+    providers: &[Provider],
+    groups: BTreeMap<usize, Vec<MenuAction>>,
+    leaves: &mut Leaves,
+) -> Vec<Item> {
+    let mut items = Vec::with_capacity(groups.len());
+    for (provider, actions) in groups {
+        let Some(info) = providers.get(provider) else {
+            continue;
+        };
+        if single_entry(&actions) {
+            let mut item = build_item(provider, info, &actions[0], leaves);
+            if item.icon.is_none() {
+                item = item.icon(provider_icon(info));
+            }
+            items.push(item);
+        } else {
+            let built: Vec<Item> = actions
+                .iter()
+                .map(|action| build_item(provider, info, action, leaves))
+                .collect();
+            if !built.is_empty() {
+                let submenu = Item::submenu(
+                    format_submenu_id(provider),
+                    info.name.clone(),
+                    [Section::new(built)],
+                )
+                .icon(provider_icon(info));
+                items.push(submenu);
+            }
+        }
+    }
+    items
+}
+
+fn build_item(provider: usize, info: &Provider, action: &MenuAction, leaves: &mut Leaves) -> Item {
     let id = format_action_id(provider, &action.id);
-    if let Some(children) = &action.children {
+    let mut item = if let Some(children) = &action.children {
         let sub_items: Vec<Item> = children
             .iter()
-            .map(|child| build_item(provider, child, leaves))
+            .map(|child| build_item(provider, info, child, leaves))
             .collect();
         Item::submenu(id, action.label.clone(), [Section::new(sub_items)])
     } else {
         leaves.insert((provider, action.id.clone()), action.context.clone());
         Item::new(id, action.label.clone())
+    };
+    if let Some(icon) = action.icon.as_deref().and_then(|key| info.icons.get(key)) {
+        item = item.icon(icon.clone());
     }
-}
-
-fn open_branch_ids(model: &MenuModel, submenu_path: &[usize]) -> Vec<String> {
-    let mut ids = Vec::with_capacity(submenu_path.len());
-    for depth in 1..=submenu_path.len() {
-        let Some(item) = model.item_at(&submenu_path[..depth]) else {
-            break;
-        };
-        ids.push(item.action.to_string());
-    }
-    ids
-}
-
-fn resolve_branch_ids(model: &MenuModel, branch_ids: &[String]) -> Vec<usize> {
-    let mut path = Vec::with_capacity(branch_ids.len());
-    let mut sections: &[Section] = &model.sections;
-    for wanted in branch_ids {
-        let found = sections
-            .iter()
-            .flat_map(|s| &s.items)
-            .enumerate()
-            .find(|(_, item)| &*item.action == wanted && item.submenu.is_some());
-        let Some((index, item)) = found else {
-            break;
-        };
-        path.push(index);
-        let Some(sub) = item.submenu.as_deref() else {
-            break;
-        };
-        sections = sub;
-    }
-    path
-}
-
-fn sections_equal(left: &[Section], right: &[Section]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(a, b)| a.label == b.label && items_equal(&a.items, &b.items))
-}
-
-#[derive(PartialEq, Eq)]
-struct ItemKey<'a> {
-    action: &'a str,
-    label: &'a str,
-    icon: Option<strata_kit::icons::IconName>,
-    shortcut: Option<&'a str>,
-    description: Option<&'a str>,
-    enabled: bool,
-    danger: bool,
-    checked: Option<bool>,
-}
-
-fn item_fields(item: &Item) -> ItemKey<'_> {
-    ItemKey {
-        action: &item.action,
-        label: &item.label,
-        icon: item.icon,
-        shortcut: item.shortcut.as_deref(),
-        description: item.description.as_deref(),
-        enabled: item.enabled,
-        danger: item.danger,
-        checked: item.checked,
-    }
-}
-
-fn submenus_equal(left: &Option<Vec<Section>>, right: &Option<Vec<Section>>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(sa), Some(sb)) => sections_equal(sa, sb),
-        _ => false,
-    }
-}
-
-fn items_equal(left: &[Item], right: &[Item]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(a, b)| {
-            item_fields(a) == item_fields(b) && submenus_equal(&a.submenu, &b.submenu)
-        })
+    item
 }

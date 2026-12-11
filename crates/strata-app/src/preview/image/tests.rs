@@ -1,70 +1,56 @@
 // SPDX-License-Identifier: MIT
 
-use std::{ffi::OsString, io::Cursor};
+use std::{io::Cursor, path::PathBuf};
 
 use image::{ImageFormat, Rgba, RgbaImage};
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime};
-use strata_components::viewers::{image::ImageView, viewport::Mode};
-use strata_core::model::{EntryKind, FileEntry, Location, MetadataValue};
+use strata_components::viewers::{image::ImageView, layout::MAX_UPSCALE, viewport::Mode};
+use strata_core::model::{FileEntry, MetadataValue};
 use strata_kit::look::Look;
 
 use super::{IMAGE_KEY, ImageViewer};
 
 const DT: f64 = 1.0 / 60.0;
-
 struct Host {
     viewer: ImageViewer,
     look: Look,
 }
 
-fn png_bytes(width: u32, height: u32) -> Vec<u8> {
-    let image = RgbaImage::from_pixel(width, height, Rgba([40, 120, 200, 255]));
+fn png(w: u32, h: u32, alpha00: u8) -> Vec<u8> {
+    let mut img = RgbaImage::from_pixel(w, h, Rgba([40, 120, 200, 255]));
+    if alpha00 < 255 {
+        img.put_pixel(0, 0, Rgba([0, 0, 0, alpha00]));
+    }
     let mut bytes = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-        .expect("encode png");
+    img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+        .unwrap();
     bytes
 }
 
-fn image_entry(name: &str) -> FileEntry {
+fn entry(name: &str, dims: MetadataValue<(u32, u32)>) -> FileEntry {
     FileEntry {
-        location: Location::local(format!("/tmp/{name}")),
-        thumbnail_path: None,
-        native_name: OsString::from(name),
-        display_name: name.to_owned(),
-        kind: EntryKind::File,
-        size: MetadataValue::Unknown,
-        modified_unix_seconds: MetadataValue::Unknown,
-        created_unix_seconds: MetadataValue::Unknown,
-        recent_unix_seconds: MetadataValue::Unknown,
-        mode: MetadataValue::Unknown,
-        image_dimensions: MetadataValue::Unknown,
-        child_count: MetadataValue::Unknown,
-        duration_seconds: MetadataValue::Unknown,
-        listable: MetadataValue::Unknown,
-        is_hidden: false,
-        recent_uri: None,
+        image_dimensions: dims,
+        ..crate::preview::tests::file_entry(PathBuf::from(format!("/tmp/{name}")))
     }
 }
 
-fn mount_viewer(width: u32, height: u32, window: (f32, f32)) -> Runtime<Host> {
-    let viewer = ImageViewer::from_png(&image_entry("sample.png"), &png_bytes(width, height), None)
-        .expect("png");
-    let host = Host {
-        viewer,
-        look: Look::fallback(true),
-    };
+fn mount(e: FileEntry, bytes: &[u8], src: Option<(u32, u32)>, win: (f32, f32)) -> Runtime<Host> {
+    let viewer = ImageViewer::from_png(&e, bytes, src, None).unwrap();
     let mut rt = Runtime::new(
-        host,
+        Host {
+            viewer,
+            look: Look::fallback(true),
+        },
         |s: &Host, cx: &mut Cx<Host>| -> El {
             ImageView::new(&s.viewer.viewport, |s: &mut Host| &mut s.viewer.viewport)
                 .key(IMAGE_KEY)
                 .pixels(&s.viewer.pixels)
                 .name(s.viewer.name.clone())
                 .size_px(s.viewer.size_px)
+                .transparent(s.viewer.has_alpha)
                 .build(&s.look, cx)
         },
-        window,
+        win,
         Env::new(false, 1.0),
     );
     rt.frame(DT);
@@ -72,88 +58,185 @@ fn mount_viewer(width: u32, height: u32, window: (f32, f32)) -> Runtime<Host> {
     rt
 }
 
-#[test]
-fn small_image_caps_at_one_to_one_allows_manual_zoom_and_resets_to_scale_down() {
-    let mut rt = mount_viewer(128, 128, (800.0, 600.0));
-    assert_eq!(rt.state.viewer.viewport.default_mode(), Mode::ScaleDown);
-    assert_eq!(rt.state.viewer.viewport.mode(), Mode::ScaleDown);
-    let initial = rt
-        .state
-        .viewer
-        .viewport
-        .level()
-        .expect("laid-out image level");
-    assert!(
-        (initial - 1.0).abs() < 1e-4,
-        "small image caps at 100%, got {initial}"
-    );
-
-    // Manual zoom in pushes past 100% into Mode::Free.
-    rt.update(|_, tx| tx.focus(format!("{IMAGE_KEY}-picture"), true));
-    rt.frame(DT);
-    rt.key(KeyEvent {
-        key: Key::Text("+".into()),
-        mods: Mods::default(),
-    });
-    rt.frame(DT);
-    assert_eq!(rt.state.viewer.viewport.mode(), Mode::Free);
-    let zoomed_in = rt.state.viewer.viewport.level().expect("zoomed-in level");
-    assert!(
-        zoomed_in > 1.0,
-        "manual zoom in exceeds 100%, got {zoomed_in}"
-    );
-
-    // Pressing 0 resets back to Mode::ScaleDown (100%).
-    rt.key(KeyEvent {
-        key: Key::Text("0".into()),
-        mods: Mods::default(),
-    });
-    rt.frame(DT);
-    assert_eq!(rt.state.viewer.viewport.mode(), Mode::ScaleDown);
-    let after_key_reset = rt.state.viewer.viewport.level().expect("key reset level");
-    assert!(
-        (after_key_reset - 1.0).abs() < 1e-4,
-        "key reset returns to 100%, got {after_key_reset}"
-    );
-
-    // Zooming out below 100% and calling ImageViewer::reset() also restores Mode::ScaleDown.
-    rt.state.viewer.viewport.zoom_step(-1);
-    assert_eq!(rt.state.viewer.viewport.mode(), Mode::Free);
-    assert!(rt.state.viewer.viewport.level().expect("zoomed out") < 1.0);
-    rt.state.viewer.reset();
-    assert_eq!(rt.state.viewer.viewport.mode(), Mode::ScaleDown);
-    let after_reset = rt.state.viewer.viewport.level().expect("reset level");
-    assert!(
-        (after_reset - 1.0).abs() < 1e-4,
-        "ImageViewer::reset returns to 100%, got {after_reset}"
-    );
+fn dims_and_a11y(rt: &Runtime<Host>) -> (Option<String>, Option<String>) {
+    let cap = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("preview-image-dimensions") && !e.exiting)
+        .and_then(|e| e.text);
+    let a11y = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == rune::accesskit::Role::Image
+                && n.author_id() == Some("preview-image-picture")
+        })
+        .and_then(|(_, n)| n.description().map(str::to_owned));
+    (cap, a11y)
 }
 
 #[test]
-fn oversized_image_scales_down_to_fit_and_resets_below_one_to_one() {
-    let mut rt = mount_viewer(2000, 1500, (600.0, 450.0));
-    assert_eq!(rt.state.viewer.viewport.default_mode(), Mode::ScaleDown);
-    assert_eq!(rt.state.viewer.viewport.mode(), Mode::ScaleDown);
-    let initial = rt
-        .state
-        .viewer
-        .viewport
-        .level()
-        .expect("oversized image level");
+fn image_viewport_fit_cap_zoom_reset_dimensions_and_alpha() {
+    // 1. Small 200x200 caps at 2x, zooms past 2x, resets via `0` and reset(); big scales <1x; gcode caps 1:1.
+    let mut small = mount(
+        entry("sample.png", MetadataValue::Unknown),
+        &png(200, 200, 255),
+        None,
+        (1000.0, 1000.0),
+    );
+    let fit_max = Mode::FitMax(MAX_UPSCALE);
+    assert_eq!(
+        (
+            small.state.viewer.viewport.default_mode(),
+            small.state.viewer.viewport.mode()
+        ),
+        (fit_max, fit_max)
+    );
+    assert!((small.state.viewer.viewport.level().unwrap() - MAX_UPSCALE).abs() < 1e-4);
+
+    small.update(|_, tx| tx.focus(format!("{IMAGE_KEY}-picture"), true));
+    small.frame(DT);
+    small.key(KeyEvent {
+        key: Key::Text("+".into()),
+        mods: Mods::default(),
+    });
+    small.frame(DT);
     assert!(
-        initial < 1.0,
-        "oversized image scales down below 100%, got {initial}"
+        small.state.viewer.viewport.mode() == Mode::Free
+            && small.state.viewer.viewport.level().unwrap() > MAX_UPSCALE
+    );
+    small.key(KeyEvent {
+        key: Key::Text("0".into()),
+        mods: Mods::default(),
+    });
+    small.frame(DT);
+    assert!(
+        small.state.viewer.viewport.mode() == fit_max
+            && (small.state.viewer.viewport.level().unwrap() - MAX_UPSCALE).abs() < 1e-4
     );
 
-    rt.state.viewer.viewport.zoom_to(2.0, None);
-    assert_eq!(rt.state.viewer.viewport.mode(), Mode::Free);
-    assert!(rt.state.viewer.viewport.level().expect("zoomed") > 1.0);
+    small.state.viewer.viewport.set_mode(Mode::Actual);
+    assert!((small.state.viewer.viewport.level().unwrap() - 1.0).abs() < 1e-4);
+    small.state.viewer.reset();
+    assert_eq!(small.state.viewer.viewport.mode(), fit_max);
 
-    rt.state.viewer.reset();
-    assert_eq!(rt.state.viewer.viewport.mode(), Mode::ScaleDown);
-    let reset = rt.state.viewer.viewport.level().expect("reset level");
+    let mut big = mount(
+        entry("big.png", MetadataValue::Unknown),
+        &png(2000, 2000, 255),
+        None,
+        (1000.0, 1000.0),
+    );
+    let init = big.state.viewer.viewport.level().unwrap();
+    let (fr, dr) = (
+        big.state.viewer.viewport.frame().unwrap(),
+        big.state.viewer.viewport.drawn().unwrap(),
+    );
+    assert!(init < 1.0 && dr[0] <= fr[0] + 0.1 && dr[1] <= fr[1] + 0.1);
+    big.state.viewer.viewport.zoom_to(2.0, None);
+    big.state.viewer.reset();
+    assert!((big.state.viewer.viewport.level().unwrap() - init).abs() < 1e-4);
+
+    let gcode = mount(
+        entry("benchy.gcode", MetadataValue::Unknown),
+        &png(200, 200, 255),
+        None,
+        (1000.0, 1000.0),
+    );
+    assert_eq!(
+        (
+            gcode.state.viewer.viewport.default_mode(),
+            gcode.state.viewer.viewport.mode()
+        ),
+        (Mode::ScaleDown, Mode::ScaleDown)
+    );
+    assert!((gcode.state.viewer.viewport.level().unwrap() - 1.0).abs() < 1e-4);
+
+    // 2. Dimension fallbacks & aspect ratio preservation across extreme aspect ratios.
+    for (name, (w, h), dims, src, exp) in [
+        (
+            "wide.png",
+            (800, 67),
+            MetadataValue::Unknown,
+            Some((2400, 200)),
+            "2400 × 200",
+        ),
+        (
+            "photo.png",
+            (800, 450),
+            MetadataValue::Known((1920, 1080)),
+            None,
+            "1920 × 1080",
+        ),
+        (
+            "icon.svg",
+            (120, 80),
+            MetadataValue::Unknown,
+            None,
+            "120 × 80",
+        ),
+        (
+            "zero.png",
+            (120, 80),
+            MetadataValue::Unknown,
+            Some((0, 0)),
+            "120 × 80",
+        ),
+    ] {
+        let rt = mount(entry(name, dims), &png(w, h, 255), src, (460.0, 620.0));
+        assert_eq!(
+            dims_and_a11y(&rt),
+            (Some(exp.into()), Some(exp.into())),
+            "{name}"
+        );
+        let (dr, fr) = (
+            rt.state.viewer.viewport.drawn().unwrap(),
+            rt.state.viewer.viewport.frame().unwrap(),
+        );
+        let ratio = w as f32 / h as f32;
+        assert!(
+            dr[0] <= fr[0] + 0.01
+                && dr[1] <= fr[1] + 0.01
+                && ((dr[0] / dr[1]) - ratio).abs() / ratio < 1e-3
+        );
+    }
+
+    // 3. Opaque omits checkerboard; transparent keeps checkerboard within content box.
+    let opaque = mount(
+        entry("opaque.png", MetadataValue::Unknown),
+        &png(67, 800, 255),
+        Some((200, 2400)),
+        (460.0, 620.0),
+    );
     assert!(
-        (reset - initial).abs() < 1e-4 && reset < 1.0,
-        "reset restores scaled-down level {initial}, got {reset}"
+        !opaque.state.viewer.has_alpha
+            && opaque
+                .elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("preview-image-picture-checker"))
+    );
+    let trans = mount(
+        entry("alpha.png", MetadataValue::Unknown),
+        &png(67, 800, 0),
+        Some((200, 2400)),
+        (460.0, 620.0),
+    );
+    let els = trans.elements();
+    let r = |k: &str| {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(k))
+            .unwrap()
+            .rect
+    };
+    let (ch, ct) = (
+        r("preview-image-picture-checker"),
+        r("preview-image-picture-content"),
+    );
+    assert!(
+        trans.state.viewer.has_alpha
+            && ch[0] >= ct[0] - 1e-3
+            && ch[1] >= ct[1] - 1e-3
+            && ch[0] + ch[2] <= ct[0] + ct[2] + 1e-3
+            && ch[1] + ch[3] <= ct[1] + ct[3] + 1e-3
     );
 }

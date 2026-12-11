@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use rune::Pixels;
 use strata_kit::icons::IconName;
 use strata_kit::look::Look;
 
@@ -9,6 +10,39 @@ use super::view::{height, width, width_with_min};
 
 /// An action's id, chosen by the host: what [`super::MenuIntent::Activate`] hands back.
 pub type ActionId = Rc<str>;
+
+/// An icon shown beside a menu row or section heading.
+#[derive(Clone, Debug)]
+pub enum MenuIcon {
+    /// A theme-tinted semantic icon from [`IconName`].
+    Named(IconName),
+    /// A raster image handle (such as an external file provider's PNG artwork).
+    Pixels(Pixels),
+}
+
+impl From<IconName> for MenuIcon {
+    fn from(name: IconName) -> Self {
+        Self::Named(name)
+    }
+}
+
+impl From<Pixels> for MenuIcon {
+    fn from(pixels: Pixels) -> Self {
+        Self::Pixels(pixels)
+    }
+}
+
+impl PartialEq for MenuIcon {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Named(a), Self::Named(b)) => a == b,
+            (Self::Pixels(a), Self::Pixels(b)) => a.signature() == b.signature(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MenuIcon {}
 
 /// A whole menu: optional header lines, then sections divided by separators.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,6 +98,8 @@ pub(super) fn items(sections: &[Section]) -> impl Iterator<Item = &Item> {
 pub struct Section {
     /// A small heading over the items, if any.
     pub label: Option<String>,
+    /// An optional icon beside the heading label.
+    pub icon: Option<MenuIcon>,
     /// The items.
     pub items: Vec<Item>,
 }
@@ -73,6 +109,7 @@ impl Section {
     pub fn new(items: impl IntoIterator<Item = Item>) -> Self {
         Self {
             label: None,
+            icon: None,
             items: items.into_iter().collect(),
         }
     }
@@ -80,6 +117,12 @@ impl Section {
     /// The same section under heading `label`.
     pub fn labelled(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// With heading icon `icon` beside the section label.
+    pub fn icon(mut self, icon: impl Into<MenuIcon>) -> Self {
+        self.icon = Some(icon.into());
         self
     }
 }
@@ -92,9 +135,11 @@ pub struct Item {
     /// The row's text, and its accessible name.
     pub label: String,
     /// An icon before the label.
-    pub icon: Option<IconName>,
+    pub icon: Option<MenuIcon>,
     pub shortcut: Option<String>,
     pub description: Option<String>,
+    /// A description assistive technology reads that the row does not show.
+    pub accessible_description: Option<String>,
     /// A destructive action: the label and icon take the danger ink.
     pub danger: bool,
     /// False draws the row insensitive: it takes no focus and no press.
@@ -113,6 +158,7 @@ impl Item {
             icon: None,
             shortcut: None,
             description: None,
+            accessible_description: None,
             danger: false,
             enabled: true,
             checked: None,
@@ -133,8 +179,8 @@ impl Item {
     }
 
     /// With icon `icon`.
-    pub fn icon(mut self, icon: IconName) -> Self {
-        self.icon = Some(icon);
+    pub fn icon(mut self, icon: impl Into<MenuIcon>) -> Self {
+        self.icon = Some(icon.into());
         self
     }
 
@@ -147,6 +193,12 @@ impl Item {
     /// With description `text`.
     pub fn description(mut self, text: impl Into<String>) -> Self {
         self.description = Some(text.into());
+        self
+    }
+
+    /// With `text` read to assistive technology only.
+    pub fn accessible_description(mut self, text: impl Into<String>) -> Self {
+        self.accessible_description = Some(text.into());
         self
     }
 

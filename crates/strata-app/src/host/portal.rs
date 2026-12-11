@@ -4,10 +4,7 @@ use std::{
     cell::{OnceCell, RefCell},
     collections::HashMap,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -26,13 +23,13 @@ use crate::{
     chooser::{geometry::chooser_initial_dimensions, source::ChooserFileSource},
     folder_views,
     portal::{
-        CHOOSER_APPLICATION_ID, ChooserRequest, Completion, PortalError,
+        CHOOSER_APPLICATION_ID, ChooserRequest, Completion, PortalError, PortalPresent,
         dbus::PortalService,
         inbox::{PortalEvent, PortalInbox},
     },
     settings::Saved,
     shell,
-    startup::{self, UiThread},
+    startup::UiThread,
 };
 
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -68,8 +65,22 @@ fn hooks<T>(read: impl FnOnce(&Hooks) -> T) -> Option<T> {
 
 struct Daemon {
     ui: UiThread,
+    settings: Saved,
     inbox: PortalInbox,
     service: PortalService,
+    system_appearance: Option<crate::theme::SystemAppearance>,
+}
+
+impl Daemon {
+    fn new(ui: UiThread, settings: Saved, inbox: PortalInbox, service: PortalService) -> Self {
+        Self {
+            ui,
+            settings,
+            inbox,
+            service,
+            system_appearance: None,
+        }
+    }
 }
 
 fn daemon_view(_: &Daemon, _: &mut Cx<Daemon>) -> El {
@@ -80,6 +91,14 @@ fn pump_glib() {
     GLIB.with(|glib| {
         if let Some(glib) = glib.get() {
             glib.pump(super::DISPATCH_BUDGET);
+        } else {
+            let context = glib::MainContext::default();
+            let started = Instant::now();
+            while context.iteration(false) {
+                if started.elapsed() >= super::DISPATCH_BUDGET {
+                    break;
+                }
+            }
         }
     });
 }
@@ -90,9 +109,23 @@ fn drain(daemon: &mut Daemon, tx: &mut Tx) {
         match event {
             PortalEvent::Present {
                 request,
+                monitor_size_hint,
                 cancelled,
                 completion,
-            } => open_chooser_window(daemon.ui, *request, cancelled, completion),
+            } => {
+                open_chooser_window(
+                    daemon,
+                    PortalPresent {
+                        request: *request,
+                        monitor_size_hint,
+                        cancelled,
+                        completion,
+                    },
+                );
+                if daemon.system_appearance.is_none() {
+                    daemon.system_appearance = crate::theme::SystemAppearance::current();
+                }
+            }
             PortalEvent::Cancel(token) => cancel_chooser_window(&token),
             PortalEvent::Quit => tx.quit(),
         }
@@ -114,6 +147,7 @@ fn ends_idle(daemon: &Daemon) -> bool {
 fn daemon_poll(daemon: &mut Daemon, _clock: f64, tx: &mut Tx) -> bool {
     pump_glib();
     drain(daemon, tx);
+    super::queues::wake_pending();
     if ends_idle(daemon) {
         tx.quit();
         return false;
@@ -126,7 +160,14 @@ fn chooser_poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     shell::publish(app);
     pump_glib();
     let settled = shell::settle(app, tx);
-    shell::poll(app, clock, tx) | settled
+    let polled = shell::poll(app, clock, tx) | settled;
+    super::queues::wake_pending();
+    polled
+}
+
+fn configure_daemon_settings(settings: Saved) -> Saved {
+    settings.set_async_system_appearance();
+    settings
 }
 
 pub(crate) fn run(ui: UiThread, initial_settings: Saved) -> Result<(), String> {
@@ -136,9 +177,10 @@ pub(crate) fn run(ui: UiThread, initial_settings: Saved) -> Result<(), String> {
 /// [`run`], with what `hooks` add.
 pub(crate) fn run_with(
     ui: UiThread,
-    _initial_settings: Saved,
+    initial_settings: Saved,
     mut hooks: Hooks,
 ) -> Result<(), String> {
+    let initial_settings = configure_daemon_settings(initial_settings);
     std::thread::spawn(strata_fs::services::prune_stale_downloads);
     rune::set_app_id(CHOOSER_APPLICATION_ID);
 
@@ -157,11 +199,15 @@ pub(crate) fn run_with(
         .windowless()
         .keep_running()
         .args(Vec::new())
+        // Keeps Rune's display cache live across hotplug/scale changes while no chooser is open.
+        .on_displays(|_, _| {})
         .on_quit(|_: &mut Daemon, _: &mut Tx| {
+            crate::file_providers::shutdown();
             crate::dnd::shutdown();
             let _ = foreign_parent::shutdown();
         })
         .on_display_close(|| {
+            crate::file_providers::shutdown();
             crate::dnd::shutdown();
             let _ = foreign_parent::shutdown();
         });
@@ -179,6 +225,7 @@ pub(crate) fn run_with(
     let callbacks = inbox.callbacks(Rc::new(move || {
         wake.update_if(|daemon, tx| {
             drain(daemon, tx);
+            super::queues::wake_pending();
             false
         });
     }));
@@ -189,11 +236,7 @@ pub(crate) fn run_with(
         glib_wake.update_if(|daemon, tx| {
             pump_glib();
             drain(daemon, tx);
-            WINDOWS.with(|windows| {
-                for (_, handle) in windows.borrow().values() {
-                    handle.update_if(shell::settle);
-                }
-            });
+            super::queues::wake_pending();
             false
         });
     })
@@ -203,7 +246,7 @@ pub(crate) fn run_with(
 
     rune::fast_exit(strata_core::storage::writer::flush_at_exit);
     let ran = daemon_app
-        .init(move || Daemon { ui, inbox, service })
+        .init(move || Daemon::new(ui, initial_settings, inbox, service))
         .try_run();
     let _ = foreign_parent::shutdown();
     strata_core::storage::writer::flush_at_exit();
@@ -223,8 +266,10 @@ fn lost_parent(app: &mut App, tx: &mut Tx) {
 
 /// A chooser window closing, by its close button or after its request finished.
 fn close_chooser(app: &mut App, tx: &mut Tx) {
+    super::queues::forget(shell::window_id(app));
     crate::chooser::cancel(app, tx);
     folder_views::flush_at_exit(app);
+    crate::dnd::detach(app);
     let Some(token) = app.chooser.token() else {
         return;
     };
@@ -235,6 +280,13 @@ fn close_chooser(app: &mut App, tx: &mut Tx) {
     hooks(|hooks| hooks.closed.as_ref().map(|closed| closed(&token)));
 }
 
+/// Wayland has no hidden toplevel: Rune (`#2839`) defers `visible: false` creation until `show()`,
+/// which would never run `on_window`. X11 still starts hidden so `WM_TRANSIENT_FOR` lands pre-map.
+fn starts_visible() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty())
+}
+
 /// The chooser's own app over `state`, which shows its window once it is parented.
 fn chooser_app(request: &ChooserRequest, state_size: (f32, f32), dnd: Dnd<App>) -> rune::App<App> {
     let parent = request
@@ -243,9 +295,10 @@ fn chooser_app(request: &ChooserRequest, state_size: (f32, f32), dnd: Dnd<App>) 
         .and_then(|raw| Parent::parse(raw).ok())
         .unwrap_or(Parent::None);
     let modal = request.modal;
+    let visible = starts_visible();
     let app = super::chooser_window::chooser_app(ChooserWindow {
         size: state_size,
-        visible: false,
+        visible,
         poll: chooser_poll,
         on_close: close_chooser,
     });
@@ -255,16 +308,44 @@ fn chooser_app(request: &ChooserRequest, state_size: (f32, f32), dnd: Dnd<App>) 
         crate::dnd::attach(&dnd, window, &handle);
         let options = Options::new().modal(modal).on_lost(lost_parent);
         let _ = foreign_parent::apply(window, &handle, &parent, options);
-        window.show();
+        if !visible {
+            window.show();
+        }
     })
 }
 
-fn open_chooser_window(
-    ui: UiThread,
+fn build_chooser_state(
+    ui: &UiThread,
+    settings: &mut Saved,
     request: ChooserRequest,
-    cancelled: Arc<AtomicBool>,
     completion: Completion,
-) {
+) -> App {
+    settings.refresh_from_disk();
+    App::new_chooser(
+        ui,
+        settings.share(),
+        (request, ChooserFileSource::new(None), None, completion),
+    )
+}
+
+fn resolved_chooser_size(
+    monitor_size_hint: Option<(i32, i32)>,
+    displays: impl FnOnce() -> Vec<rune::Display>,
+    parent_size_hint: Option<(i32, i32)>,
+) -> (f32, f32) {
+    let monitor = super::monitor::resolve_portal_monitor(monitor_size_hint, displays);
+    let (width, height) = chooser_initial_dimensions(monitor, parent_size_hint);
+    #[expect(clippy::cast_precision_loss, reason = "window dimensions fit f32")]
+    (width as f32, height as f32)
+}
+
+fn open_chooser_window(daemon: &mut Daemon, present: PortalPresent) {
+    let PortalPresent {
+        request,
+        monitor_size_hint,
+        cancelled,
+        completion,
+    } = present;
     if cancelled.load(Ordering::SeqCst) {
         completion(Err(PortalError::Cancelled(
             "file chooser request was cancelled".into(),
@@ -276,9 +357,7 @@ fn open_chooser_window(
     if let Some((old_window, _)) = previous {
         old_window.close();
     }
-    let (width, height) = chooser_initial_dimensions(None, request.parent_size_hint);
-    #[expect(clippy::cast_precision_loss, reason = "window dimensions fit f32")]
-    let size = (width as f32, height as f32);
+    let size = resolved_chooser_size(monitor_size_hint, rune::displays, request.parent_size_hint);
     let initial = Location::local(request.initial_directory.clone());
     let dnd = Dnd::<App>::new();
     let app = chooser_app(&request, size, dnd.clone());
@@ -288,14 +367,12 @@ fn open_chooser_window(
             None => app,
         },
     );
-    let mut state = App::new_chooser(
-        &ui,
-        startup::load_settings(),
-        (request, ChooserFileSource::new(None), None, completion),
-    );
+    let mut state = build_chooser_state(&daemon.ui, &mut daemon.settings, request, completion);
     crate::dnd::bind(&mut state, dnd);
     state.open(initial);
     let handle = app.handle();
+    let window_id = shell::window_id(&state);
+    super::queues::follow(&state, handle.clone());
     let wake = handle.clone();
     state
         .window
@@ -304,6 +381,7 @@ fn open_chooser_window(
         }))));
     let window = rune::open_window(WindowSpec::from_app(&token, app).state(state));
     if cancelled.load(Ordering::SeqCst) {
+        super::queues::forget(window_id);
         handle.update_if(crate::chooser::cancel);
         window.close();
         return;
@@ -312,3 +390,6 @@ fn open_chooser_window(
         windows.borrow_mut().insert(token, (window, handle));
     });
 }
+
+#[cfg(test)]
+mod tests;

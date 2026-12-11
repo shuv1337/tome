@@ -132,7 +132,7 @@ pub(super) fn move_place(app: &mut App, from: usize, landing: Landing) {
     }
     let order: Vec<String> = order.into_iter().map(str::to_owned).collect();
     shell::saved(app).change(move |settings| settings.sidebar_order = order);
-    relist(app);
+    relist(app, None);
 }
 
 pub(super) fn move_pin(app: &App, from: usize, landing: Landing) {
@@ -152,11 +152,7 @@ pub(super) fn move_pin(app: &App, from: usize, landing: Landing) {
         move_pin_in(&mut places, &source, landing, &shown)
             .then(|| bookmarks::serialize_pinned_places(&places).into_bytes())
     };
-    glib::MainContext::default().spawn_local(async move {
-        if let Err(error) = bookmarks::update(edit).await {
-            tracing::warn!(%error, "the pinned folders could not be saved");
-        }
-    });
+    super::update_bookmarks_or_report(app.sidebar.later.clone(), edit);
 }
 
 #[cfg(test)]

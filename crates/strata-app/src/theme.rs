@@ -1,33 +1,52 @@
 // SPDX-License-Identifier: MIT
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 
-use gio::prelude::*;
 use rune::Tx;
-use strata_core::{
-    model::{LoadHandle, Location},
-    storage,
-};
+use strata_core::storage;
 use strata_desktop::settings::{
-    FileIconColors, OmarchyVariant, Preferences, ThemeAvailability, TransparencyPreferences,
-    settings_path,
+    FileIconColors, Preferences, ThemeAvailability, TransparencyPreferences, settings_path,
 };
-use strata_fs::adapters::{Watched, watch};
 use strata_kit::{
     fonts::FAMILIES,
     icons::{catppuccin, lucide},
-    look::{Families, Look, LookParams},
-    theme::{Library, Theme, omarchy, parse_custom, switch},
+    look::{Look, LookParams},
+    overrides::Overrides,
+    theme::{Colors, Library, Source, Theme, switch},
     transparency::TransparencyParams,
 };
 
 use crate::{App, settings::Saved, slots::Later};
 
-const GNOME_INTERFACE_SCHEMA: &str = "org.gnome.desktop.interface";
-const GNOME_COLOR_SCHEME_KEY: &str = "color-scheme";
+pub(crate) mod custom;
+mod omarchy;
+mod overrides;
+mod system_appearance;
+mod watch;
+
+pub(crate) use omarchy::OmarchyRead;
+use omarchy::{
+    OmarchyState, OmarchyWatcher, omarchy_state_dir, omarchy_theme_of, read_omarchy_snapshot,
+};
+pub(crate) use overrides::OverridesSnapshot;
+use overrides::OverridesWatcher;
+#[cfg(test)]
+pub(crate) use system_appearance::ColorScheme;
+pub(crate) use system_appearance::{
+    StartupMode as SystemAppearanceStartup, SystemAppearance, SystemAppearanceGuard,
+};
+pub(crate) use watch::CustomThemeSnapshot;
+use watch::CustomThemeWatcher;
+
+#[cfg(test)]
+mod tests;
+
+/// A temporary theme previewed across open windows from the custom theme editor.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ThemePreview {
+    pub(crate) generation: u64,
+    pub(crate) theme: Theme,
+}
 
 /// `(dark, light)` bundled theme families paired under Follow system light/dark mode.
 const SYSTEM_THEME_PAIRS: &[(&str, &str)] = &[
@@ -64,58 +83,130 @@ const SYSTEM_THEME_PAIRS: &[(&str, &str)] = &[
     ("tomorrow-night", "tomorrow"),
 ];
 
-#[derive(Clone, PartialEq, Eq)]
-struct OmarchyState {
-    slug: String,
-    colors: String,
+/// Outcome of applying an [`OmarchyRead`] snapshot to [`ThemeEngine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OmarchyAdoption {
+    /// No visible or preference state changed.
+    Unchanged,
+    /// Omarchy palette or availability changed; callers should update Look / UI.
+    Changed,
+    /// Omarchy disappeared while `mode == "omarchy"`; callers should clear editor preview
+    /// tracking, clear shared preview, persist `mode = "theme"`, and update Look / UI.
+    RemovedWhileFollowing,
 }
 
-/// Holds the loaded theme catalog, Omarchy state, and GNOME light/dark monitor for the window.
+/// Holds the loaded theme catalog, user overrides, Omarchy state, and desktop light/dark monitor
+/// for the window.
 pub(crate) struct ThemeEngine {
     library: Library,
     omarchy: Option<OmarchyState>,
-    gnome_settings: Option<gio::Settings>,
-    system_dark: bool,
-    applied_font: Option<Option<Families>>,
-    _watches: Vec<LoadHandle>,
+    overrides: Overrides,
+    overrides_read_failed: bool,
+    system: SystemAppearance,
+    #[cfg(any(test, feature = "qa", feature = "rune-tooling"))]
+    system_dark_override: Option<bool>,
+    #[cfg(any(test, feature = "qa"))]
+    animations_override: Option<bool>,
+    _system_guard: SystemAppearanceGuard,
+    custom_watch: CustomThemeWatcher,
+    _omarchy_watch: OmarchyWatcher,
+    _overrides_watch: OverridesWatcher,
+}
+
+/// Default desktop text-scaling factor when no desktop preference or preset is active.
+pub(crate) const DEFAULT_TEXT_SCALE: f32 = 1.0;
+const RUNE_TEXT_SCALE_MIN: f32 = 0.25;
+const RUNE_TEXT_SCALE_MAX: f32 = 5.0;
+
+/// Normalizes a desktop text-scaling factor, falling back to `1.0` for non-positive or non-finite values.
+pub(crate) fn sanitize_text_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        DEFAULT_TEXT_SCALE
+    }
+}
+
+/// Parses an optional `RUNE_TEXT_SCALE` preset with Rune's `0.25..=5.0` clamp so single-frame
+/// headless captures start at the right scale before the first `shell::view` run.
+pub(crate) fn parse_text_scale_preset(raw: &str) -> Option<f32> {
+    let parsed = raw.trim().parse::<f32>().ok()?;
+    (parsed.is_finite() && parsed > 0.0)
+        .then(|| parsed.clamp(RUNE_TEXT_SCALE_MIN, RUNE_TEXT_SCALE_MAX))
+}
+
+pub(crate) fn initial_text_scale() -> f32 {
+    std::env::var("RUNE_TEXT_SCALE")
+        .ok()
+        .as_deref()
+        .and_then(parse_text_scale_preset)
+        .unwrap_or(DEFAULT_TEXT_SCALE)
 }
 
 /// Live window state combined with saved preferences when resolving a [`Look`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LookContext {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LookContext<'a> {
     pub(crate) transparency: TransparencyPreferences,
     pub(crate) animations_allowed: bool,
+    pub(crate) system_reduced_motion: bool,
     pub(crate) window_active: bool,
+    pub(crate) text_scale: f32,
+    pub(crate) preview: Option<&'a Theme>,
 }
 
 impl ThemeEngine {
-    pub(crate) fn load(settings: &mut Saved, later: Later<App>) -> Self {
-        let library = Library::new(read_custom_themes());
-        let mut omarchy = read_omarchy();
+    pub(crate) fn load(settings: &mut Saved, later: Later<App>, async_only: bool) -> Self {
+        let config_dir = storage::config_directory();
+        overrides::migrate_legacy_stylesheet_once(&config_dir);
+        let overrides_file = config_dir.join(overrides::OVERRIDES_FILE);
+        let overrides_snapshot = overrides::read_overrides(&overrides_file);
+        overrides::emit_warnings(&overrides_snapshot);
+        let overrides_read_failed = overrides_snapshot.read_error.is_some();
+        let overrides = overrides_snapshot.overrides;
+
+        let directory = themes_directory();
+        let snapshot = watch::read_custom_themes_in(&directory);
+        watch::emit_warnings(&snapshot.warnings);
+        let library = Library::new(snapshot.themes);
+        let omarchy_dir = omarchy_state_dir();
+        let home_dir = crate::launch::home_directory();
+        let omarchy_snapshot = read_omarchy_snapshot(&omarchy_dir, &home_dir);
+        let mut omarchy = match omarchy_snapshot.read {
+            OmarchyRead::Present(state) => Some(state),
+            OmarchyRead::TransientInvalid | OmarchyRead::Removed => None,
+        };
         if let Some(state) = &mut omarchy {
             state.slug =
                 settings.mutate_in_place(|prefs| prefs.migrate_active_omarchy_theme(&state.slug));
         }
-        let gnome_settings = gnome_interface_settings();
-        let system_dark = gnome_settings.as_ref().is_some_and(gnome_prefers_dark);
-        let omarchy_available = omarchy
-            .as_ref()
-            .and_then(|state| omarchy_theme_of(state, OmarchyVariant::default()))
-            .is_some();
         let available = ThemeAvailability {
-            system: gnome_settings.is_some(),
-            omarchy: omarchy_available,
+            omarchy: omarchy.is_some(),
             settings_file_exists: settings_path().exists(),
         };
         settings.normalize_themes(|id| library.get(id).is_some(), available);
-        let watches = install_watches(&gnome_settings, later);
+        let (system, system_guard) = settings.system_appearance(later.downgrade(), async_only);
+        let custom_watch = CustomThemeWatcher::new(directory, later.downgrade());
+        let omarchy_watch = OmarchyWatcher::new(
+            omarchy_dir,
+            home_dir,
+            omarchy_snapshot.targets,
+            later.downgrade(),
+        );
+        let overrides_watch = OverridesWatcher::new(overrides_file, later.downgrade());
         Self {
             library,
             omarchy,
-            gnome_settings,
-            system_dark,
-            applied_font: None,
-            _watches: watches,
+            overrides,
+            overrides_read_failed,
+            system,
+            #[cfg(any(test, feature = "qa", feature = "rune-tooling"))]
+            system_dark_override: None,
+            #[cfg(any(test, feature = "qa"))]
+            animations_override: None,
+            _system_guard: system_guard,
+            custom_watch,
+            _omarchy_watch: omarchy_watch,
+            _overrides_watch: overrides_watch,
         }
     }
 
@@ -123,40 +214,212 @@ impl ThemeEngine {
         &self.library
     }
 
+    pub(crate) fn custom_theme(&self, id: &str) -> Option<&Theme> {
+        self.library
+            .get(id)
+            .filter(|theme| theme.source == Source::Custom)
+    }
+
+    pub(crate) fn starter_colors(&self, saved: &Preferences) -> Colors {
+        custom::starter_colors(&self.resolved_theme(saved))
+    }
+
+    /// Re-arms the custom themes directory watch once the directory exists on disk.
+    pub(crate) fn ensure_custom_watch(&mut self) {
+        self.custom_watch.ensure_folder_watch();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn custom_reload_count(&self) -> usize {
+        self.custom_watch.reload_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_custom_refresh(&self) -> bool {
+        self.custom_watch.has_pending_refresh()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_custom_folder_watch(&self) -> bool {
+        self.custom_watch.has_folder_watch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_custom_ancestor_watch(&self) -> bool {
+        self.custom_watch.has_ancestor_watch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_custom_ancestor_watch_live(&self) -> bool {
+        self.custom_watch.is_ancestor_watch_live()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched_linked_directories(&self) -> Vec<PathBuf> {
+        self.custom_watch.watched_linked_directories()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn omarchy_reload_count(&self) -> usize {
+        self._omarchy_watch.reload_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_omarchy_refresh(&self) -> bool {
+        self._omarchy_watch.has_pending_refresh()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched_omarchy_directories(&self) -> Vec<PathBuf> {
+        self._omarchy_watch.watched_directories()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched_omarchy_theme_directory(&self) -> Option<PathBuf> {
+        self._omarchy_watch.watched_theme_directory()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_omarchy_watches_live(&self) -> bool {
+        self._omarchy_watch.all_watches_live()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overrides(&self) -> &Overrides {
+        &self.overrides
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overrides_reload_count(&self) -> usize {
+        self._overrides_watch.reload_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_overrides_refresh(&self) -> bool {
+        self._overrides_watch.has_pending_refresh()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_overrides_folder_watch(&self) -> bool {
+        self._overrides_watch.has_folder_watch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_overrides_folder_watch_live(&self) -> bool {
+        self._overrides_watch.is_folder_watch_live()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_overrides_ancestor_watch(&self) -> bool {
+        self._overrides_watch.has_ancestor_watch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_overrides_ancestor_watch_live(&self) -> bool {
+        self._overrides_watch.is_ancestor_watch_live()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watched_overrides_linked_directories(&self) -> Vec<PathBuf> {
+        self._overrides_watch.watched_linked_directories()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_overrides_linked_watches_live(&self) -> bool {
+        self._overrides_watch.all_linked_watches_live()
+    }
+
     pub(crate) fn system_available(&self) -> bool {
-        self.gnome_settings.is_some()
+        self.system.is_available()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn system_appearance(&self) -> &SystemAppearance {
+        &self.system
     }
 
     pub(crate) fn omarchy_available(&self) -> bool {
-        self.omarchy
-            .as_ref()
-            .and_then(|state| omarchy_theme_of(state, OmarchyVariant::default()))
-            .is_some()
+        self.omarchy.is_some()
     }
 
     pub(crate) fn active_omarchy_slug(&self) -> Option<&str> {
         self.omarchy.as_ref().map(|state| state.slug.as_str())
     }
 
-    pub(crate) fn resolved_theme(&self, saved: &Preferences) -> Theme {
-        if saved.mode == "omarchy"
-            && let Some(state) = &self.omarchy
+    /// Overrides the detected light/dark polarity for headless/QA environment control.
+    #[cfg(any(test, feature = "qa", feature = "rune-tooling"))]
+    pub(crate) fn override_system_dark(&mut self, dark: Option<bool>) {
+        self.system_dark_override = dark;
+    }
+
+    /// Overrides the combined host, desktop, and `saved.reduce_motion` animation gate for QA `env`.
+    #[cfg(any(test, feature = "qa"))]
+    pub(crate) fn override_animations(&mut self, animations: Option<bool>) {
+        self.animations_override = animations;
+    }
+
+    fn system_dark_override(&self) -> Option<bool> {
+        #[cfg(any(test, feature = "qa", feature = "rune-tooling"))]
         {
-            let variant = saved.omarchy_variant(Some(&state.slug));
-            if let Some(theme) = omarchy_theme_of(state, variant) {
-                return theme;
-            }
+            self.system_dark_override
         }
-        let selected = if saved.mode == "system" && self.system_available() {
-            paired_theme_id(&saved.theme, self.system_dark)
+        #[cfg(not(any(test, feature = "qa", feature = "rune-tooling")))]
+        {
+            None
+        }
+    }
+
+    fn animations_override(&self) -> Option<bool> {
+        #[cfg(any(test, feature = "qa"))]
+        {
+            self.animations_override
+        }
+        #[cfg(not(any(test, feature = "qa")))]
+        {
+            None
+        }
+    }
+
+    fn omarchy_theme(&self, saved: &Preferences) -> Option<Theme> {
+        if self.system_dark_override().is_some() || saved.mode != "omarchy" {
+            return None;
+        }
+        let state = self.omarchy.as_ref()?;
+        omarchy_theme_of(state, saved.omarchy_variant(Some(&state.slug)))
+    }
+
+    pub(crate) fn resolved_theme(&self, saved: &Preferences) -> Theme {
+        if let Some(dark) = self.system_dark_override() {
+            let paired = paired_theme_id(&saved.theme, dark);
+            let theme = self.library.resolve(Some(paired));
+            if theme.dark_background() == dark {
+                return theme.clone();
+            }
+            let fallback = if dark {
+                "classic-dark"
+            } else {
+                "classic-light"
+            };
+            return self.library.resolve(Some(fallback)).clone();
+        }
+        if let Some(theme) = self.omarchy_theme(saved) {
+            return theme;
+        }
+        let selected = if saved.mode == "system"
+            && let Some(dark) = self.system.prefers_dark()
+        {
+            paired_theme_id(&saved.theme, dark)
         } else {
             saved.theme.as_str()
         };
         self.library.resolve(Some(selected)).clone()
     }
 
-    pub(crate) fn build_look(&self, saved: &Preferences, ctx: LookContext) -> Look {
-        let theme = self.resolved_theme(saved);
+    pub(crate) fn build_look(&self, saved: &Preferences, ctx: LookContext<'_>) -> Look {
+        let theme = self
+            .omarchy_theme(saved)
+            .or_else(|| ctx.preview.cloned())
+            .unwrap_or_else(|| self.resolved_theme(saved));
         let dark_bg = theme.dark_background();
         let text_size = u16::try_from(saved.text_size.root_font_px()).unwrap_or(u16::MAX);
         let roundness = u16::try_from(saved.corner_roundness.percent()).unwrap_or(u16::MAX);
@@ -173,14 +436,18 @@ impl ThemeEngine {
             unfocused_multiplier: t.unfocused_multiplier as f32,
             window_active: ctx.window_active,
         };
+        let desktop_animations = !ctx.system_reduced_motion && self.system.animations_enabled();
         let params = LookParams {
             roundness,
             frame_density: crate::appearance::density::FRAME.saved(saved),
             content_density: crate::appearance::density::CONTENT.saved(saved),
             text_size,
+            text_scale: sanitize_text_scale(ctx.text_scale),
             font: saved.interface_font.clone(),
             element_glow: saved.element_glow,
-            animations: ctx.animations_allowed && !saved.reduce_motion,
+            animations: self
+                .animations_override()
+                .unwrap_or(ctx.animations_allowed && desktop_animations && !saved.reduce_motion),
             transparency,
             ..LookParams::default()
         };
@@ -193,32 +460,47 @@ impl ThemeEngine {
             FileIconColors::Brand => catppuccin::for_background(dark_bg),
             FileIconColors::Theme => lucide::SET,
         };
+        self.overrides.apply(&mut look);
         look
     }
 
-    pub(crate) fn apply(&self, look: &mut Look, saved: &Preferences, ctx: LookContext) {
+    pub(crate) fn apply(&self, look: &mut Look, saved: &Preferences, ctx: LookContext<'_>) {
         *look = self.build_look(saved, ctx);
     }
 
-    pub(crate) fn sync_font_tx(&mut self, look: &Look, tx: &mut Tx) -> bool {
-        if self.applied_font.as_ref() == Some(&look.font) {
-            return false;
+    pub(crate) fn apply_tx(&self, look: &mut Look, next: Look, tx: &mut Tx) {
+        if next.font != look.font {
+            match &next.font {
+                Some(families) => tx.set_font_families(families.ui.clone(), families.mono.clone()),
+                None => tx.set_font_families(FAMILIES.0, FAMILIES.1),
+            }
         }
-        self.applied_font = Some(look.font.clone());
-        match &look.font {
-            Some(families) => tx.set_font_families(families.ui.clone(), families.mono.clone()),
-            None => tx.set_font_families(FAMILIES.0, FAMILIES.1),
-        }
-        true
-    }
-
-    pub(crate) fn apply_tx(&mut self, look: &mut Look, next: Look, tx: &mut Tx) {
-        self.sync_font_tx(&next, tx);
         switch(look, next, tx);
     }
 
-    pub(crate) fn reload_custom(&mut self) -> bool {
-        let next = Library::new(read_custom_themes());
+    pub(crate) fn reload_custom(&mut self, saved: &Preferences) -> bool {
+        let directory = themes_directory();
+        let snapshot = watch::read_custom_themes_in(&directory);
+        self.custom_watch
+            .sync_linked_targets(watch::linked_theme_targets(&directory));
+        self.adopt_custom_themes(saved, snapshot)
+    }
+
+    pub(crate) fn adopt_custom_themes(
+        &mut self,
+        saved: &Preferences,
+        mut snapshot: CustomThemeSnapshot,
+    ) -> bool {
+        watch::emit_warnings(&snapshot.warnings);
+        for id in self.retained_theme_ids(saved) {
+            if !snapshot.themes.iter().any(|theme| theme.id == id)
+                && snapshot.present_ids.contains(id)
+                && let Some(previous) = self.custom_theme(id).cloned()
+            {
+                snapshot.themes.push(previous);
+            }
+        }
+        let next = Library::new(snapshot.themes);
         if next.themes() == self.library.themes() {
             return false;
         }
@@ -226,74 +508,86 @@ impl ThemeEngine {
         true
     }
 
-    pub(crate) fn reload_omarchy(&mut self, settings: &mut Saved) -> bool {
-        let mut next = read_omarchy();
-        if let Some(state) = &mut next {
-            state.slug =
-                settings.mutate_in_place(|prefs| prefs.migrate_active_omarchy_theme(&state.slug));
-        }
-        if next == self.omarchy {
+    fn retained_theme_ids<'a>(&self, saved: &'a Preferences) -> [&'a str; 2] {
+        let selected = saved.theme.as_str();
+        let effective = self
+            .effective_system_dark(saved)
+            .map_or(selected, |dark| paired_theme_id(selected, dark));
+        [selected, effective]
+    }
+
+    fn effective_system_dark(&self, saved: &Preferences) -> Option<bool> {
+        self.system_dark_override().or_else(|| {
+            (saved.mode == "system")
+                .then(|| self.system.prefers_dark())
+                .flatten()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_overrides(&mut self) -> bool {
+        let path = overrides::overrides_path();
+        let snapshot = overrides::read_overrides(&path);
+        self._overrides_watch
+            .sync_linked_targets(overrides::resolve_link_targets(&path));
+        self.adopt_overrides(snapshot)
+    }
+
+    pub(crate) fn adopt_overrides(&mut self, snapshot: OverridesSnapshot) -> bool {
+        let read_failed = snapshot.read_error.is_some();
+        if snapshot.overrides == self.overrides && read_failed == self.overrides_read_failed {
             return false;
         }
-        self.omarchy = next;
+        overrides::emit_warnings(&snapshot);
+        self.overrides_read_failed = read_failed;
+        if snapshot.overrides == self.overrides {
+            return false;
+        }
+        self.overrides = snapshot.overrides;
         true
     }
 
-    pub(crate) fn update_system_dark(&mut self, dark: bool) -> bool {
-        let changed = self.system_dark != dark;
-        self.system_dark = dark;
-        changed
+    #[cfg(test)]
+    pub(crate) fn reload_omarchy(&mut self, settings: &mut Saved) -> OmarchyAdoption {
+        let snapshot =
+            read_omarchy_snapshot(&omarchy_state_dir(), &crate::launch::home_directory());
+        self._omarchy_watch.sync_watches(snapshot.targets);
+        self.adopt_omarchy(settings, snapshot.read)
+    }
+
+    pub(crate) fn adopt_omarchy(
+        &mut self,
+        settings: &mut Saved,
+        read: OmarchyRead,
+    ) -> OmarchyAdoption {
+        match read {
+            OmarchyRead::Present(mut state) => {
+                state.slug = settings
+                    .mutate_in_place(|prefs| prefs.migrate_active_omarchy_theme(&state.slug));
+                if self.omarchy.as_ref() == Some(&state) {
+                    return OmarchyAdoption::Unchanged;
+                }
+                self.omarchy = Some(state);
+                OmarchyAdoption::Changed
+            }
+            OmarchyRead::TransientInvalid => OmarchyAdoption::Unchanged,
+            OmarchyRead::Removed => {
+                let was_available = self.omarchy.take().is_some();
+                if settings.live_mode_is_omarchy() {
+                    return OmarchyAdoption::RemovedWhileFollowing;
+                }
+                if was_available {
+                    OmarchyAdoption::Changed
+                } else {
+                    OmarchyAdoption::Unchanged
+                }
+            }
+        }
     }
 }
 
 pub(crate) fn themes_directory() -> PathBuf {
     storage::config_directory().join("themes")
-}
-
-fn omarchy_state_dir() -> PathBuf {
-    crate::launch::home_directory().join(".local/state/omarchy/current")
-}
-
-fn read_custom_themes() -> Vec<Theme> {
-    let Ok(entries) = fs::read_dir(themes_directory()) else {
-        return Vec::new();
-    };
-    let mut custom = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        let Ok(contents) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if let Ok(theme) = parse_custom(stem, &contents) {
-            custom.push(theme);
-        }
-    }
-    custom
-}
-
-fn read_omarchy() -> Option<OmarchyState> {
-    let dir = omarchy_state_dir();
-    let slug = fs::read_to_string(dir.join("theme.name")).ok()?;
-    let colors = fs::read_to_string(dir.join("theme/colors.toml")).ok()?;
-    Some(OmarchyState {
-        slug: slug.trim().to_owned(),
-        colors,
-    })
-}
-
-fn omarchy_theme_of(state: &OmarchyState, variant: OmarchyVariant) -> Option<Theme> {
-    let mapped = match variant {
-        OmarchyVariant::Lighter => omarchy::Variant::Lighter,
-        OmarchyVariant::Darker => omarchy::Variant::Darker,
-        OmarchyVariant::Contrast => omarchy::Variant::Contrast,
-    };
-    omarchy::theme(&state.slug, &state.colors, mapped)
 }
 
 fn paired_theme_id(id: &str, dark: bool) -> &str {
@@ -303,89 +597,4 @@ fn paired_theme_id(id: &str, dark: bool) -> &str {
         }
     }
     id
-}
-
-fn gnome_interface_settings() -> Option<gio::Settings> {
-    let source = gio::SettingsSchemaSource::default()?;
-    let schema = source.lookup(GNOME_INTERFACE_SCHEMA, true)?;
-    schema
-        .has_key(GNOME_COLOR_SCHEME_KEY)
-        .then(|| gio::Settings::new(GNOME_INTERFACE_SCHEMA))
-}
-
-fn gnome_prefers_dark(settings: &gio::Settings) -> bool {
-    settings.string(GNOME_COLOR_SCHEME_KEY) == "prefer-dark"
-}
-
-fn install_watches(gnome: &Option<gio::Settings>, later: Later<App>) -> Vec<LoadHandle> {
-    if let Some(settings) = gnome {
-        let queue = later.clone();
-        settings.connect_changed(Some(GNOME_COLOR_SCHEME_KEY), move |settings, _| {
-            let dark = gnome_prefers_dark(settings);
-            queue.then(move |app: &mut App, tx: &mut Tx| {
-                if app.window.themes_mut().update_system_dark(dark) {
-                    crate::shell::follow_look_tx(app, tx);
-                    return true;
-                }
-                false
-            });
-        });
-    }
-    let mut watches = Vec::new();
-    let custom_later = later.clone();
-    let custom_live = later.clone();
-    watches.push(watch(
-        &Location::local(themes_directory()),
-        Watched::Folder,
-        move |_, _| queue_custom_reload(&custom_later),
-        move || queue_custom_reload(&custom_live),
-    ));
-    for dir in omarchy_watch_dirs() {
-        let om_later = later.clone();
-        let om_live = later.clone();
-        watches.push(watch(
-            &Location::local(dir),
-            Watched::Folder,
-            move |_, _| queue_omarchy_reload(&om_later),
-            move || queue_omarchy_reload(&om_live),
-        ));
-    }
-    watches
-}
-
-fn omarchy_watch_dirs() -> Vec<PathBuf> {
-    let state = omarchy_state_dir();
-    let home = crate::launch::home_directory();
-    let theme_target = fs::canonicalize(state.join("theme")).ok();
-    theme_target
-        .into_iter()
-        .chain(
-            state
-                .ancestors()
-                .take_while(|path| path.starts_with(&home))
-                .filter(|path| Path::is_dir(path))
-                .take(1)
-                .map(Path::to_path_buf),
-        )
-        .collect()
-}
-
-fn queue_custom_reload(later: &Later<App>) {
-    later.then(|app: &mut App, tx: &mut Tx| {
-        if app.window.themes_mut().reload_custom() {
-            crate::shell::follow_look_tx(app, tx);
-            return true;
-        }
-        false
-    });
-}
-
-fn queue_omarchy_reload(later: &Later<App>) {
-    later.then(|app: &mut App, tx: &mut Tx| {
-        let changed = crate::shell::reload_omarchy(app);
-        if changed {
-            crate::shell::follow_look_tx(app, tx);
-        }
-        changed
-    });
 }

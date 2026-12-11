@@ -68,6 +68,17 @@ impl RuntimeCore {
         self.text.font_smoothing()
     }
 
+    pub(crate) fn set_respect_user_font_smoothing(&mut self, respect: bool) {
+        if self.text.set_respect_user_font_smoothing(respect) {
+            self.commit.dirty = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn respect_user_font_smoothing(&self) -> bool {
+        self.text.respect_user_font_smoothing()
+    }
+
     pub fn clear_color(&self) -> [f32; 4] {
         if self.transparent {
             if !self.host.backdrop_opaque_fallback {
@@ -143,10 +154,38 @@ pub(crate) fn icon_inst(
     clip: [f32; 4],
     fade: [f32; 4],
 ) -> Instance {
+    icon_inst_mode(q, pos, drawn, turn, false, fill, clip, fade)
+}
+
+/// [`icon_inst`], always expanding one texel into the transparent atlas border so an actively
+/// rotating icon keeps identical quad and UV geometry across `turn == 0` wraps.
+pub(crate) fn icon_inst_filtered(
+    q: &GlyphQuad,
+    pos: [f32; 2],
+    drawn: f32,
+    turn: f32,
+    fill: [f32; 4],
+    clip: [f32; 4],
+    fade: [f32; 4],
+) -> Instance {
+    icon_inst_mode(q, pos, drawn, turn, true, fill, clip, fade)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_inst_mode(
+    q: &GlyphQuad,
+    pos: [f32; 2],
+    drawn: f32,
+    turn: f32,
+    force_filtered: bool,
+    fill: [f32; 4],
+    clip: [f32; 4],
+    fade: [f32; 4],
+) -> Instance {
     let (uv, page) = glyph_uv_page(q.uv);
     let px = q.rect[2].max(1.0);
     let near = |v: f32| (v - v.round()).abs() < 1.0 / 512.0;
-    let (rect, uv) = if turn == 0.0 && near(pos[0]) && near(pos[1]) && (drawn - px).abs() < 1.0 / 512.0 {
+    let (rect, uv) = if !force_filtered && turn == 0.0 && near(pos[0]) && near(pos[1]) && (drawn - px).abs() < 1.0 / 512.0 {
         ([pos[0].round(), pos[1].round(), px, px], [uv[0], uv[1], 0.0, 0.0])
     } else {
         let t = drawn / px;
