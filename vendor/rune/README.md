@@ -1,16 +1,17 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`657ec3e90ec15812630dc2107ba9dc0866eae9e1` (MIT, see `LICENSE`), overridden via
+`6d488408af517569e0aaabf7e122e61d09cba4ec` (MIT, see `LICENSE`), overridden via
 `[patch."https://github.com/anomalyco/rune"]` in the root `Cargo.toml`. Its
 manifest expands inherited workspace settings and pins internal Rune
 dependencies to that same revision. All other Rune crates (`rune-kit`,
 `rune-fx`, internal `rune-*` crates) and the `[patch.crates-io]` entries
 come from that git revision.
 
-Tome enables `accessibility`, `dbus`, and `svg` (`default-features = false`,
-matching upstream Strata: no `embedded-fonts`, `wayland-csd-title`,
-`metal-backend`, `hunspell`, or `ogg-audio`).
+Tome enables `accessibility`, `dbus`, `svg`, and `x11` (`default-features = false`,
+matching upstream Strata). The eight registry patches include `accesskit_unix`
+but omit `sctk-adwaita`: the Wayland frame and title features are disabled,
+and an unused patch breaks offline RPM builds.
 
 ## Local patches
 

@@ -3,18 +3,33 @@
 use super::*;
 
 impl<S: 'static> Live<S> {
+    /// Whether the app's own appearance (and the playground chrome) is dark.
+    pub(super) fn app_dark(&self, app: &S, system_dark: bool) -> bool {
+        self.stage.app_dark.map_or(system_dark, |dark| dark(app))
+    }
+
+    /// The `Env` the open stage's view is built with (a scene's, a story's, or a page's), or
+    /// `None` while the playground is closed.
+    pub(super) fn stage_env(&self, app: &S, env: crate::Env) -> Option<crate::Env> {
+        if !self.core.open { return None; }
+        let dark = self.app_dark(app, env.system_dark);
+        Some(self.core.stage_env(env, dark))
+    }
+
     /// The window's root: the app's view above the bar, or the playground around its stage.
     /// Reached through `Live::view`.
     pub(super) fn compose(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, viewport: (f32, f32)) -> El {
-        let dark = self.stage.app_dark.map_or_else(|| cx.system_dark(), |dark| dark(app));
+        let dark = self.app_dark(app, cx.system_dark());
         if !self.core.open {
             if !self.core.bar { return call(view, app, cx); }
             let root = call(view, app, cx);
             return self.core.closed_view(root, dark, viewport);
         }
         let env = self.core.stage_env(cx.env(), dark);
-        let content = self.stage_content(app, view, cx, env);
+        let stage_size = self.core.stage_size(viewport);
+        let content = self.stage_content(app, view, cx, env, stage_size);
         let side_slot = self.side_slot(app, cx);
+        cx.time_scale(self.core.time.composed_scale());
         let chrome = Chrome {
             accent: cx.accent(),
             focus_color: cx.focus_color(),
@@ -24,16 +39,16 @@ impl<S: 'static> Live<S> {
         self.core.open_view(content, side_slot, chrome, dark, viewport)
     }
 
-    fn stage_content(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, env: crate::Env) -> Option<El> {
+    fn stage_content(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, env: crate::Env, stage_size: (f32, f32)) -> Option<El> {
         if let Some(scene) = self.scene() {
-            return Some(self.nested(cx, env, |c| call(view, &scene.state, c)));
+            return Some(self.nested(cx, env, stage_size, |c| call(view, &scene.state, c)));
         }
         if let Some(page) = self.live_page() {
-            return Some(self.nested(cx, env, |c| page(app, c)));
+            return Some(self.nested(cx, env, stage_size, |c| page(app, c)));
         }
         if self.core.own().is_some() {
             let mut unit = cx.retype::<()>();
-            let root = self.core.own_stage_view(env, &mut unit);
+            let root = self.core.own_stage_view(env, stage_size, &mut unit);
             cx.absorb(unit);
             return root;
         }
@@ -46,11 +61,13 @@ impl<S: 'static> Live<S> {
         if let Some(scene) = self.scene() {
             let (_, view) = self.stage.sides.iter().find(|(s, _)| *s == self.core.selected)?;
             let mut stage = cx.retype::<S>();
+            stage.time_scale(self.core.time.story_scale());
             let root = match view {
                 Side::Stage(view) => view(&scene.state, &mut stage),
                 Side::Real(view) => view(&scene.state, app, &mut stage),
                 Side::Keys(view, _) => view(&scene.state, self.core.side_active(), &mut stage),
             };
+            self.core.time.set_story_scale(stage.core.time_scale);
             cx.absorb(stage);
             return Some(root);
         }
@@ -64,12 +81,15 @@ impl<S: 'static> Live<S> {
     }
 
     /// Runs a stage view of the app's own type with the stage's appearance and motion.
-    fn nested(&self, cx: &mut Cx<S>, env: crate::Env, f: impl FnOnce(&mut Cx<S>) -> El) -> El {
+    fn nested(&self, cx: &mut Cx<S>, env: crate::Env, stage_size: (f32, f32), f: impl FnOnce(&mut Cx<S>) -> El) -> El {
         let mut stage = cx.retype::<S>();
         stage.set_env(env);
+        stage.set_window_size(stage_size);
         stage.clear_chrome();
         if self.core.reduce_motion { stage.reduced_motion(true); }
+        stage.time_scale(self.core.time.story_scale());
         let root = f(&mut stage);
+        self.core.time.set_story_scale(stage.core.time_scale);
         cx.absorb(stage);
         root
     }
@@ -99,17 +119,34 @@ impl LiveCore {
         env
     }
 
-    pub(super) fn own_stage_view(&self, env: crate::Env, unit: &mut Cx<()>) -> Option<El> {
+    pub(super) fn stage_size(&self, viewport: (f32, f32)) -> (f32, f32) {
+        let (sidebar_w, side_w) = self.widths(viewport.0);
+        let area = ((viewport.0 - sidebar_w - side_w - 2.0).max(0.0), viewport.1);
+        let frame = self.frame();
+        let preset = self.size.checked_sub(1).and_then(|i| self.sizes.get(i)).map(|(_, size)| *size);
+        let layout = self.layout();
+        let (w, h) = if layout == Stage::Fill { area } else { frame.or(preset).unwrap_or(area) };
+        if layout == Stage::Scroll { ((w - 2.0 * SCROLL_MARGIN).max(0.0), h) } else { (w, h) }
+    }
+
+    pub(super) fn own_stage_view(&self, env: crate::Env, stage_size: (f32, f32), unit: &mut Cx<()>) -> Option<El> {
         let (own, stage) = self.own()?;
         unit.set_env(env);
+        unit.set_window_size(stage_size);
         unit.clear_chrome();
         if self.reduce_motion { unit.reduced_motion(true); }
-        Some(own.view(stage, unit))
+        unit.time_scale(self.time.story_scale());
+        let root = own.view(stage, unit);
+        self.time.set_story_scale(unit.core.time_scale);
+        Some(root)
     }
 
     pub(super) fn own_side_view(&self, unit: &mut Cx<()>) -> Option<El> {
         let (own, stage) = self.own()?;
-        own.side(stage, self.side_active(), unit)
+        unit.time_scale(self.time.story_scale());
+        let root = own.side(stage, self.side_active(), unit);
+        self.time.set_story_scale(unit.core.time_scale);
+        root
     }
 
     pub(super) fn open_view(&self, content: Option<El>, side_slot: Option<El>, chrome: Chrome, dark: bool, viewport: (f32, f32)) -> El {
@@ -163,6 +200,7 @@ impl LiveCore {
         row().key("playground-stage-controls").w(sidebar_w).h(HEADER).px(8.0).gap(2.0).center_y()
             .children(sizes)
             .child(spacer())
+            .children(self.time_controls(t, window_dark))
             .child(reduce)
             .child(theme)
     }
@@ -175,9 +213,9 @@ impl LiveCore {
             .chain(self.sizes.iter().enumerate().map(|(i, (n, (w, h)))| ((i + 1).to_string(), format!("{n}  {w}×{h}"))))
             .collect();
         let (size, count) = (self.size, self.sizes.len() + 1);
-        row().key("playground-size").h(CONTROL).pl(8.0).pr(4.0).gap(2.0).center_y().radius(radius::SM)
+        row().key("playground-size").h(CONTROL).pl(8.0).pr(4.0).gap(2.0).center_y().radius(radius::SM).shrink()
             .hover(t.hover).press(t.press)
-            .child(text(current).font(type_::LABEL).color(t.text))
+            .child(text(current).font(type_::LABEL).color(t.text).truncate())
             .child(icon(&CHEVRON_DOWN, 16.0).color(t.text_secondary))
             .role("button").label("Stage size")
             .on_press_tx(move |_: &mut Controls, tx: &mut Tx| {
@@ -327,7 +365,7 @@ fn keycaps(shortcut: &Shortcut) -> String {
 
 /// A quiet square button showing `glyph`, named by `label` in its tooltip; `on` fills it as the
 /// list's selection is filled.
-fn icon_button(t: Theme, key: &str, glyph: &'static Icon, label: &str, on: bool, dark: bool, request: Request) -> El {
+pub(super) fn icon_button(t: Theme, key: &str, glyph: &'static Icon, label: &str, on: bool, dark: bool, request: Request) -> El {
     row().key(key.to_owned()).size(CONTROL, CONTROL).center().radius(radius::SM)
         .fill(if on { selected(t, dark) } else { Color::TRANSPARENT })
         .hover(if on { selected(t, dark) } else { t.hover }).press(t.press)

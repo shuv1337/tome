@@ -39,7 +39,8 @@ pub(crate) mod viewer;
 mod tests;
 
 pub(crate) use follow::{
-    follow_active_column, follow_filter_close, follow_filter_pick, note_click_opening,
+    clear_press_opening, dismiss_for_blank_press, follow_active_column, follow_filter_close,
+    follow_filter_pick, follow_reclick, note_click_opening, note_press_opening,
 };
 pub(crate) use layout::draws_divider;
 use load::Loader;
@@ -217,6 +218,8 @@ pub(crate) fn show_archive_tree_for_test(
     tx: &mut Tx,
 ) {
     let (_, _, entry) = app.browser.focused_item().expect("selected archive");
+    // The real sandboxed load of the selected file must not land on the injected tree.
+    app.preview.loader.cancel();
     app.preview.current = Some(entry.clone());
     app.preview.current_depth = Some(0);
     app.preview.enabled = true;
@@ -501,6 +504,7 @@ impl Part for Preview {
         let viewer = app.preview.viewer.poll(clock, &app.look, tx);
         let archive = viewer::tick_archive_if_active(app, tx);
         let pdf = pdf::poll(app, clock, tx);
+        image::poll(app, clock, tx);
         let route = route::poll(app, clock, tx);
         let media = media::poll(app, clock, tx);
         let redated = redate(app, clock, tx);

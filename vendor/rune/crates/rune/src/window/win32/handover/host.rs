@@ -89,7 +89,7 @@ impl Host {
         if retry_at.is_some() { crate::marks::mark("gpu.window.retry"); }
         let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else { *job = GpuJob::Failed; return };
         let slot = Arc::new(Mutex::new(None));
-        let (out, handle, srgb, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.vsync, (w.config.width, w.config.height));
+        let (out, handle, srgb, wide_color, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.vsync, (w.config.width, w.config.height));
         // What the window draws, for the GPU thread's first frame of its own (`warm_frame`): each CPU
         // frame until then replaces it.
         let latest = Arc::new(Mutex::new(warm_instances(&self.app.rt().instances)));
@@ -98,7 +98,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, vsync, features, &instances, defer_software));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, vsync, features, &instances, defer_software));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -154,7 +154,6 @@ impl Host {
         };
         crate::marks::mark("gpu.window.ready");
         let Prepared { gpu, mut renderer, surface, mut config, handover } = prepared;
-        let gpu = Arc::new(gpu);
         if self.terminal_loss.is_terminal() {
             if gpu.is_lost() || gpu.sample_removal() {
                 drop((surface, renderer, gpu));
@@ -163,8 +162,13 @@ impl Host {
             }
             self.terminal_loss.attach_gpu(&gpu);
         }
+        self.meter.configured();
+        if is_wide_color_config(&config) {
+            self.app.rt_mut().set_srgb_blend(false);
+            renderer.set_srgb_blend(false);
+        }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
-            if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut()) {
+            if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut(), Some(&mut self.meter)) {
                 w.alpha = None;
                 drop((surface, renderer, gpu));
                 drop(handover);
@@ -176,13 +180,20 @@ impl Host {
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
+        {
+            let rt = self.app.rt_mut();
+            if !rt.text.atlas.resident_caches.is_empty() {
+                rt.text.atlas.resident_caches.clear();
+                rt.invalidate();
+            }
+        }
         let size = w.window.inner_size();
         let SurfaceMode::Cpu { cpu, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
         match handover {
             Some(handover) => {
                 let vendor = gpu.adapter.get_info().vendor;
                 w.native.video_layers.hold_premultiplied(
-                    vrr_guard(vendor) && config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    hold_premultiplied(self.options.transparent, vendor, config.alpha_mode),
                 );
                 w.native.mode = SurfaceMode::HandingOver { cpu, handover, done: None, readback: None, since: crate::time::now(), nudged: None, tries, paused: false };
             }
@@ -194,7 +205,7 @@ impl Host {
                     free_later(dib);
                 }
                 if w.native.cloak.held() {
-                    w.native.cloak.lift(&w.window);
+                    w.native.cloak.lift(&w.window, self.native_handle.is_concealed());
                     crate::marks::mark("window.shown");
                 }
                 w.presented = None;
@@ -216,12 +227,13 @@ impl Host {
             w.surface_retries.note_software();
         }
         // The window changed size while the GPU was made.
-        if size.width > 0 && size.height > 0 { w.resize_surface(Some(&*gpu), size); }
+        if size.width > 0 && size.height > 0 { w.resize_surface(Some(&*gpu), size, &mut self.meter); }
         // A window that hands over names its effects when the hand-over is committed
         // (`hand_over_if_done`). Named here, the hand-over frame's own prepare would start the
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) { renderer.set_prewarm_effects(self.prewarm_effects); }
+        self.recover_wake.bind(self.life.shown(), &self.terminal_loss, &gpu);
         self.gpu = Some((gpu, renderer));
         w.request_redraw();
     }
@@ -234,7 +246,7 @@ impl Host {
         if !matches!(l.native.mode, SurfaceMode::HandingOver { paused: false, .. }) { return; }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             let Some(surface) = l.surface.as_ref() else { return };
-            let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut());
+            let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), Some(&mut self.meter));
             l.native.slot.reconfigured(ok);
             if !ok {
                 l.surface_ok = false;
@@ -246,7 +258,7 @@ impl Host {
             return;
         }
         if l.surface_ok {
-            let _ = l.resize_surface(Some(&**gpu), inner);
+            let _ = l.resize_surface(Some(&**gpu), inner, &mut self.meter);
             if !l.surface_ok {
                 return;
             }
@@ -266,8 +278,9 @@ impl Host {
             renderer.set_frame_wake(rt.live_wake());
         }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        // The app's compositor draws the same instances the CPU painted (the CPU frame drew none of
-        // its effect slots, or it would have asked for the GPU).
+        // The app's compositor draws the current frame into the uncommitted visual. If this frame
+        // contains effect slots (or another GPU-only feature), `prepare_render` held the previous
+        // CPU frame instead of painting blank slots while waiting for this commit.
         let size = (l.config.width, l.config.height);
         if self.app.has_compositor() {
             let _ = self.app.render_compositor(CompositorFrame {
@@ -284,12 +297,18 @@ impl Host {
         } else {
             let rt = self.app.rt_mut();
             renderer.set_fade_stops(rt.fade_stops());
+            renderer.set_element_shaders(rt.element_shaders());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
         }
+        // Keep `resident_caches` empty while `HandingOver` so a subsequent CPU redraw never sees
+        // GPU-only elisions; normal GPU frames repopulate it once committed to `SurfaceMode::Gpu`.
+        self.app.rt_mut().text.atlas.resident_caches.clear();
         // A copy of the frame, for the drift count once it's the one the window commits to: only
         // when it's asked for (`RUNE_CPU_BOOT_DRIFT`), as the count is a diagnostic.
-        *readback = (crate::render::cpu_boot::drift_wanted() && l.config.usage.contains(wgpu::TextureUsages::COPY_SRC)).then(|| {
+        *readback = (crate::render::cpu_boot::drift_wanted()
+            && l.config.usage.contains(wgpu::TextureUsages::COPY_SRC)
+            && l.config.format.remove_srgb_suffix() == wgpu::TextureFormat::Bgra8Unorm).then(|| {
             let (width, height) = size;
             let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("rune hand-over readback"), size: u64::from(row) * u64::from(height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
@@ -358,19 +377,25 @@ impl Host {
                 crate::platform::win32::unidle_d3d_threads_soon();
                 // A first frame only the GPU could draw showed cloaked: it comes on screen now.
                 if w.native.cloak.held() {
-                    w.native.cloak.lift(&w.window);
+                    w.native.cloak.lift(&w.window, self.native_handle.is_concealed());
                     crate::marks::mark("window.shown");
                 }
                 // What DWM shows is in the window's own surface now, not in the buffer: it goes on a
                 // worker, after counting how many of its pixels the GPU's same frame drew otherwise.
                 // A frame only the GPU draws (Slug's text, a native surface) never showed a CPU
                 // frame: its buffer holds nothing to count against.
-                let shown = should_count_drift(matches!(cpu.shown, Shown::Copied(_)), cpu.degraded);
+                let last_frame = cpu.last_frame;
+                let shown = should_count_drift(matches!(cpu.shown, Shown::Copied(_)), last_frame);
                 if let Some(dib) = cpu.into_dib() {
                     match readback {
                         Some(r) if shown => count_drift(gpu.clone(), r, dib),
                         Some(_) => {
-                            eprintln!("rune: cpu boot drift: none to count, the CPU showed no frame (the first needed the GPU)");
+                            let why = match last_frame {
+                                CpuLastFrame::Held => "the CPU held its previous frame for the GPU",
+                                CpuLastFrame::Degraded => "the last CPU frame painted degraded",
+                                CpuLastFrame::None | CpuLastFrame::Exact => "the CPU showed no frame (the first needed the GPU)",
+                            };
+                            eprintln!("rune: cpu boot drift: none to count, {why}");
                             free_later(dib);
                         }
                         None => free_later(dib),
@@ -415,8 +440,14 @@ impl Host {
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
         w.native.mode = SurfaceMode::Cpu { cpu, job };
         self.frame_presented.reset();
-        self.gpu = None;
+        self.recover_wake.disconnect();
+        let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+            drop(renderer);
+            gpu
+        });
+        crate::window::host::create::evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
+        drop(old_gpu);
         // Its hand-over frame took the atlases' dirty rows into the renderer that just went: the
         // next try's renderer starts empty and gets them all again.
         if handing_over { crate::window::cpu_takes_atlases_back(self.app.rt_mut()); }

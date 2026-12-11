@@ -2,6 +2,56 @@
 use super::*;
 
 impl<S> Cx<S> {
+    /// The key of the window this view is building for: the key passed to
+    /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
+    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
+    /// (matching [`WindowHandle::key`](crate::WindowHandle::key) and
+    /// [`FrameEncoded::window`](crate::FrameEncoded::window)), or the `canvas_id` of a shared
+    /// [`WebIsland`](crate::WebIsland).
+    ///
+    /// Returns `None` for native overlays, staged playground subviews, and standalone headless
+    /// [`Runtime`](crate::Runtime)s unless set with
+    /// [`Runtime::set_window_key`](crate::Runtime::set_window_key). Handlers and window hooks
+    /// (`on_key`, `on_close_request`, `poll`, etc.) read the same key from
+    /// [`Tx::window_key`](crate::Tx::window_key).
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(cx.window_key().unwrap_or("unbound")).w(100.0).h(20.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("panel-2"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("panel-2").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn window_key(&self) -> Option<&str> { self.core.window_key() }
+    /// The window's content size in view points `(width, height)` that this commit lays out into
+    /// (the headless viewport in headless runs, the stage size in an open playground, or the
+    /// browser layout viewport in `App::web_document`, divided by [`Self::zoom`]).
+    ///
+    /// Available on the very first pass, so width-dependent layouts (such as collapsing side
+    /// panes when narrow) render correctly on pass 1 without an `El::on_layout` round trip or
+    /// headless `--settle`. Views and `memo` closures that read this rebuild automatically when
+    /// the window resizes, while views and memos that do not keep fast resize relayout and cache
+    /// reuse.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let (w, _) = cx.window_size();
+    ///     col().child(el().key(if w < 600.0 { "narrow" } else { "wide" }).w(100.0).h(20.0))
+    /// }
+    /// let mut rt = Runtime::new((), view, (800.0, 870.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("wide")));
+    /// rt.set_viewport((400.0, 870.0), 1.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("narrow")));
+    /// ```
+    #[inline(always)]
+    pub fn window_size(&self) -> (f32, f32) { self.core.window_size() }
     /// Points from the window's leading edge to the trailing edge of the macOS traffic lights
     /// drawn over the content, for a top bar's leading inset: 0 when nothing is drawn there (full
     /// screen, a titled window whose content starts below its titlebar, other platforms). On
@@ -157,8 +207,9 @@ impl<S> Cx<S> {
     ///   `NSWindowDidExitFullScreenNotification`, or a failed transition.
     /// - **Windows and Linux**: updates when the window system confirms the borderless
     ///   full-screen state (on create, resize, scale change, or focus).
-    /// - **Web, overlays, adopted macOS panels, and staged playground subviews**: always
-    ///   `false`.
+    /// - **Web**: updates strictly from the browser's `fullscreenchange` event (never
+    ///   optimistically on request).
+    /// - **Overlays, adopted macOS panels, and staged playground subviews**: always `false`.
     /// - **Headless runs**: `false` unless set with [`Runtime::set_full_screen`].
     ///
     /// The view and any `memo` closures rebuild automatically when this changes, including
@@ -177,6 +228,12 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn is_full_screen(&self) -> bool { self.core.is_full_screen() }
+    /// Whether this window currently requests keeping the display awake
+    /// ([`App::keep_awake`](crate::App::keep_awake),
+    /// [`Tx::set_keep_awake`](crate::Tx::set_keep_awake),
+    /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake)).
+    #[inline(always)]
+    pub fn keep_awake(&self) -> bool { self.core.keep_awake() }
     /// The whole-window system backdrop material currently active behind this window or overlay,
     /// as confirmed by the operating system.
     ///
@@ -216,6 +273,35 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn window_backdrop(&self) -> crate::WindowBackdrop { self.core.window_backdrop() }
+    /// Whether a fallback pop-up menu handed to
+    /// [`App::on_popup_menu`](crate::App::on_popup_menu) is currently open and still waiting for
+    /// [`Tx::resolve_popup_menu`](crate::Tx::resolve_popup_menu).
+    ///
+    /// Returns `false` before any menu is delivered, once answered via
+    /// [`Tx::resolve_popup_menu`](crate::Tx::resolve_popup_menu) (including immediately while a
+    /// closing modal waits for commit before executing a pick), or once Rune dismisses it (on
+    /// window blur, anchor element removal, a superseding menu request, or window cancellation).
+    /// For per-request liveness across superseding menus, see
+    /// [`PopupMenuRequest::is_open`](crate::PopupMenuRequest::is_open).
+    ///
+    /// Views and `memo` / `memo::region` scopes that read this rebuild automatically when the
+    /// open state changes; unrelated memos stay cached.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(if cx.popup_menu_fallback_open() { "open" } else { "closed" }).w(100.0).h(20.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.find("closed").is_some());
+    /// ```
+    #[inline]
+    pub fn popup_menu_fallback_open(&self) -> bool {
+        let open = self.core.popup_fallback_open.get();
+        crate::memo::read_popup_open(&self.core.popup_fallback_open, open);
+        open
+    }
     /// Whether the active surface and OS/compositor can currently activate `backdrop`, even while
     /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) is selected.
     ///
@@ -268,10 +354,11 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn renderer_kind(&self) -> crate::RendererKind { self.core.renderer_kind() }
-    /// The colour of the Windows caption buttons' symbols (Electron's `titleBarOverlay`
-    /// `symbolColor`), for a titlebar whose colours follow the app's theme rather than the
-    /// system's light or dark setting: by default black in light mode, white in dark. Their
-    /// hover and press washes are this colour at 10% and 20%; close turns red either way.
+    /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
+    /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
+    /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark
+    /// (falling back to `env.system_dark` under `ColorScheme::System`). Their hover and press
+    /// washes derive from this colour; Windows close turns red either way.
     #[inline(always)]
     pub fn caption_color(&mut self, color: Color) { self.core.caption_color(color); }
     /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of
@@ -287,21 +374,38 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn titlebar_height(&mut self, points: f32) { self.core.titlebar_height(points); }
     /// The titlebar the app draws (`App::titlebar`), in place of the app's while the view keeps
-    /// setting it: its height and, on macOS, where the traffic lights sit
-    /// (`Titlebar::traffic_lights`), for a switch between layouts whose titlebars differ. The
-    /// window moves the traffic lights and resizes the Windows caption buttons to it, and
-    /// [`Self::chrome_insets`] and [`Self::titlebar_inset`] report the new controls from the
-    /// next frame on. A window without `App::titlebar` keeps its native frame.
+    /// setting it: its height, caption controls visibility (`Titlebar::controls`), and, on macOS,
+    /// where the traffic lights sit (`Titlebar::traffic_lights`), for a switch between layouts
+    /// whose titlebars differ. The window moves the traffic lights and resizes the caption buttons
+    /// to it, and [`Self::chrome_insets`] and [`Self::titlebar_inset`] report the new controls
+    /// from the next frame on. A window without `App::titlebar` keeps its native frame. On Linux,
+    /// decorations are chosen when the window is created, so `set_titlebar` does not move an open
+    /// window between native and Rune-drawn frames (`Titlebar::own_frame` is ignored here).
     #[inline(always)]
     pub fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.core.set_titlebar(titlebar); }
-    /// The user's accent colour (System Settings › Appearance on macOS) for this window's
-    /// appearance, [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and
-    /// headless. The view re-runs, memos included, when the user picks another accent.
+    /// The user's accent colour for this window's appearance: System Settings › Appearance on
+    /// macOS, Settings › Personalization › Colors on Windows (`AccentDark1` light, `AccentLight2`
+    /// dark via WinRT `UISettings::GetColorValue`), XDG Settings portal `accent-color` on Linux,
+    /// `android.R.attr.colorAccent` on Android, UIKit `tintColor` on iOS, and
+    /// [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and headless. The
+    /// view re-runs, memos included, when the user picks another accent.
     #[inline(always)]
     pub fn accent(&self) -> Color { self.core.accent() }
     /// The keyboard focus ring colour for this window's appearance: AppKit's
-    /// `keyboardFocusIndicatorColor`, the accent at 50% elsewhere. Elements with no ring of
-    /// their own draw their default focus ring in it.
+    /// `keyboardFocusIndicatorColor` on macOS, and the accent at 50% alpha elsewhere (including
+    /// Windows, Linux, Android, iOS and headless runs). Elements with no ring of their own draw
+    /// their default focus ring in it.
     #[inline(always)]
     pub fn focus_color(&self) -> Color { self.core.focus_color() }
+    /// The standard (non-high-contrast) OS text selection highlight colour for this window's
+    /// appearance: AppKit's `NSColor.selectedTextBackgroundColor` on macOS,
+    /// `GetSysColor(COLOR_HIGHLIGHT)` on Windows, `android.R.attr.textColorHighlight` on Android
+    /// when defined by the theme, and the accent at 30% alpha elsewhere (including Linux, iOS, web,
+    /// and headless runs). The view re-runs, memos included, when it changes.
+    #[inline(always)]
+    pub fn selection_color(&self) -> Color { self.core.selection_color() }
 }
+
+#[cfg(test)]
+#[path = "window_size_tests.rs"]
+mod window_size_tests;

@@ -145,12 +145,20 @@ pub struct ColumnsState {
     pub(super) strip: Rect,
     /// Where the last frame drew the strip's viewport (`[x, y, w, h]` in window points).
     pub(super) strip_drawn: Live<[f32; 4]>,
-    /// A reveal asked for before the strip had a width.
-    pub(super) reveal_after_layout: bool,
+    /// A reveal waiting for layout: before the strip has a width, or from [`Self::reveal_active`].
+    pending_reveal: PendingReveal,
+    /// Reference width for detecting cumulative strip shrinks across layout reports.
+    shrink_ref_w: f32,
+    /// Number of times the strip view has built (used to bound `PendingReveal` across commits).
+    builds: std::cell::Cell<u64>,
     default_width: f32,
     cap: Option<f32>,
     pub(super) drag: DragScroll,
     pub(super) resize: Option<Resize>,
+    /// Extra scrollable space beyond the last column while it preserves a resize's scroll offset.
+    pub(super) resize_pad: f32,
+    /// When an edge was last released, on the host's clock ([`RELEASE_LAYOUT`]).
+    pub(super) resize_released: Option<f64>,
     /// The column whose edge the pointer rests on, past the caption's delay.
     pub(super) edge_hover: Option<usize>,
     pub(super) edge_lit: Option<usize>,
@@ -222,6 +230,28 @@ impl std::fmt::Debug for ColumnsState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PendingReveal {
+    #[default]
+    None,
+    /// Waiting for the strip to get a non-zero width or column.
+    UntilLaidOut,
+    /// Requested by `reveal_active` before `build` committed; `polls_left` bounds idle waits.
+    WaitingCommit { build: u64, polls_left: u8 },
+    /// The commit following `reveal_active` ran; waiting for its layout report on the next turn.
+    AfterCommit,
+}
+
+const PENDING_REVEAL_POLL_CAP: u8 = 6;
+
+#[derive(Clone, Copy)]
+enum RevealMode {
+    /// Reveal a column (plus trailing children when room allows), gliding if animations are on.
+    Glide,
+    /// Immediately keep the active column in view as the strip viewport narrows.
+    FollowShrink,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Narrow {
     Idle,
@@ -233,6 +263,10 @@ enum Narrow {
 pub(super) const REVEAL: Spring = Spring::new(0.22, 0.0);
 
 const RECHECK: f64 = 0.5;
+
+/// For this long after an edge's release, a narrower strip is the host fitting the new widths,
+/// not the user shrinking the strip, so the strip does not scroll the released edge away.
+const RELEASE_LAYOUT: f64 = 0.25;
 
 impl ColumnsState {
     /// No columns yet.
@@ -249,11 +283,15 @@ impl ColumnsState {
             strip_bar: Bar::new(),
             strip: Rect::default(),
             strip_drawn: Live::new([0.0; 4]),
-            reveal_after_layout: false,
+            pending_reveal: PendingReveal::None,
+            shrink_ref_w: 0.0,
+            builds: std::cell::Cell::new(0),
             default_width: width::STANDARD,
             cap: None,
             drag: DragScroll::new(),
             resize: None,
+            resize_pad: 0.0,
+            resize_released: None,
             edge_hover: None,
             edge_lit: None,
             edge_press: None,
@@ -531,7 +569,17 @@ impl ColumnsState {
     /// Reveals the active column in the strip: called when the preview drawer beside it opens, resumes.
     pub fn reveal_active(&mut self, look: &Look, tx: &mut Tx) {
         self.reveal(look, tx);
-        self.reveal_after_layout = true;
+        if self.pending_reveal == PendingReveal::None {
+            self.pending_reveal = PendingReveal::WaitingCommit {
+                build: self.builds.get(),
+                polls_left: PENDING_REVEAL_POLL_CAP,
+            };
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+    }
+
+    pub(super) fn note_build(&self) {
+        self.builds.set(self.builds.get().wrapping_add(1));
     }
 
     fn drop_from(&mut self, len: usize) {
@@ -847,6 +895,37 @@ impl ColumnsState {
         }
     }
 
+    fn resize_pad_needed(&self, look: &Look, offset: f32) -> f32 {
+        let page = self.strip.w;
+        if !offset.is_finite() || offset <= 0.0 || page <= 0.0 {
+            return 0.0;
+        }
+        let total = self.spans(look).last().map_or(0.0, |s| s.1);
+        if offset <= (total - page).max(0.0) {
+            return 0.0;
+        }
+        // Rune clamps the offset to the content's end; trailing space is what keeps it valid.
+        (page + offset - total).max(0.0)
+    }
+
+    /// Pads the strip so `offset` stays valid while a resize narrows the columns.
+    pub(super) fn keep_resize_offset(&mut self, look: &Look, offset: f32) {
+        self.resize_pad = self.resize_pad_needed(look, offset);
+    }
+
+    /// Releases overscroll space a resize no longer needs as the strip scrolls back.
+    pub(super) fn shrink_resize_pad(&mut self, look: &Look) -> bool {
+        if self.resize_pad <= 0.0 || self.resize.is_some() {
+            return false;
+        }
+        let next = self.resize_pad_needed(look, self.strip_offset());
+        if next < self.resize_pad {
+            self.resize_pad = next;
+            return true;
+        }
+        false
+    }
+
     /// Column `depth` at `base` points, not narrowed (an autofit).
     pub(super) fn set_column_width(&mut self, depth: usize, base: f32) {
         if let Some(c) = self.columns.get_mut(depth) {
@@ -877,7 +956,7 @@ impl ColumnsState {
 
     pub(super) fn tick_widths(&mut self, look: &Look, tx: &mut Tx) -> bool {
         let scale = width::scale(look);
-        let mut changed = false;
+        let mut changed = self.shrink_resize_pad(look);
         if self
             .scale
             .is_some_and(|was| (was - scale).abs() > f32::EPSILON)
@@ -898,29 +977,89 @@ impl ColumnsState {
         changed | self.narrow_to_cap(look, tx)
     }
 
+    pub(super) fn on_strip_layout(&mut self, rect: Rect, look: &Look, tx: &mut Tx) {
+        self.strip = rect;
+        let shrank = self.record_strip_shrink(rect.w);
+        let clipped_changed = self.sync_clipped(look);
+        let overflow_changed = self.sync_strip_overflow(look);
+        if self.pending_reveal != PendingReveal::None {
+            self.reveal(look, tx);
+            return;
+        }
+        if shrank && self.can_follow_shrink() && self.follow_shrink(look, tx) {
+            return;
+        }
+        if !clipped_changed && !overflow_changed {
+            tx.live_only();
+        }
+    }
+
+    fn record_strip_shrink(&mut self, width: f32) -> bool {
+        if !width.is_finite() || width <= 0.0 {
+            return false;
+        }
+        if self.shrink_ref_w <= 0.0 || width > self.shrink_ref_w {
+            self.shrink_ref_w = width;
+            return false;
+        }
+        if width <= self.shrink_ref_w - 0.5 {
+            self.shrink_ref_w = width;
+            return true;
+        }
+        false
+    }
+
+    fn can_follow_shrink(&self) -> bool {
+        let released = self
+            .resize_released
+            .is_some_and(|at| self.now - at <= RELEASE_LAYOUT);
+        !self.is_resizing() && !released && !self.strip_bar.is_dragging()
+    }
+
+    fn advance_pending_reveal(&mut self, tx: &mut Tx) {
+        match self.pending_reveal {
+            PendingReveal::WaitingCommit { build, polls_left } => {
+                if self.builds.get() != build {
+                    self.pending_reveal = PendingReveal::AfterCommit;
+                    tx.wake_after(std::time::Duration::ZERO);
+                } else if polls_left == 0 {
+                    self.pending_reveal = PendingReveal::None;
+                } else {
+                    self.pending_reveal = PendingReveal::WaitingCommit {
+                        build,
+                        polls_left: polls_left - 1,
+                    };
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+            }
+            PendingReveal::AfterCommit => self.pending_reveal = PendingReveal::None,
+            PendingReveal::None | PendingReveal::UntilLaidOut => {}
+        }
+    }
+
     pub(super) fn tick_reveal(&mut self, now: f64, look: &Look, tx: &mut Tx) {
         self.now = now;
         self.ticks += 1;
-        let Some(mut r) = self.recheck.take() else {
+        self.advance_pending_reveal(tx);
+        let Some(r) = self.recheck.take() else {
             return;
         };
-        if now - r.since > RECHECK {
-            return;
+        if now - r.since <= RECHECK {
+            self.step_recheck(r, look, tx);
         }
+    }
+
+    fn step_recheck(&mut self, mut r: Recheck, look: &Look, tx: &mut Tx) {
         let pos = self.strip_feed.get();
         let (page, offset) = (pos.drawn[0], pos.offset[0]);
-        let resized = (page - r.page).abs() > 0.5;
-        // The view's glide moves the strip toward its target only, without overshooting.
-        let (moved, ahead) = (offset - r.offset, r.target - r.offset);
-        let foreign = moved.abs() > 0.5 && (ahead.abs() < 0.5 || moved.signum() != ahead.signum());
-        if foreign {
+        if is_foreign_scroll(offset, r) {
             if r.asked.is_some_and(|t| t + 1 >= self.ticks) {
                 tx.stop_scroll(keys::strip(&self.key));
             }
             return;
         }
         r.offset = offset;
-        if resized {
+        if (page - r.page).abs() > 0.5 {
             r.page = page;
             let (target, asked) = self.glide_to_active(look, tx);
             r.target = target;
@@ -938,12 +1077,12 @@ impl ColumnsState {
 
     fn reveal_depth(&mut self, depth: usize, look: &Look, tx: &mut Tx) {
         if self.strip.w <= 0.0 || self.columns.is_empty() {
-            self.reveal_after_layout = true;
+            self.pending_reveal = PendingReveal::UntilLaidOut;
             return;
         }
-        self.reveal_after_layout = false;
+        self.pending_reveal = PendingReveal::None;
         let pos = self.strip_feed.get();
-        let (target, asked) = self.glide_to(depth, look, tx);
+        let (target, asked) = self.scroll_to_column(depth, RevealMode::Glide, look, tx);
         self.recheck = Some(Recheck {
             since: self.now,
             page: pos.drawn[0],
@@ -954,21 +1093,74 @@ impl ColumnsState {
         });
     }
 
-    fn glide_to_active(&mut self, look: &Look, tx: &mut Tx) -> (f32, bool) {
-        self.glide_to(self.active, look, tx)
+    fn follow_shrink(&mut self, look: &Look, tx: &mut Tx) -> bool {
+        if self.columns.is_empty() || self.glide_covers_active(look) {
+            return false;
+        }
+        let (_, scrolled) = self.scroll_to_column(self.active, RevealMode::FollowShrink, look, tx);
+        if scrolled {
+            self.recheck = None;
+        }
+        scrolled
     }
 
-    fn glide_to(&mut self, depth: usize, look: &Look, tx: &mut Tx) -> (f32, bool) {
-        let page = self.strip.w;
-        let spans = self.spans(look);
-        let target_depth = depth.min(spans.len() - 1);
-        let (left, right) = spans[target_depth];
-        let total = spans.last().map_or(0.0, |s| s.1);
-        let span = ColumnSpan {
-            left,
-            right,
-            trailing: total - right,
+    fn glide_covers_active(&self, look: &Look) -> bool {
+        let Some(r) = self.recheck else {
+            return false;
         };
+        if self.now - r.since > RECHECK {
+            return false;
+        }
+        let Some((span, total)) = self.active_span(self.active, RevealMode::FollowShrink, look)
+        else {
+            return false;
+        };
+        let page = self.strip.w;
+        let max = (total - page).max(0.0);
+        (span.reveal_target(r.target, page, 0.0, max) - r.target).abs() < 0.5
+    }
+
+    fn glide_to_active(&mut self, look: &Look, tx: &mut Tx) -> (f32, bool) {
+        self.scroll_to_column(self.active, RevealMode::Glide, look, tx)
+    }
+
+    fn active_span(
+        &self,
+        depth: usize,
+        mode: RevealMode,
+        look: &Look,
+    ) -> Option<(ColumnSpan, f32)> {
+        let spans = self.spans(look);
+        if spans.is_empty() {
+            return None;
+        }
+        let (left, right) = spans[depth.min(spans.len() - 1)];
+        let total = spans.last().map_or(0.0, |s| s.1);
+        let trailing = match mode {
+            RevealMode::Glide => total - right,
+            RevealMode::FollowShrink => 0.0,
+        };
+        Some((
+            ColumnSpan {
+                left,
+                right,
+                trailing,
+            },
+            total,
+        ))
+    }
+
+    fn scroll_to_column(
+        &mut self,
+        depth: usize,
+        mode: RevealMode,
+        look: &Look,
+        tx: &mut Tx,
+    ) -> (f32, bool) {
+        let Some((span, total)) = self.active_span(depth, mode, look) else {
+            return (self.strip_offset(), false);
+        };
+        let page = self.strip.w;
         let current = self.strip_offset();
         let max = (total - page).max(0.0);
         let target = span.reveal_target(current, page, 0.0, max);
@@ -977,7 +1169,7 @@ impl ColumnsState {
         }
         self.suppress_hover();
         let strip = keys::strip(&self.key);
-        if look.animations {
+        if matches!(mode, RevealMode::Glide) && look.animations {
             tx.scroll_to_with(strip, target, 0.0, REVEAL);
         } else {
             tx.scroll_to_instant(strip, target, 0.0);
@@ -1018,7 +1210,7 @@ impl ColumnsState {
         if page < bar.min_length {
             return false;
         }
-        let total = self.spans(look).last().map_or(0.0, |s| s.1);
+        let total = self.spans(look).last().map_or(0.0, |s| s.1) + self.resize_pad;
         if total - page > 0.5 {
             return true;
         }
@@ -1156,6 +1348,12 @@ impl ColumnsState {
     pub(super) fn depth_of(&self, serial: u64) -> Option<usize> {
         self.columns.iter().position(|c| c.serial == serial)
     }
+}
+
+// The view's glide moves the strip toward its target only, without overshooting.
+fn is_foreign_scroll(offset: f32, r: Recheck) -> bool {
+    let (moved, ahead) = (offset - r.offset, r.target - r.offset);
+    moved.abs() > 0.5 && (ahead.abs() < 0.5 || moved.signum() != ahead.signum())
 }
 
 fn place(column: &mut ColumnState, key: &str, source: &dyn EntrySource, index: usize, tx: &mut Tx) {

@@ -107,6 +107,31 @@ fn streaming_presentation_allocates_nothing() {
 }
 
 #[test]
+fn streaming_presentation_with_many_rows_allocates_nothing() {
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
+    fn many_rows(body: &String, _: &mut Cx<String>) -> El {
+        let settled = (0..40).map(|i| col().key(format!("r{i}")).w_full().h(20.0));
+        col().w_full().h(400.0).scroll(ScrollSpec { stick_bottom: true }).child(
+            col().w_full().growth(GrowthSpec::default()).children(settled).child(
+                col().key("tail").w_full().streaming(true).child(text(body.clone()).key("body").wrap().w_full().reveal(0.18))
+            )
+        )
+    }
+    let mut rt = Runtime::new("hello ".repeat(120), many_rows, (400.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.state.truncate(360);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.state.push_str(&"hello ".repeat(60));
+    rt.invalidate();
+    // Exercises the >32-row HashMap lookup path in SnapPhase::match_pinned_reflow once warmed.
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    let before = allocs();
+    for _ in 0..30 { assert!(rt.frame(1.0 / 120.0)); }
+    assert_eq!(allocs() - before, 0, "many-row (>32) streaming presentation allocations across 30 frames");
+}
+
+#[test]
 fn live_publication_and_presentation_allocate_nothing() {
     use rune::{Color, Live, el};
     type State = (Live<f32>, Live<[f32; 2]>, Live<Color>);
@@ -499,4 +524,59 @@ fn image_cache_rgba_into_wakes_runtime_and_downscales_with_mips() {
     let placed = rt.images.place(&pixels, [37.0, 37.0]).unwrap();
     assert!(placed.premultiplied);
     assert_eq!((placed.rect[2], placed.rect[3]), (64, 64));
+}
+
+#[test]
+fn derived_warm_hits_allocate_nothing() {
+    let input = rune::Tracked::new(7u64);
+    let cache = rune::Derived::new();
+    let first = cache.get(|| *input * 2);
+    let before = allocs();
+    for _ in 0..1_000 {
+        let hit = cache.get(|| panic!("warm hit recomputed"));
+        assert!(std::rc::Rc::ptr_eq(&first, &hit));
+    }
+    assert_eq!(allocs() - before, 0, "cache hit outside a recording scope");
+
+    rune::tracked_reads(|| {
+        // Reserve the enclosing recorder's storage with real reads, then count only hits.
+        // Replaying has the same recorder cost as reading Tracked directly.
+        let _ = *input;
+        let before = allocs();
+        let hit = cache.get(|| panic!("warm hit in a parent recorder"));
+        assert!(std::rc::Rc::ptr_eq(&first, &hit));
+        assert_eq!(allocs() - before, 0, "cache hit with an enclosing recorder");
+    });
+}
+
+#[test]
+fn marquee_steady_frames_allocate_nothing() {
+    use rune::{Color, Easing, LoopSpec, el, row};
+    fn marquee_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = LoopSpec::slide(8.0, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR).fps(30.0);
+        el().size(320.0, 48.0).child(
+            el().absolute(32.0, 12.0)
+                .size(200.0, 24.0)
+                .clip_fade(12.0, 0.0, 12.0, 0.0)
+                .child(
+                    row()
+                        .w(360.0)
+                        .h(24.0)
+                        .gap(12.0)
+                        .looping(spec)
+                        .child(el().size(48.0, 16.0).fill(Color::WHITE))
+                        .child(text("Steady marquee").color(Color::WHITE))
+                        .child(el().size(48.0, 16.0).fill(Color::WHITE)),
+                ),
+        )
+    }
+    let mut rt = Runtime::new((), marquee_view, (320.0, 48.0), Env::new(true, 2.0));
+    for _ in 0..8 {
+        assert!(!rt.frame(1.0 / 30.0));
+    }
+    let before = allocs();
+    for _ in 0..30 {
+        assert!(!rt.frame(1.0 / 30.0));
+    }
+    assert_eq!(allocs() - before, 0, "steady marquee presentation frames must allocate nothing");
 }

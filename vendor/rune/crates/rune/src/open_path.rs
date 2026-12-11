@@ -192,6 +192,7 @@ impl crate::runtime::HostState {
 impl crate::runtime::RuntimeCore {
     #[inline]
     pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
+        if crate::compose::offscreen_dialogs_suppressed() { return; }
         self.host.open_paths(requests);
     }
 }
@@ -618,7 +619,7 @@ async fn open_uri_portal(
     .await
     {
         // Status 0 = opened, 1 = user cancelled app chooser, 2 = ended otherwise.
-        Ok((0 | 1 | 2, _)) => PortalStep::Done,
+        Ok((0..=2, _)) => PortalStep::Done,
         Ok((status, _)) => PortalStep::Failed(format!("OpenURI portal response {status}")),
         Err(RequestError::Unavailable) => PortalStep::Fallback,
         Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => PortalStep::Fallback,

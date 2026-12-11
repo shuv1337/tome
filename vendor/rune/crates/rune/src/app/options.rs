@@ -97,6 +97,39 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Registers a per-script fallback font family (or comma-separated CSS family list) for ISO
+    /// 15924 `script` (such as `*b"Hebr"`, `*b"Arab"`, `*b"Deva"`, `*b"Hani"`, `*b"Grek"`, or
+    /// `*b"Zmth"`).
+    ///
+    /// Registered script fallback families are tried **after** a run's own families and **before**
+    /// monospace-script, symbol, math, and OS system fallbacks, so Latin/body text stays on the
+    /// primary font. Repeated calls for the same script append deduplicated families in order.
+    pub fn script_fallback(mut self, script: impl Into<crate::ScriptTag>, family: impl AsRef<str>) -> Self {
+        let key = script.into().as_bytes();
+        let names = crate::text::parse_script_families(family.as_ref());
+        if !names.is_empty() {
+            let slot = self.runtime.script_fallbacks.entry(key).or_default();
+            for name in names {
+                if !slot.contains(&name) {
+                    slot.push(name);
+                }
+            }
+        }
+        self
+    }
+
+    /// Registers multiple `(script, family)` fallback entries (see [`Self::script_fallback`]).
+    pub fn script_fallbacks<T, F>(mut self, entries: impl IntoIterator<Item = (T, F)>) -> Self
+    where
+        T: Into<crate::ScriptTag>,
+        F: AsRef<str>,
+    {
+        for (script, family) in entries {
+            self = self.script_fallback(script, family);
+        }
+        self
+    }
+
     /// Configure this window's frame. Overlays retain their own native behaviour.
     pub fn chrome(mut self, chrome: crate::Chrome) -> Self {
         self.chrome = chrome;
@@ -137,10 +170,14 @@ impl<S: 'static> App<S> {
     /// clear at runtime with [`Tx::set_window_aspect_ratio`](crate::Tx::set_window_aspect_ratio)
     /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio).
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`). Ignored on Wayland (which exposes no
-    /// toplevel aspect-ratio protocol), iOS, Android, and the web. Non-positive or non-finite
-    /// values clear the constraint.
+    /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
+    /// (`WM_SIZING` content-area adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`); Wayland
+    /// exposes no toplevel aspect-ratio protocol for user drags. Programmatic resizes
+    /// ([`Tx::resize_window`](crate::Tx::resize_window),
+    /// [`WindowHandle::resize`](crate::WindowHandle::resize)) that overflow the screen's usable
+    /// area (or `max_size`) also scale their content area down proportionally at this ratio
+    /// without shrinking below `min_size`. Ignored on iOS, Android, and the web. Non-positive
+    /// or non-finite values clear the constraint.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
@@ -211,7 +248,10 @@ impl<S: 'static> App<S> {
 
     /// Send modifier keys pressed and released on their own (`Key::Modifier`, with the side)
     /// to `on_key` and the focused input's key handler, for hold-to-talk on Fn or Right Option,
-    /// or a Shift tap. Off by default, since handlers written without it may act on any key.
+    /// or a Shift or Alt tap. [`Tx::key_inferred`](crate::Tx::key_inferred) marks releases
+    /// inferred from a modifier-state change or focus loss rather than a physical key-up, so
+    /// tap handlers can ignore them. Off by default, since handlers written without it may act
+    /// on any key.
     pub fn modifier_keys(mut self) -> Self {
         self.runtime.modifier_keys = true;
         self
@@ -289,6 +329,8 @@ impl<S: 'static> App<S> {
         self.window_options = options.options; self.placement.override_from_options(&self.window_options);
         self.macos_window = options.native;
         self.windows_window = options.windows;
+        if let Some(edges) = options.resize_edges { self.resize_edges = edges; }
+        self.transient.merge_from(options.transient);
         self
     }
 
@@ -330,6 +372,32 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn exclude_from_capture(mut self, exclude: bool) -> Self {
         self.exclude_from_capture = Some(exclude);
+        self
+    }
+
+    /// Requests that the platform keep the display awake while this window is shown (default
+    /// `false`). Toggle at runtime with [`Tx::set_keep_awake`](crate::Tx::set_keep_awake) or
+    /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake).
+    ///
+    /// Held while the window is shown and released cleanly on disable, hide, close, or drop:
+    /// macOS uses `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep)`,
+    /// Windows uses refcounted `SetThreadExecutionState`, Linux Wayland binds
+    /// `zwp_idle_inhibit_manager_v1` on the window's `wl_surface`, Linux X11 uses D-Bus
+    /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
+    /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
+    ///
+    /// To inhibit **system** sleep without keeping the display lit—or while windows are hidden,
+    /// minimized, or closed—use [`KeepAwakeGuard::system`](crate::KeepAwakeGuard::system).
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+    ///     .keep_awake(true)
+    ///     .run();
+    /// ```
+    pub fn keep_awake(mut self, keep_awake: bool) -> Self {
+        self.keep_awake = keep_awake;
         self
     }
 
@@ -413,7 +481,8 @@ impl<S: 'static> App<S> {
     /// on Windows and whenever a GPU surface can be made on Linux; on Linux under `Auto` or `Only`
     /// (with automatic adapter selection), a visible transparent window whose pre-swapchain GPU
     /// startup fails falls back to `CpuPainter` with alpha buffers (or 24-bit opaque if X11 gives
-    /// no 32-bit visual). Ignored on macOS, iOS, headless runs, and inline/document web pages.
+    /// no 32-bit visual). On macOS, opens on `CpuPainter` when no Metal device exists or under
+    /// `CpuFirst::Only`. Ignored on iOS, headless runs, and inline/document web pages.
     ///
     /// `RUNE_CPU_FIRST` (or `globalThis.RUNE_CPU_FIRST` on web) overrides this setting without a
     /// rebuild (`0`/`off`, `only`, `auto`), matching `RUNE_GPU_BACKEND`.
@@ -505,6 +574,86 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Customizes the `wgpu::Limits` requested for GPU devices created from here on, process-wide
+    /// (see [`crate::set_gpu_limits`]).
+    ///
+    /// `modify(adapter, limits)` starts from Rune's baseline limits; results are clamped to
+    /// `[runes_own, adapter]` with feature-gated limits guarded by `required_features`. Restarts
+    /// or discards any prewarmed or parked device so windows and overlays get the new limits.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("CAD", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_limits(|adapter, limits| {
+    ///         limits.max_texture_array_layers = adapter.max_texture_array_layers;
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn gpu_limits(
+        self,
+        modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static,
+    ) -> Self {
+        crate::render::set_gpu_limits(modify);
+        self
+    }
+
+    /// Sets the preferred GPU power class (`wgpu::PowerPreference`) for adapters chosen from now
+    /// on, process-wide (see [`crate::set_gpu_power_preference`]).
+    ///
+    /// Without a call (or with [`wgpu::PowerPreference::None`]), Rune keeps its default automatic
+    /// selection (compositor device, primary display GPU, then `LowPower` on native; browser
+    /// default on the web). Passing [`wgpu::PowerPreference::HighPerformance`] or
+    /// [`wgpu::PowerPreference::LowPower`] applies right after `WGPU_ADAPTER_NAME` and
+    /// `WGPU_POWER_PREF` so users can still override it, and restarts or discards any prewarmed or
+    /// parked device built under a different preference.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el, wgpu};
+    ///
+    /// App::new(AppSpec::new("CAD", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_power_preference(wgpu::PowerPreference::HighPerformance)
+    ///     .run();
+    /// ```
+    pub fn gpu_power_preference(self, preference: wgpu::PowerPreference) -> Self {
+        crate::render::set_gpu_power_preference(preference);
+        self
+    }
+
+    /// Opts in (or out) of wgpu experimental features (`EXPERIMENTAL_*`) for devices created from
+    /// here on, process-wide (see [`crate::set_gpu_experimental_features`]). Defaults to disabled,
+    /// stripping [`wgpu::Features::all_experimental_mask`] so `request_device` never fails; enable
+    /// with `unsafe { wgpu::ExperimentalFeatures::enabled() }` (accepting wgpu's safety contract).
+    /// ```no_run
+    /// use rune::{App, AppSpec, el, wgpu};
+    /// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
+    /// App::new(AppSpec::new("Ray", (640.0, 480.0), || (), |_, _| el())).gpu_experimental_features(unsafe { wgpu::ExperimentalFeatures::enabled() }).run();
+    /// ```
+    pub fn gpu_experimental_features(self, features: wgpu::ExperimentalFeatures) -> Self {
+        crate::render::set_gpu_experimental_features(features);
+        self
+    }
+
+    /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
+    /// (default `2`).
+    ///
+    /// Applies process-wide from here on, including to idle workers already waiting in the pool.
+    /// Passing `0` lets every worker retire ten seconds after its last task (running
+    /// [`crate::task::on_idle`] on its way out whenever it ran work since its last tidy); the next
+    /// [`crate::task::spawn`] starts a worker on demand. Ignored on the web.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Launcher", (640.0, 480.0), || (), |_, _| el()))
+    ///     .task_pool_keep_threads(0)
+    ///     .run();
+    /// ```
+    pub fn task_pool_keep_threads(self, keep: usize) -> Self {
+        crate::task::set_keep_threads(keep);
+        self
+    }
+
     /// macOS: run as an accessory (menu-bar) app: no Dock icon, no default menu bar, and
     /// launching doesn't activate the app or take focus. The app installs its own menu if it
     /// wants one (`standard_menus` gives it Close, Minimize and Edit), and may change the
@@ -519,74 +668,20 @@ impl<S: 'static> App<S> {
     /// Redo ⇧⌘Z, Cut, Copy, Paste, Select All) and Window › Minimize ⌘M and Close ⌘W, each
     /// sent to the first responder. AppKit windows in the process (an open panel, an updater)
     /// get their editing and close keys back. In a Rune window every one of these keys still
-    /// reaches text fields, `on_key` and shortcuts first, once, exactly as without the menu;
-    /// a ⌘W or ⌘M nothing takes then closes or minimizes a window that has that title-bar
-    /// button, as a click on it would (`on_close` and `keep_running` apply). No Quit item.
+    /// reaches focused [`El::on_physical_input`](crate::El::on_physical_input) handlers, text
+    /// fields, `on_key` and shortcuts first, once, exactly as without the menu; a ⌘W or ⌘M
+    /// nothing takes then closes or minimizes a window that has that title-bar button, as a
+    /// click on it would (`on_close` and `keep_running` apply). Elements that consume raw keys in
+    /// `on_physical_input` (VM consoles, terminals, remote desktops) can check
+    /// [`Tx::key_fallback`](crate::Tx::key_fallback) and return `false` when `Some(_)` so
+    /// handed-over Close/Minimize keys (including menu clicks and System Settings remaps) still
+    /// reach the window. No Quit item.
     /// Existing menus and custom `MenuItem`s are kept; items go into menus of the same title.
     /// Installed once per process when the first window of an app with it starts. A regular
     /// (non-accessory) app whose menu bar is still winit's default gets these items without
     /// asking. No effect on other platforms.
     pub fn standard_menus(mut self) -> Self {
         self.standard_menus = true;
-        self
-    }
-
-    /// Cap frame pacing (Hz) for motion no recent user input is steering (`0.0`, default =
-    /// uncapped at the display's refresh rate; positive finite values clamp to at least `1.0` Hz,
-    /// and zero, negative, or non-finite values clear the cap back to uncapped).
-    ///
-    /// **What counts as steered.** Any live key, pointer, mouse-wheel, touch, trackpad gesture,
-    /// or file drag-and-drop event that reaches the window lifts the cap immediately on the very
-    /// next display refresh. Motion stays steered at the display's full rate for 600 ms after the
-    /// last input, and up to 2 s after that input while an unbroken run of presented frames
-    /// started within 100 ms of the input and keeps presenting with gaps of at most 100 ms.
-    /// Continuous pointer drags, wheel or trackpad scrolls, typing, and springs following a finger
-    /// keep refreshing the input timestamp and never cap. Motion that starts after a pause (such
-    /// as a streaming reply beginning after a wait) or continues past 2 s with no new input paces
-    /// at `fps`, and when motion ends the link coasts for ~150 ms and stops with zero idle draws.
-    ///
-    /// **Interaction with other caps.** When multiple caps apply, the lower rate (longer frame
-    /// period) wins: Low Power Mode (60 Hz on built-in ProMotion panels) always bounds both
-    /// steered and ambient frames, and combining this with `App::reveal_fps` lets reveal-only
-    /// tails wake on their timer at `reveal_fps` while any concurrent unsteered animation (such as
-    /// timeline growth or scroll following a stream) paces at `ambient_fps`.
-    ///
-    /// Enforced on macOS `DisplayLink` windows today; Windows, Linux, web, overlays, and
-    /// headless runs ignore it (matching [`FrameEncoded::presents_at`](crate::FrameEncoded::presents_at)).
-    ///
-    /// ```no_run
-    /// use rune::{App, AppSpec, text};
-    ///
-    /// let spec = AppSpec::new("Chat", (720.0, 540.0), String::new, |s, _| text(s.as_str()).wrap());
-    /// App::new(spec)
-    ///     .ambient_fps(60.0)
-    ///     .run();
-    /// ```
-    pub fn ambient_fps(mut self, fps: f32) -> Self {
-        self.ambient_period = ambient_period_from_fps(fps);
-        self
-    }
-
-    /// Cap frame pacing (Hz) for unsteered motion while the window is visible but unfocused
-    /// (`0.0`, default = no extra unfocused cap beyond [`Self::ambient_fps`], macOS Low Power
-    /// Mode, and macOS thermal pressure; positive finite values clamp to `>= 1.0` Hz, and
-    /// zero, negative, or non-finite values clear the cap).
-    ///
-    /// Keeps streaming updates live on secondary displays without pausing them (occluded and
-    /// minimized windows still stop their display link completely). Losing focus drops any
-    /// prior steered window immediately so this cap applies on the next tick; live input over
-    /// the unfocused window (such as trackpad scrolling) lifts the cap immediately. Composes
-    /// monotonically with `ambient_fps`, Low Power Mode, and thermal pressure (lowest rate
-    /// wins). Enforced on macOS `DisplayLink` windows today.
-    ///
-    /// ```no_run
-    /// use rune::{App, AppSpec, text};
-    ///
-    /// let spec = AppSpec::new("Chat", (720.0, 540.0), String::new, |s, _| text(s.as_str()).wrap());
-    /// App::new(spec).ambient_fps(60.0).unfocused_fps(30.0).run();
-    /// ```
-    pub fn unfocused_fps(mut self, fps: f32) -> Self {
-        self.unfocused_period = ambient_period_from_fps(fps);
         self
     }
 
@@ -640,6 +735,19 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
+    /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
+    /// a [`Compositor`](crate::Compositor) without CPU copies.
+    ///
+    /// Skips CPU-first startup and prewarmed-device takeover for this window. When opening a
+    /// native or web surface, Rune verifies `adapter.is_surface_supported(&surface)` and returns a
+    /// clear startup error if the provided adapter cannot present to that surface. Also applies to
+    /// headless runs (`--snap`, `--tree`, `--script`, `--desktop`).
+    pub fn with_gpu(mut self, gpu: crate::render::Gpu) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
     /// Draw every frame of the app's window (and headless renders) through `compositor`
     /// instead of Rune's default pass (see `compose`).
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {
@@ -669,6 +777,26 @@ impl<S: 'static> App<S> {
         }
         self.playground = Some(playground);
         self.attach_playground = Some(crate::playground::attach::<S>);
+        self
+    }
+
+    /// Controls whether [`crate::single_instance`] claims the app's id on the Linux session D-Bus
+    /// and serves `org.freedesktop.Application` (default `true`).
+    ///
+    /// Set this to `false` when the app registers its own session-bus name or additional D-Bus
+    /// interfaces (such as `org.freedesktop.FileManager1` or `org.gtk.Application`) so Rune does
+    /// not claim the bus name first. Socket-based single-instance locking and argument handoff
+    /// ([`App::on_open_args`], [`App::on_open_url`], [`App::on_open_files`], [`App::on_reopen`])
+    /// remain active either way. No-op outside Linux with the `dbus` feature enabled.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Files", (720.0, 480.0), || (), |_, _| el());
+    /// let _app = App::new(spec).single_instance_dbus(false);
+    /// ```
+    pub fn single_instance_dbus(mut self, enabled: bool) -> Self {
+        self.single_instance_dbus = enabled;
         self
     }
 }

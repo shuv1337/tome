@@ -432,6 +432,8 @@ impl App {
         let mut app = Self::over_browser(PARTS, settings, (browser, title));
         let _ = ui;
         crate::chooser::mount_request(&mut app, request, source, (destination_host, completion));
+        // Choosers never run `start`, which queues this for browser windows.
+        app.queue_saved_font();
         app
     }
 
@@ -489,21 +491,26 @@ impl App {
         self.browser.navigate(location);
     }
 
-    pub(crate) fn start(&mut self, initial: launch::Initial) {
-        // Rune starts in the bundled families; the saved font needs a transaction.
+    /// Rune shares the last chosen families across windows on this thread. Apply
+    /// even the default when opening a window: the initial `Look` sees no change.
+    pub(crate) fn queue_saved_font(&self) {
         self.window.events.later().then(|app, tx| {
-            let Some(font) = &app.look.font else {
-                return false;
-            };
-            tx.set_font_families(font.ui.clone(), font.mono.clone());
+            crate::theme::apply_font_tx(&app.look, tx);
             true
         });
+    }
+
+    pub(crate) fn start(&mut self, initial: launch::Initial) {
+        self.queue_saved_font();
         match initial {
             launch::Initial::Explicit(location) => self.open(location),
             launch::Initial::Plain(restored) => tabs::session::queue_plain_start(self, restored),
             launch::Initial::Present => tabs::session::queue_present_start(self),
             launch::Initial::Argument(location) => {
                 crate::application::open_argument(self, location)
+            }
+            launch::Initial::Unavailable(target) => {
+                crate::application::open_unavailable(self, target)
             }
             launch::Initial::Reveal(request) => crate::application::open_reveal(self, request),
             launch::Initial::Unlock(target) => {
@@ -512,6 +519,7 @@ impl App {
             }
         }
         crate::settings_dialog::schedule_startup_update_check(self);
+        crate::theme::schedule_legacy_stylesheet_notice(self);
     }
 
     pub(crate) fn retitle(&mut self, tx: &mut Tx) -> bool {

@@ -32,12 +32,12 @@ pub use set::PrewarmEffects;
 
 use super::{Renderer, backdrop_blur, breaker};
 #[cfg(not(target_arch = "wasm32"))]
-use super::{Blend, dxbc, layer_blur, layers};
+use super::{Blend, dxbc, layer_blur};
 
 /// Warmed pipelines for isolated layers (`breaker::Feature::Isolation`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct WarmedIsolation {
-    /// Uber pipeline targeting `layers::FORMAT` (`Rgba16Float`).
+    /// Uber pipeline targeting `Renderer::layer_format()`.
     pub(super) target: wgpu::RenderPipeline,
     /// Layer composite pipelines using the `"vs"` vertex entry; empty when `vertex_entry == "vs"`
     /// because the renderer clones its main / `extra` pipelines instead of compiling duplicates.
@@ -223,7 +223,9 @@ struct WarmJob {
     layout: wgpu::PipelineLayout,
     bind_layout: wgpu::BindGroupLayout,
     shader: dxbc::Shaders,
+    uber_key: super::pipelines::cache::UberKey,
     format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
     vertex_entry: &'static str,
     /// The named effects still unbuilt when the worker starts.
     plan: PrewarmEffects,
@@ -496,31 +498,56 @@ fn build_isolation(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &dxbc::Shaders,
+    uber_key: super::pipelines::cache::UberKey,
     format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
     vertex_entry: &'static str,
     #[cfg(test)] refuse: Option<breaker::Feature>,
 ) -> Result<WarmedIsolation, String> {
+    use super::pipelines::cache;
     #[cfg(test)]
-    let target_format = if refuse == Some(breaker::Feature::Isolation) {
-        wgpu::TextureFormat::Rgba8Snorm
-    } else {
-        layers::FORMAT
-    };
+    let refused = refuse == Some(breaker::Feature::Isolation);
     #[cfg(not(test))]
-    let target_format = layers::FORMAT;
-    checked_build(device, || {
-        let target = Renderer::pipeline(device, layout, shader, target_format, vertex_entry, Blend::SourceOver);
+    let refused = false;
+    let target_format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_format };
+    let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
+    let target_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry, blend: Blend::SourceOver };
+    let built = checked_build(device, || {
+        let target = device_cache
+            .as_ref()
+            .and_then(|c| c.get_uber_pipeline(target_key))
+            .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, target_format, vertex_entry, Blend::SourceOver));
         let composites = if vertex_entry == "vs" {
             Vec::new()
         } else {
-            let mut list = vec![(format, Renderer::pipeline(device, layout, shader, format, "vs", Blend::SourceOver))];
-            if format != layers::FORMAT {
-                list.push((layers::FORMAT, Renderer::pipeline(device, layout, shader, target_format, "vs", Blend::SourceOver)));
+            let main_key = cache::UberPipelineKey { uber: uber_key, format, vertex_entry: "vs", blend: Blend::SourceOver };
+            let main_comp = device_cache
+                .as_ref()
+                .and_then(|c| c.get_uber_pipeline(main_key))
+                .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, format, "vs", Blend::SourceOver));
+            let mut list = vec![(format, main_comp)];
+            if format != layer_format {
+                let layer_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry: "vs", blend: Blend::SourceOver };
+                let layer_comp = device_cache
+                    .as_ref()
+                    .and_then(|c| c.get_uber_pipeline(layer_key))
+                    .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, target_format, "vs", Blend::SourceOver));
+                list.push((layer_format, layer_comp));
             }
             list
         };
         WarmedIsolation { target, composites }
-    })
+    })?;
+    if let Some(c) = &device_cache {
+        c.put_uber_pipeline(target_key, built.target.clone());
+        for (fmt, pipe) in &built.composites {
+            c.put_uber_pipeline(
+                cache::UberPipelineKey { uber: uber_key, format: *fmt, vertex_entry: "vs", blend: Blend::SourceOver },
+                pipe.clone(),
+            );
+        }
+    }
+    Ok(built)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -528,59 +555,85 @@ fn build_plus_lighter(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &dxbc::Shaders,
+    uber_key: super::pipelines::cache::UberKey,
+    layer_format: wgpu::TextureFormat,
     vertex_entry: &'static str,
     #[cfg(test)] refuse: Option<breaker::Feature>,
 ) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String> {
+    use super::pipelines::cache;
     #[cfg(test)]
-    let target_format = if refuse == Some(breaker::Feature::PlusLighter) {
-        wgpu::TextureFormat::Rgba8Snorm
-    } else {
-        layers::FORMAT
-    };
+    let refused = refuse == Some(breaker::Feature::PlusLighter);
     #[cfg(not(test))]
-    let target_format = layers::FORMAT;
-    checked_build(device, || {
-        let primary = Renderer::pipeline(device, layout, shader, target_format, vertex_entry, Blend::PlusLighter);
+    let refused = false;
+    let target_format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_format };
+    let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
+    let primary_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry, blend: Blend::PlusLighter };
+    let comp_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry: "vs", blend: Blend::PlusLighter };
+    let (primary, composite) = checked_build(device, || {
+        let primary = device_cache
+            .as_ref()
+            .and_then(|c| c.get_uber_pipeline(primary_key))
+            .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, target_format, vertex_entry, Blend::PlusLighter));
         let composite = if vertex_entry == "vs" {
             primary.clone()
         } else {
-            Renderer::pipeline(device, layout, shader, target_format, "vs", Blend::PlusLighter)
+            device_cache
+                .as_ref()
+                .and_then(|c| c.get_uber_pipeline(comp_key))
+                .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, target_format, "vs", Blend::PlusLighter))
         };
         (primary, composite)
-    })
+    })?;
+    if let Some(c) = &device_cache {
+        c.put_uber_pipeline(primary_key, primary.clone());
+        if vertex_entry != "vs" {
+            c.put_uber_pipeline(comp_key, composite.clone());
+        }
+    }
+    Ok((primary, composite))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn build_layer_blur(
     device: &wgpu::Device,
+    layer_format: wgpu::TextureFormat,
     #[cfg(test)] refuse: Option<breaker::Feature>,
 ) -> Result<layer_blur::Pipeline, String> {
+    use super::pipelines::cache;
     #[cfg(test)]
-    let target_format = if refuse == Some(breaker::Feature::LayerBlur) {
-        wgpu::TextureFormat::Rgba8Snorm
-    } else {
-        layers::FORMAT
-    };
+    let refused = refuse == Some(breaker::Feature::LayerBlur);
     #[cfg(not(test))]
-    let target_format = layers::FORMAT;
-    checked_build(device, || layer_blur::Pipeline::new(device, target_format))
+    let refused = false;
+    let target_format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_format };
+    let precompiled = cache::pass_precompiled();
+    let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
+    if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_layer_blur(target_format, precompiled)) {
+        return Ok(cached);
+    }
+    let built = checked_build(device, || layer_blur::Pipeline::new_uncached(device, target_format))?;
+    if let Some(c) = &device_cache {
+        c.put_layer_blur(target_format, precompiled, built.clone());
+    }
+    Ok(built)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn build_backdrop_blur(
     device: &wgpu::Device,
     bind_layout: &wgpu::BindGroupLayout,
+    uber_key: super::pipelines::cache::UberKey,
     format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<backdrop_blur::WarmedBackdropBlur> {
     // A cancelled worker stops between the build's steps, so that a renderer that drops waits
     // for one of them at most; what it built so far is dropped with it.
     checked_build(device, || {
-        let mut blur = backdrop_blur::WarmedBackdropBlur::new(device, bind_layout);
+        let mut blur = backdrop_blur::WarmedBackdropBlur::new(device, bind_layout, uber_key, layer_format);
         if cancelled() { return None; }
         blur.ensure_composite(device, format);
-        if format != layers::FORMAT && !cancelled() {
-            blur.ensure_composite(device, layers::FORMAT);
+        if format != layer_format && !cancelled() {
+            blur.ensure_composite(device, layer_format);
         }
         Some(blur)
     })
@@ -595,7 +648,9 @@ fn run_worker(job: WarmJob) {
         layout,
         bind_layout,
         shader,
+        uber_key,
         format,
+        layer_format,
         vertex_entry,
         plan,
         cancel,
@@ -638,21 +693,21 @@ fn run_worker(job: WarmJob) {
         };
         if effect == PrewarmEffects::ISOLATION {
             part.isolation = Some(build_isolation(
-                &device, &layout, &shader, format, vertex_entry,
+                &device, &layout, &shader, uber_key, format, layer_format, vertex_entry,
                 #[cfg(test)] refuse,
             ));
         } else if effect == PrewarmEffects::PLUS_LIGHTER {
             part.plus_lighter = Some(build_plus_lighter(
-                &device, &layout, &shader, vertex_entry,
+                &device, &layout, &shader, uber_key, layer_format, vertex_entry,
                 #[cfg(test)] refuse,
             ));
         } else if effect == PrewarmEffects::LAYER_BLUR {
             part.layer_blur = Some(build_layer_blur(
-                &device,
+                &device, layer_format,
                 #[cfg(test)] refuse,
             ));
         } else {
-            part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, format, &cancelled);
+            part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
         }
         // Handed over at once: a frame that waits for this effect waits no longer than its build.
         if cancelled() || sender.send(part).is_err() { break; }
@@ -699,7 +754,9 @@ impl Renderer {
             layout: self.layout.clone(),
             bind_layout: self.bind_layout.clone(),
             shader: self.shader.clone(),
+            uber_key: self.uber_key,
             format: self.format,
+            layer_format: self.layer_format(),
             vertex_entry: self.vertex_entry,
             plan,
             cancel: cancel.clone(),
@@ -793,10 +850,11 @@ impl Renderer {
         let verdict = match feature {
             breaker::Feature::Isolation => {
                 let result = warmed.isolation.take()?;
+                let layer_fmt = self.layer_format();
                 match result {
                     Ok(iso) => {
-                        if !self.extra.iter().any(|(f, _)| *f == layers::FORMAT) {
-                            self.extra.push((layers::FORMAT, iso.target));
+                        if layer_fmt != self.format && !self.extra.iter().any(|(f, _)| *f == layer_fmt) {
+                            self.extra.push((layer_fmt, iso.target));
                         }
                         for (fmt, pipe) in iso.composites {
                             if !self.layers.pipelines.iter().any(|(f, _)| *f == fmt) {

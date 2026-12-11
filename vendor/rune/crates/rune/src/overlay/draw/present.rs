@@ -15,13 +15,99 @@ impl OverlayFrame<'_> {
         ) else {
             return false;
         };
-        let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut());
-        live.damage.reset();
+        let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut(), Some(&mut self.core.meter));
+        live.reset_damage();
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);
         #[cfg(target_os = "macos")]
         if ok { let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured); }
         ok
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn frame_needs_copy_src(&self) -> bool {
+        let Some(live) = self.core.surface.live() else { return false };
+        let rt = self.app.rt();
+        crate::window::frame_needs_drawable_copy_src(
+            &rt.instances,
+            (live.config.width, live.config.height),
+            self.app.has_compositor(),
+            rt.has_pending_frame_captures(),
+            live.alpha.is_some(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_copy_src_before_acquire(&mut self) -> bool {
+        let Some(gpu) = self.core.gpu.as_ref() else { return true };
+        let rt = self.app.rt();
+        let has_compositor = self.app.has_compositor();
+        let Some((live, copy_src)) = self.core.surface.live_and_copy_src_mut() else { return true };
+        let size = (live.config.width, live.config.height);
+        let has_alpha = live.alpha.is_some();
+        match crate::window::sync_metal_copy_src_before_acquire(
+            &live.surface,
+            gpu,
+            &mut live.config,
+            copy_src,
+            || crate::window::frame_needs_drawable_copy_src(&rt.instances, size, has_compositor, rt.has_pending_frame_captures(), has_alpha),
+            Some(&mut self.core.meter),
+        ) {
+            Ok(true) => {
+                live.reset_damage();
+                let effects = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+                debug_assert!(effects.is_empty());
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                eprintln!("rune: could not reconfigure an overlay Metal surface for COPY_SRC: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn needs_copy_src_upgrade(&self) -> bool {
+        self.core.gpu.as_ref().is_some_and(|gpu| gpu.backend() == wgpu::Backend::Metal)
+            && self.core.surface.copy_src().is_some_and(crate::window::MetalCopySrc::needs_post_step_check)
+            && self.frame_needs_copy_src()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn upgrade_copy_src(&mut self) -> bool {
+        let (Some((live, copy_src)), Some(gpu)) = (self.core.surface.live_and_copy_src_mut(), self.core.gpu.as_ref()) else {
+            return false;
+        };
+        match crate::window::upgrade_metal_copy_src(&live.surface, gpu, &mut live.config, copy_src, Some(&mut self.core.meter)) {
+            Ok(true) => {
+                live.reset_damage();
+                let effects = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+                debug_assert!(effects.is_empty());
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                eprintln!("rune: could not upgrade an overlay Metal surface for COPY_SRC: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn record_copy_src_usage(&mut self) {
+        self.used_copy_src = self.core.surface.copy_src().is_some_and(crate::window::MetalCopySrc::tracks_presented)
+            && self.frame_needs_copy_src();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn settle_copy_src(&mut self) {
+        let used = self.used_copy_src;
+        if let Some((_, copy_src)) = self.core.surface.live_and_copy_src_mut()
+            && (used || !self.prewarm)
+        {
+            copy_src.note_presented(used);
+        }
     }
 }
 
@@ -88,23 +174,55 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             }
             return Gate::Skip;
         }
-        for input in changes.input { overlay.core.surface_input(overlay.app, input); }
+        if !changes.frame_done.is_empty() {
+            overlay.core.on_layer_frames_done(overlay.app, &changes.frame_done);
+            if overlay.core.surface.live().is_none() || !overlay.core.presence.drawing() {
+                return Gate::Skip;
+            }
+        }
+        for input in changes.input {
+            if overlay.core.surface.live().is_none() { break; }
+            overlay.core.surface_input(overlay.app, input);
+        }
+        if overlay.core.surface.live().is_none() { return Gate::Skip; }
+        overlay.core.sync_layer_secure_focus(overlay.app.rt());
         if let Some((w, h)) = changes.size {
-            for effect in overlay.core.wayland_resize.step(super::sizing::WaylandResizeEvent::Configured((w, h))) {
-                let super::sizing::WaylandResizeEffect::ApplyConfigured((cw, ch)) = effect else { continue };
-                let size = (if cw == 0 { overlay.core.at.size.0 } else { cw as f32 }, if ch == 0 { overlay.core.at.size.1 } else { ch as f32 });
-                if size != overlay.core.at.size {
-                    overlay.core.at.size = size;
-                    if let Some(live) = overlay.core.surface.live_mut() { live.scale = 0.0; }
+            let layer_scale = changes.scale.unwrap_or_else(|| {
+                match overlay.core.surface.live().map(|l| &l.backing) {
+                    Some(Backing::Layer(layer)) => layer.current_scale(),
+                    _ => crate::platform::layer_shell_machine::scale::SurfaceScale::from_monitor(
+                        f64::from(layer_resize_scale(overlay.app.rt())),
+                        false,
+                    ),
+                }
+            });
+            let live_px = overlay.core.surface.live().map(|l| (l.config.width, l.config.height));
+            let max_dim = crate::window::max_surface_dim(overlay.core.gpu.as_deref());
+            if let Some(configured) = super::sizing::apply_wayland_configure_with_scale(
+                &mut overlay.core.wayland_resize,
+                (w, h),
+                overlay.core.at.size,
+                overlay.app.rt().window_viewport(),
+                live_px,
+                layer_scale,
+                max_dim,
+            ) {
+                overlay.core.at.size = configured.size;
+                if configured.needs_rescale
+                    && let Some(live) = overlay.core.surface.live_mut()
+                {
+                    live.scale = 0.0;
                 }
                 overlay.core.dirty = true;
                 overlay.core.release_frame_hold();
             }
         }
         if let Some(scale) = changes.scale {
-            if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() { layer.set_buffer_scale(scale); }
+            if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
+                layer.apply_scale_and_size(overlay.core.at.size, scale);
+            }
             if let Some(gpu) = overlay.core.gpu.clone() {
-                overlay.core.rescale(overlay.app, &gpu, scale as f32);
+                overlay.core.rescale(overlay.app, &gpu, scale.as_f32());
             }
         }
         if overlay.core.surface.live().is_some_and(|l| l.scale == 0.0) && let Some(gpu) = overlay.core.gpu.clone() {
@@ -115,7 +233,9 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     overlay.core.poll_wayland_backdrop(overlay.app.rt_mut());
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    overlay.core.poll_after_presented(overlay.app);
+    if !overlay.prewarm && !overlay.core.presence.drawing() { return Gate::Skip; }
+    #[cfg(x11)]
     if let Some(Live { backing: Backing::Xwayland(surface), .. }) = overlay.core.surface.live_mut() {
         let input = surface.dispatch();
         for input in input { overlay.core.surface_input(overlay.app, input); }
@@ -139,7 +259,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         prewarm: overlay.prewarm,
         occluded: cfg!(target_os = "macos") && overlay.core.presence.occluded(),
         awaiting_frame: overlay.core.awaiting_layer_frame() || overlay.core.wayland_resize.is_pending(),
-        dirty: overlay.core.dirty || overlay.app.rt().has_input_waiting(),
+        dirty: overlay.core.dirty || overlay.app.rt().has_input_waiting() || (!overlay.prewarm && overlay.app.rt().has_pending_after_presented()),
         idle: overlay.core.idle,
         retry: overlay.core.backoff.deadline(),
         missed_this_turn: overlay.core.turn_frame.missed(),
@@ -166,10 +286,13 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         frame::Turn::Draw => if !overlay.prewarm { overlay.core.backoff_step(crate::window::BackoffEvent::Lapsed); },
     }
     // The swap chain still holds a frame the compositor hasn't shown: this one draws when it
-    // has room, built from what changed by then (`slot`).
+    // has room, built from what changed by then (`slot`). A lost GPU never signals its waitable
+    // object, so clear any wait and let `acquire` drop the dead surface.
     #[cfg(target_os = "windows")]
     if let Some(wake) = overlay.core.slot_wake.clone() && let Some(live) = overlay.core.surface.live_mut() {
-        if live.slot.take_surface(&live.surface, move || wake()) == Take::Later {
+        if overlay.core.gpu.as_ref().is_some_and(|gpu| gpu.is_lost()) {
+            live.slot.reset();
+        } else if live.slot.take_surface(&live.surface, move || wake()) == Take::Later {
             // The registered wait asks for this frame (`WakeEvent::FrameSlot`): not a miss,
             // and no timer of its own to turn the loop with (`waits_for_slot`).
             return Gate::Skip;
@@ -191,6 +314,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     let quiet = overlay.core.quiet.presented().is_some()
         && timer && !overlay.prewarm && !overlay.app.has_compositor()
         && !overlay.app.rt().has_pending_input()
+        && !overlay.app.rt().has_pending_after_presented()
         && renderer.srgb_blend() == overlay.app.rt().srgb_blend();
     #[cfg(target_os = "macos")]
     let quiet = quiet && live.pacing.as_ref().is_none_or(|p| p.defers_start(crate::time::now()));
@@ -203,7 +327,12 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     // `window/host/draw.rs` so a Wait never discards a frame `quiet_step` already stepped.
     #[cfg(target_os = "macos")]
     {
-        let opportunity = if overlay.prewarm { None } else { live.pacing.as_mut().map(|p| p.next_frame()) };
+        let opportunity = if !overlay.prewarm && live.pacing.is_some() {
+            let Backing::Window(window) = &live.backing;
+            Some(crate::platform::display_link::DisplayLink::next_frame_slot(&mut live.pacing, window, |_| {}))
+        } else {
+            None
+        };
         let Some(target) = frame::claim(opportunity, || live.settle()) else { return Gate::Skip };
         overlay.target = target;
         overlay.paced = live.pacing.as_ref().is_some_and(|p| p.paced());
@@ -250,7 +379,12 @@ fn step_quiet(overlay: &mut OverlayFrame<'_>) -> StepInfo {
     if let Some(live) = overlay.core.surface.live() {
         overlay.app.rt_mut().paint.set_windows_acrylic_materials(live.materials.native());
     }
-    let (animating, dt) = overlay.app.clock_advance(&mut overlay.core.clock, now, false);
+    let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
+        overlay,
+        |o| o.app.rt_mut(),
+        crate::el::PassiveShapeMode::Hold,
+        |o| o.app.clock_advance(&mut o.core.clock, now, false),
+    );
     StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
 }
 
@@ -279,10 +413,14 @@ fn on_unchanged(overlay: &mut OverlayFrame<'_>, _info: &StepInfo) {
 
 #[inline]
 fn on_quiet_will_draw(overlay: &mut OverlayFrame<'_>) {
+    overlay.app.rt_mut().repaint_dirty_versioned_shapes();
     if let Some(live) = overlay.core.surface.live_mut() {
         #[cfg(target_os = "macos")]
         {
-            if let Some(pacing) = live.pacing.as_mut() { let _ = pacing.next_frame(); }
+            if live.pacing.is_some() {
+                let Backing::Window(window) = &live.backing;
+                crate::platform::display_link::DisplayLink::start_deferred_slot(&mut live.pacing, window);
+            }
             live.settle();
             overlay.paced = live.pacing.as_ref().is_some_and(|p| p.paced());
         }
@@ -305,9 +443,15 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
     }
     #[cfg(target_os = "macos")]
     overlay.core.restore_hidden_drawable();
-    let (Some(live), Some(gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
+    let (Some(live), Some(_gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
         return Acquire::Missed(crate::window::Missed::Unconfigured);
     };
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Backing::Layer(layer) = &live.backing
+        && !layer.can_present()
+    {
+        return Acquire::Missed(crate::window::Missed::Unconfigured);
+    }
     if !overlay.prewarm
         && let Some(window) = live.backing.window()
     {
@@ -318,6 +462,13 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
             return Acquire::Missed(crate::window::Missed::Occluded);
         }
     }
+    #[cfg(target_os = "macos")]
+    if !overlay.sync_copy_src_before_acquire() {
+        return Acquire::Missed(crate::window::Missed::Unconfigured);
+    }
+    let (Some(live), Some(gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
+        return Acquire::Missed(crate::window::Missed::Unconfigured);
+    };
     // wgpu checks the panel's occlusion itself before it hands out a drawable.
     #[cfg(target_os = "macos")]
     let _shown = if overlay.presume { crate::platform::macos::PresumeShown::new(&live.surface) } else { None };

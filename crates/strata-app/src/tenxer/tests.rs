@@ -274,6 +274,8 @@ fn tenxer_toggle_chords_navigation_sidebar_and_revisit() {
                         .is_some_and(|s| s.starts_with("compress-") && s.ends_with("-name"))
                 });
                 assert_eq!(text(field[0], "value"), "nested.txt");
+                key(&mut h, Key::Escape);
+                assert_mirrored_column_enter(&mut h);
             }
 
             // 2. List revisit syncs load cursor.
@@ -331,6 +333,88 @@ fn tenxer_toggle_chords_navigation_sidebar_and_revisit() {
             }
         },
     );
+}
+
+fn assert_mirrored_column_enter(h: &mut Offscreen) {
+    let mirrored = folder_of(&["readme.txt"]);
+    let items = mirrored.path().join("items");
+    std::fs::create_dir(&items).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(items.join(name), name).unwrap();
+    }
+    h.app().open(Location::local(mirrored.path()));
+    assert!(h.run_until(PATIENCE, |h| {
+        h.app()
+            .browser()
+            .column_entry_counts(0)
+            .is_some_and(|c| c.total == 2)
+    }));
+    while h.turn() {}
+    focus_listing(h);
+    let focused_name = |h: &Offscreen| {
+        h.app()
+            .browser()
+            .focused_item()
+            .map(|(_, _, e)| e.display_name)
+    };
+    let mirror_child = |h: &mut Offscreen| {
+        k(h, "j");
+        k(h, "k");
+        assert!(h.run_until(PATIENCE, |h| {
+            h.app().browser().active_depth() == Some(0)
+                && h.app()
+                    .browser()
+                    .column_entry_counts(1)
+                    .is_some_and(|c| c.total == 3)
+                && h.app().browser().selected_positions(1).is_empty()
+        }));
+        while h.turn() {}
+    };
+    for enter_key in [
+        Key::Text("l".into()),
+        Key::Right,
+        Key::Enter,
+        Key::Text("o".into()),
+    ] {
+        mirror_child(h);
+        key(h, enter_key);
+        assert!(h.run_until(PATIENCE, |h| {
+            h.app().columns.active_depth() == 1 && focused_name(h).as_deref() == Some("a.txt")
+        }));
+        assert!(h.app().browser().selection_is_load_cursor());
+        assert!(h.app().browser().filled_entries(1).is_empty());
+        k(h, "j");
+        assert_eq!(focused_name(h).as_deref(), Some("b.txt"));
+        assert!(h.app().browser().selected_positions(1).is_empty());
+        assert!(!h.app().browser().selection_is_load_cursor());
+        k(h, " ");
+        assert_eq!(focused_name(h).as_deref(), Some("c.txt"));
+        assert_eq!(h.app().browser().selected_positions(1), [1]);
+        k(h, "h");
+        assert!(h.run_until(PATIENCE, |h| {
+            h.app().columns.active_depth() == 0 && h.app().browser().location_at(1).is_none()
+        }));
+    }
+    mirror_child(h);
+    k(h, "l");
+    assert!(h.run_until(PATIENCE, |h| h.app().columns.active_depth() == 1));
+    k(h, " ");
+    assert_eq!(focused_name(h).as_deref(), Some("b.txt"));
+    assert_eq!(h.app().browser().selected_positions(1), [0]);
+
+    k(h, "h");
+    for enter_key in ["l", "o"] {
+        assert!(h.run_until(PATIENCE, |h| h.app().columns.active_depth() == 0));
+        mirror_child(h);
+        k(h, "v");
+        assert!(super::active_range(h.app()).is_some());
+        k(h, enter_key);
+        assert!(h.run_until(PATIENCE, |h| h.app().columns.active_depth() == 1));
+        k(h, "h");
+        assert!(h.run_until(PATIENCE, |h| h.app().columns.active_depth() == 0));
+        assert!(super::active_range(h.app()).is_none());
+        key(h, Key::Escape);
+    }
 }
 
 #[test]
@@ -453,7 +537,10 @@ fn tenxer_numbered_actions_extract_and_void_keys() {
         move |mut h| {
             h.runtime()
                 .update(|a, _| shell::saved(a).change(|s| s.tenxer_mode = true));
-            let folder = open_names_and_focus(&mut h, &["a.zip", "b.zip", "alpha.txt", "beta.txt"]);
+            let folder = open_names_and_focus(
+                &mut h,
+                &["a.zip", "b.zip", "c.tar.xz", "alpha.txt", "beta.txt"],
+            );
             let sel = |h: &mut Offscreen, names: &[&str]| {
                 assert!(h.app().browser().select_entries_by_name_at(
                     0,
@@ -469,7 +556,7 @@ fn tenxer_numbered_actions_extract_and_void_keys() {
             k(&mut h, ";");
             k(&mut h, "e");
             assert_eq!(flash(&h).as_deref(), Some("Can’t extract these items"));
-            sel(&mut h, &["a.zip", "b.zip"]);
+            sel(&mut h, &["a.zip", "c.tar.xz"]);
             k(&mut h, ";");
             tap(&mut h, char_key("E"), mods(false, true));
             assert_eq!(flash(&h).as_deref(), Some("Extract one archive at a time"));

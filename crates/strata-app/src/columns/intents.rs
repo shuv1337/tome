@@ -167,6 +167,11 @@ impl App {
                 crate::chooser::clicked_entry_in_chooser(self);
                 self.clicked(depth, id);
             }
+            Intent::BlankPress => crate::preview::dismiss_for_blank_press(self, tx),
+            Intent::Reclicked { id } => {
+                let entry = self.entry_at((depth, id));
+                crate::preview::follow_reclick(self, depth, entry, tx);
+            }
             Intent::OpenInNew { id, window } => self.open_in_new((depth, id), window, tx),
             Intent::Reveal { id } => self.reveal((depth, id), tx),
             // A slow second click on the entry.
@@ -191,9 +196,12 @@ impl App {
 }
 
 pub(super) fn heard(app: &mut App, intent: ColumnsIntent, tx: &mut Tx) {
-    if let ColumnsIntent::FolderPressStarted { depth, .. } = intent {
+    if let ColumnsIntent::FolderPressStarted { depth, id } = intent {
         if !app.columns.shows_hits(depth) {
             app.columns.location_hold = Some(shell::tabs::hold_location(app));
+            if let Some(position) = app.columns.position(depth, id) {
+                crate::preview::note_press_opening(app, depth, position);
+            }
         }
         return;
     }
@@ -201,6 +209,7 @@ pub(super) fn heard(app: &mut App, intent: ColumnsIntent, tx: &mut Tx) {
         if let Some(hold) = app.columns.location_hold.take() {
             app.columns.publish(&app.browser, Some(Input::Pointer));
             shell::tabs::release_pressed_location_hold(app, hold, tx);
+            crate::preview::clear_press_opening(app);
             shell::settle(app, tx);
         }
         return;
@@ -234,7 +243,14 @@ pub(super) fn heard(app: &mut App, intent: ColumnsIntent, tx: &mut Tx) {
         }
         // Published above, and with it the active column a key moved the keyboard to.
         ColumnsIntent::Cursor { .. } | ColumnsIntent::Selection { .. } => {}
-        ColumnsIntent::Active { .. } => crate::preview::follow_active_column(app, tx),
+        ColumnsIntent::Active { depth } => {
+            // A press's selection handover can focus the pressed column in the browser
+            // while the view's active column stays put, so `publish` never re-points it.
+            if app.browser.active_depth() != Some(depth) {
+                app.browser.set_active_column(depth);
+            }
+            crate::preview::follow_active_column(app, tx);
+        }
         ColumnsIntent::HeaderMenu { depth, anchor } => {
             let folder = Request {
                 depth,

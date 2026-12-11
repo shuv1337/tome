@@ -85,7 +85,7 @@ not from another control that might be midway through synchronization.
 | Corner roundness | `corner_roundness` stores a percent of `strata-kit`'s corner radii (0–200). When omitted from `settings.toml`, it defaults to `0` (square corners) on Omarchy and `60` elsewhere; any explicitly saved value is preserved. Applied to `strata-kit::Look` before Settings opens and live across windows, dialogs, menus, and rebuilt views. Set under **Settings → Appearance → Shape**. |
 | Scrollbars (expand on hover, expanded width) | `scrollbar_expand_on_hover` (default `true`) and `scrollbar_hover_width` (6–24 px, default 8) widen hovered or dragged scrollbars inward from the viewport edge (using the expanded width as the hover target) without shrinking bars that are already wider. Applied to `strata-kit::Look` via `scroll.bar.hover_width` before Settings opens and live across windows, dialogs, menus, and rebuilt views. Set under **Settings → Appearance → Scrollbars**. |
 | Transparency effects | `TransparencyPreferences` under **Settings → Appearance → Transparency** controls surface transparency (`enabled`, background transparency, raised surface transparency, frosted glass backdrop blur, and unfocused window multiplier) live without restarting the window, while keeping foreground text, icons, thumbnails, selection fills, and media at full opacity. |
-| Interface font | `interface_font` stores a font family name; absent means the bundled JetBrains Mono. Applied to Rune's text system before Settings opens and live across windows, dialogs, menus, and rebuilt views while keeping explicit monospace for text, source, and command previews. Independent of text size. Choose it, or Default to restore the bundled font, under **Settings → Appearance → Text**; the picker lists installed families and filters them as you type. |
+| Interface font | `interface_font` stores a font family name; absent means the bundled JetBrains Mono. Applied to Rune's text system before Settings opens and live across windows, dialogs, menus, and rebuilt views while keeping explicit monospace for text, source, and command previews. Independent of text size. Choose it, or Default to restore the bundled font, under **Settings → Appearance → Text**; the picker lists installed families and filters them as you type. A family that has glyphs for only some ASCII letters, such as a logo font, would drop letters out of every word: the picker leaves it out, and a saved one is ignored in favor of the bundled font. |
 | Theme, light/dark mode/Omarchy following, Omarchy variant, text size | `strata-kit::Look` updates live when theme selection, system light/dark mode, Omarchy following or variant, text size, or element glow change. `mode = "system"` keeps `theme` as a curated light/dark family anchor. It uses the desktop portal's `org.freedesktop.appearance` `color-scheme` first (`1` dark, `2` light, `0` no preference), then GNOME's `color-scheme` (`prefer-dark` night; `default`, `prefer-light`, and unexpected values day, or light when `0` is reported without GNOME GSettings), and leaves unpaired IDs unchanged. With `mode = "system"` saved, Strata waits up to 500 ms total for the first portal result before applying its initial palette and continues probing asynchronously on timeout; other saved modes connect, subscribe to `SettingChanged`, and probe asynchronously without blocking startup. On a portal failure or timeout it falls back to GNOME GSettings when available or keeps the saved `theme` at runtime, preserving `mode = "system"` without rewriting `settings.toml` and keeping the `SettingChanged` subscription active so a late reply or portal start applies live. System and Omarchy following are exclusive. Newly saved custom themes appear in other open theme pages. |
 | Language | Initialized before application UI from the saved manual language or system locale priorities. The selection and Restart button synchronize across Settings windows, but the running interface keeps its startup language until a full restart. This deliberate restart-to-apply exception avoids rebuilding active browsers, dialogs, and operations. |
 | Keymap overrides | Every key dispatcher, the portal chooser included, reads the tables built from the saved overrides at press time, before Settings opens; labels that show shortcuts follow changes live across windows. See [Keymap](#keymap). Edited under **Settings → Keyboard**, one table per mode. |
@@ -115,6 +115,7 @@ not from another control that might be midway through synchronization.
 | Recent Send-to destinations | `send_to_recent_destinations` stores up to three relative directory paths per stable removable-device ID. The selection menu lists those that a check on the device's lane last found inside its current canonical root, checks again each time it opens, and activation checks again; no Settings control is exposed. |
 | Restore open tabs | Plain launches reopen the previous tabs in strip order with the previously active tab selected, when the Startup toggle is on (the default). Explicit folder arguments, reveal requests, and unlock flows bypass restore. Toggle it under General → Startup; the toggle binds live across Settings windows. |
 | Window buttons (minimize, maximize, close) | Every window header binds at construction and updates live. When no choice is saved, all three buttons are hidden on recognized tiling sessions (Hyprland, Sway, i3 and niri) and shown on other desktops, including KDE, GNOME and unknown sessions. Detection matches complete, case-insensitive names in the colon-separated `XDG_CURRENT_DESKTOP`; any recognized tiler takes precedence in a mixed list. Missing or unrecognized desktop names keep the controls visible. Each explicitly saved choice, whether visible or hidden, is unchanged. The maximize button also restores a maximized window. |
+| Terminal (`terminal`, `terminal_custom_command`) | `terminal` is `"auto"` (the default), `"custom"`, or the program name of a known terminal command; `terminal_custom_command` is read only for `"custom"`. Every launch — Open terminal, shell scripts, install and update commands — resolves it when the launch is asked for, so a change applies live in every window without opening Settings. Auto shell-parses `$TERMINAL` first; without it, resolution probes `xdg-terminal-exec`, Debian's `x-terminal-emulator` alternative, then konsole, gnome-terminal, xfce4-terminal, kitty, ghostty, alacritty, foot, wezterm, tilix, terminator, xterm and st, using the first executable found on `PATH`, else a "No terminal emulator was found" error. An unlisted program inherits the working directory and runs commands behind `-e`; a listed one keeps its own flags. A non-auto choice resolves before `$TERMINAL`, parsed the same way: an empty custom command falls back to auto resolution, while a choice whose program cannot be launched fails with an error naming that terminal and never silently opens a different one. The dropdown under General → Terminal offers Auto, the detected installed terminals, and a custom command line. |
 
 Tab locations persist in a separate session store (`$XDG_CONFIG_HOME/strata/tabs.toml`),
 saved whenever tabs change and validated on load.
@@ -291,8 +292,9 @@ and reset, including while an inline editor or Settings is open; **Ctrl+wheel**
 does the same. Each briefly shows the new size in the bottom-right corner; changes
 made in Settings do not. **Ctrl+Shift+wheel** resizes Icons thumbnails instead (see
 [Per-folder sort and thumbnail size](#per-folder-sort-and-thumbnail-size)).
-Over a PDF preview, **Ctrl+wheel** zooms the pages instead. With the PDF page
-focused, **Ctrl+0** resets page zoom without changing the saved text size.
+Over a PDF or still-image preview, **Ctrl+wheel** (or a touchpad pinch) zooms the
+pages or picture instead. With the PDF page or picture focused, **Reset zoom**
+(**Ctrl+0** unless remapped) resets its zoom without changing the saved text size.
 
 The size is saved numerically, for example `text_size = 27`. Existing `"small"`,
 `"medium"`, and `"large"` settings still load as 11, 13, and 15 px. Out-of-range
@@ -330,8 +332,9 @@ without resetting other preferences.
 ## Language
 
 **Settings → General → Language** offers **Auto-detect** (the default) and
-English, French, Hungarian, German, Spanish, Japanese, Brazilian Portuguese,
-Korean, Vietnamese, Italian, Russian, Simplified Chinese, and Traditional Chinese.
+English, Polish, French, Hungarian, German, Spanish, Japanese, Brazilian
+Portuguese, Korean, Vietnamese, Italian, Turkish, Russian, Simplified Chinese,
+and Traditional Chinese.
 Language names use their native spelling so the selector remains recognizable
 after an accidental choice.
 Save a manual choice as `language = "fr"` or `language = "zh-CN"`, for example,
@@ -614,7 +617,7 @@ header, and sidebar rows so their heights stay aligned.
 2. Wire live reading and updates in `crates/strata-app/src/settings/` and its UI control
    in `crates/strata-app/src/settings_dialog/`. Do not add behavior initialization to a
    Settings page.
-3. Add localized strings and `settings_keywords.<id>` entries across all thirteen catalogs
+3. Add localized strings and `settings_keywords.<id>` entries across all fifteen catalogs
    under `data/locales/`.
 4. Test the effective behavior with a saved non-default value before opening Settings, a
    live change across windows, and any relevant view rebuild. Test both directions; a

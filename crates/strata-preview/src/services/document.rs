@@ -147,6 +147,7 @@ pub enum DocumentUnitKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DocumentMedia {
     Image(String),
+    EmbeddedImage { cover: bool, index: usize },
     Mermaid(String),
     Math { source: String, display: bool },
 }
@@ -532,6 +533,7 @@ fn code_language(hint: &str) -> Option<&'static str> {
         "jsx" => Some("jsx"),
         "kotlin" | "kt" => Some("kotlin"),
         "lua" => Some("lua"),
+        "luau" => Some("luau"),
         "make" | "makefile" => Some("makefile"),
         "markdown" | "md" => Some("markdown"),
         "mermaid" => Some("mermaid"),

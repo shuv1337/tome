@@ -8,6 +8,7 @@ pub(crate) mod image_conversion;
 mod keys;
 pub(crate) use keys::{declines_key, handoff_in_view, refuse_key};
 pub(crate) mod options;
+mod path_input;
 mod select;
 pub(crate) mod source;
 pub(crate) mod state;
@@ -81,6 +82,15 @@ pub(crate) struct Chooser {
 impl Chooser {
     pub(crate) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(crate) fn is_save(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            matches!(
+                active.request.kind,
+                ChooserKind::SaveFile { .. } | ChooserKind::SaveFiles { .. }
+            )
+        })
     }
 
     pub(crate) fn allows_multiple(&self) -> bool {

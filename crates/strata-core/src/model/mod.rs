@@ -22,7 +22,7 @@ pub use action::{
     InterpreterFamily, MAX_ACTION_ID_CHARS, MAX_ACTION_NAME_CHARS, MenuPlacement, RunSpec,
     WorkingDirectory, expand_arguments, interpreter_family, suggest_id, valid_action_id,
 };
-pub use archive::ArchiveFormat;
+pub use archive::{ArchiveCompression, ArchiveFormat, ArchiveLayout};
 pub use gvfs_uri::{BracketedDeviceUri, authority_host_span, restore_authority_host};
 pub use load_handle::LoadHandle;
 
@@ -505,8 +505,8 @@ impl Location {
                     return false;
                 }
                 (
-                    gio::File::for_uri(&child.with_placeholder_host()),
-                    gio::File::for_uri(&root.with_placeholder_host()),
+                    gio::File::for_uri(&child.with_placeholder_normalized()),
+                    gio::File::for_uri(&root.with_placeholder_normalized()),
                 )
             }
             (None, None) => (gio::File::for_uri(uri), gio::File::for_uri(parent_uri)),

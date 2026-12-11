@@ -3,6 +3,46 @@ use std::ops::Range;
 use super::plan::Disposition;
 use super::*;
 
+impl Layers {
+    /// Summarizes how the `Kind::Layer` starting at instance index `begin` writes into its
+    /// enclosing pass, for `backdrop_blur` batch dependency planning.
+    pub(in crate::render) fn layer_step_at(&self, begin: u32) -> Option<backdrop_blur::LayerStep> {
+        let index = self.plan.binary_search_by_key(&begin, |l| l.begin).ok()?;
+        let l = self.plan[index];
+        if l.end < begin { return None; }
+        let disposition = self.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
+        match disposition {
+            Disposition::Skip => Some(backdrop_blur::LayerStep::Skip { end: l.end }),
+            Disposition::Inline => Some(backdrop_blur::LayerStep::Inline),
+            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } => {
+                if self.targets.get(index).and_then(Option::as_ref).is_none() {
+                    return Some(backdrop_blur::LayerStep::Skip { end: l.end });
+                }
+                let grow = shader_consts::GROW_FLAT;
+                let raw = [rect[0] - grow, rect[1] - grow, rect[0] + rect[2] + grow, rect[1] + rect[3] + grow];
+                let turned = match l.turn {
+                    Some((angle, pivot)) => turned_bounds(raw, angle, pivot),
+                    None => raw,
+                };
+                if !turned.iter().all(|v| v.is_finite()) || !l.clip.iter().all(|v| v.is_finite()) {
+                    return Some(backdrop_blur::LayerStep::Barrier);
+                }
+                let bounds = [
+                    turned[0].max(l.clip[0] - 1.0),
+                    turned[1].max(l.clip[1] - 1.0),
+                    turned[2].min(l.clip[2] + 1.0),
+                    turned[3].min(l.clip[3] + 1.0),
+                ];
+                if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
+                    Some(backdrop_blur::LayerStep::Skip { end: l.end })
+                } else {
+                    Some(backdrop_blur::LayerStep::Composite { end: l.end, bounds })
+                }
+            }
+        }
+    }
+}
+
 impl Renderer {
     /// Encode isolated scopes before opening a compositor render pass that calls `draw_range`.
     /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so GPU
@@ -74,6 +114,7 @@ impl Renderer {
     }
 
     pub(in crate::render) fn encode_layers_timed(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
+        self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
         let mut first = true;
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
@@ -81,10 +122,11 @@ impl Renderer {
             if !matches!(disposition, Disposition::Render { .. }) { continue; }
             let Some(target) = &self.layers.targets[index] else { continue };
             let rect = disposition.rect();
+            let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("isolated group"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.view, depth_slice: None, resolve_target: None,
+                    view: draw_view, depth_slice: None, resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })], depth_stencil_attachment: None,
                 timestamp_writes: if first { timestamps.map(|t| wgpu::RenderPassTimestampWrites {
@@ -95,9 +137,12 @@ impl Renderer {
             }).forget_lifetime();
             first = false;
             pass.set_viewport(0.0, 0.0, rect[2], rect[3], 0.0, 1.0);
-            let mut active = ActivePass::owned(pass, encoder, &target.view);
-            self.draw_layer_range(&mut active, FORMAT, l.begin + 1..l.end, Some(index), hook);
+            let mut active = ActivePass::owned(pass, encoder, draw_view);
+            self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
             drop(active);
+            if let Some(shader) = target.shader.as_ref().filter(|s| s.active()) {
+                self.layers.element_shaders.as_ref().unwrap().encode(encoder, shader, &target.view);
+            }
             if let Some(blur) = &target.blur {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }

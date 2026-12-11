@@ -6,7 +6,7 @@ use rune::{Drag, KeyEvent, KeyPlatform, Mods, Phase, PointerButton, PointerEvent
 
 use super::lines::{GroupedRows, LineMap};
 use super::seam::{
-    Ctx, Effect, Flow, Hit, KeyInput, PointerInput, PointerPhase, Region, default_pointer,
+    Ctx, Effect, Flow, Hit, Intent, KeyInput, PointerInput, PointerPhase, Region, default_pointer,
 };
 use super::state::ReloadRestStage;
 use super::{Config, keys};
@@ -34,7 +34,6 @@ pub(super) fn geometry<S: 'static>(cfg: &Config<S>, s: &S) -> Box<dyn Collection
     match line_map(cfg, s) {
         LineMap::Grouped(groups) => Box::new(
             GroupedRows::new(groups, row_height, st.viewport.w)
-                .top(cfg.top_pad)
                 .inset_y(cfg.row_gap_y)
                 .viewport_height(st.viewport.h),
         ),
@@ -59,7 +58,7 @@ fn in_stuck_header<S: 'static>(cfg: &Config<S>, s: &S, p: Point) -> bool {
     let Some(shown) = st.stuck_shown.get() else {
         return false;
     };
-    let dy = map.stuck_shift(offset, cfg.top_pad, h, shown);
+    let dy = map.stuck_shift(offset, h, shown);
     p.y >= offset + dy.max(0.0) && p.y < offset + dy + h
 }
 
@@ -186,12 +185,14 @@ fn after<S: 'static>(
             Effect::Intent(intent) => intents.push(intent),
         }
     }
-    if from == Source::Key && moved && !mode_set {
+    let key_move = from == Source::Key && moved;
+    if key_move && !mode_set {
         let st = (cfg.get_mut)(s).1;
         st.keyboard = true;
         st.hover_live = false;
     }
-    if moved && !matches!(from, Source::Pointer(_)) && !revealed {
+    let unrevealed_move = moved && !revealed;
+    if unrevealed_move && !matches!(from, Source::Pointer(_)) {
         let index = {
             let (src, st) = (cfg.get)(s);
             st.selection.cursor_index(src)
@@ -200,6 +201,8 @@ fn after<S: 'static>(
             reveal(s, index, tx);
         }
     }
+    let (menus, intents): (Vec<_>, Vec<_>) = intents.into_iter().partition(opens_menu);
+    deliver(cfg, s, tx, menus);
     // The status line reads a band's count once its gesture ends, not at every step.
     {
         let (src, st) = (cfg.get_mut)(s);
@@ -219,6 +222,16 @@ fn after<S: 'static>(
     {
         f(s, tx);
     }
+    deliver(cfg, s, tx, intents);
+}
+
+/// A context menu is handed over before the selection its press made, so the host can tell the
+/// menu's target from a pick to follow.
+fn opens_menu(intent: &Intent) -> bool {
+    matches!(intent, Intent::ContextMenu { .. })
+}
+
+fn deliver<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, tx: &mut Tx, intents: Vec<Intent>) {
     if let Some(f) = &cfg.on_intent {
         for intent in intents {
             f(s, intent, tx);
@@ -900,8 +913,9 @@ pub(super) fn on_layout<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, r: [f32; 4],
         st.reveal(&cfg.key, src, index, tx);
     }
     if let Some(bar) = cfg.vertical_bar {
-        let lines = line_map(cfg, s).count((cfg.get)(s).0.len());
-        let content_h = lines as f32 * row_height + cfg.top_pad;
+        let map = line_map(cfg, s);
+        let lines = map.count((cfg.get)(s).0.len());
+        let content_h = lines as f32 * row_height + map.top_pad(cfg.top_pad);
         let shown = super::vertical_bar_shown(content_h, viewport.h, bar);
         changed |= (cfg.get)(s).1.v_bar_shown.replace(shown) != shown;
     }

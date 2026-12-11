@@ -16,7 +16,7 @@ use strata_kit::{
     transparency::TransparencyParams,
 };
 
-use crate::{App, settings::Saved, slots::Later};
+use crate::{App, interface_font, settings::Saved, slots::Later};
 
 pub(crate) mod custom;
 mod omarchy;
@@ -28,8 +28,8 @@ pub(crate) use omarchy::OmarchyRead;
 use omarchy::{
     OmarchyState, OmarchyWatcher, omarchy_state_dir, omarchy_theme_of, read_omarchy_snapshot,
 };
-pub(crate) use overrides::OverridesSnapshot;
 use overrides::OverridesWatcher;
+pub(crate) use overrides::{OverridesSnapshot, schedule_legacy_stylesheet_notice};
 #[cfg(test)]
 pub(crate) use system_appearance::ColorScheme;
 pub(crate) use system_appearance::{
@@ -154,10 +154,16 @@ pub(crate) struct LookContext<'a> {
     pub(crate) preview: Option<&'a Theme>,
 }
 
+pub(crate) fn apply_font_tx(look: &Look, tx: &mut Tx) {
+    match &look.font {
+        Some(families) => tx.set_font_families(families.ui.clone(), families.mono.clone()),
+        None => tx.set_font_families(FAMILIES.0, FAMILIES.1),
+    }
+}
+
 impl ThemeEngine {
     pub(crate) fn load(settings: &mut Saved, later: Later<App>, async_only: bool) -> Self {
         let config_dir = storage::config_directory();
-        overrides::migrate_legacy_stylesheet_once(&config_dir);
         let overrides_file = config_dir.join(overrides::OVERRIDES_FILE);
         let overrides_snapshot = overrides::read_overrides(&overrides_file);
         overrides::emit_warnings(&overrides_snapshot);
@@ -443,7 +449,10 @@ impl ThemeEngine {
             content_density: crate::appearance::density::CONTENT.saved(saved),
             text_size,
             text_scale: sanitize_text_scale(ctx.text_scale),
-            font: saved.interface_font.clone(),
+            font: saved
+                .interface_font
+                .clone()
+                .filter(|family| interface_font::usable(family)),
             element_glow: saved.element_glow,
             animations: self
                 .animations_override()
@@ -470,10 +479,7 @@ impl ThemeEngine {
 
     pub(crate) fn apply_tx(&self, look: &mut Look, next: Look, tx: &mut Tx) {
         if next.font != look.font {
-            match &next.font {
-                Some(families) => tx.set_font_families(families.ui.clone(), families.mono.clone()),
-                None => tx.set_font_families(FAMILIES.0, FAMILIES.1),
-            }
+            apply_font_tx(&next, tx);
         }
         switch(look, next, tx);
     }

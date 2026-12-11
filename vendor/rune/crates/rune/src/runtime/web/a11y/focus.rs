@@ -21,6 +21,7 @@ impl RuntimeCore {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
             self.tree.nodes[h].id.0,
+            self.a11y_caret_active_descendant(h).map(|r| self.tree.nodes[r].id.0),
             self.tree.nodes[ai].path.as_str(),
             a,
             self.tree.nodes[fi].path.as_str(),
@@ -55,6 +56,14 @@ impl RuntimeCore {
                         if let Some(ac) = self.mirror_aria(i).auto_complete {
                             o.insert("fac".into(), json!(ac));
                         }
+                        let host = &self.tree.nodes[i];
+                        if host.input.is_some()
+                            && host.role != "combobox"
+                            && let Some(ti) = host.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
+                        {
+                            o.insert("fti".into(), json!(ti));
+                        }
+                        self.web_attach_caret_selection(i, o);
                     }
                     item.to_string()
                 }
@@ -114,7 +123,12 @@ impl RuntimeCore {
             .any(|j| self.tree.nodes[j].is_secure());
         if let Some(s) = selected { o.insert("s".into(), json!(s)); }
         if !in_secure && let Some(open) = n.a11y.expanded { o.insert("x".into(), json!(open)); }
-        if let Some((pos, size)) = self.mirror_set_pos(i) { o.insert("n".into(), json!([pos, size])); }
+        if let Some((pos, size)) = self.mirror_set_pos(i) {
+            o.insert("n".into(), match size {
+                Some(n) => json!([pos, n]),
+                None => json!([pos, -1]),
+            });
+        }
         if let Some(level) = n.a11y.level { o.insert("l".into(), json!(level)); }
         if n.a11y.disabled || n.inert { o.insert("dis".into(), json!(true)); }
         if n.a11y.more.as_deref().is_some_and(|m| m.busy) { o.insert("b".into(), json!(true)); }
@@ -129,6 +143,11 @@ impl RuntimeCore {
         if let Some(rd) = aria.role_description.as_deref() { o.insert("rd".into(), json!(rd)); }
         if let Some(ph) = aria.placeholder.as_deref() { o.insert("ph".into(), json!(ph)); }
         if n.input.is_some() && in_secure { o.insert("sec".into(), json!(true)); }
+        if n.input.is_some() && n.role != "combobox" && focus_role == "textbox"
+            && let Some(ti) = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
+        {
+            o.insert("ti".into(), json!(ti));
+        }
         if let Some(hp) = aria.has_popup { o.insert("hp".into(), json!(hp)); }
         if let Some(or) = aria.orientation { o.insert("or".into(), json!(or)); }
         if let Some(ac) = aria.auto_complete { o.insert("ac".into(), json!(ac)); }
@@ -139,10 +158,16 @@ impl RuntimeCore {
         if let Some(cc) = aria.column_count { o.insert("cc".into(), json!(cc)); }
         if let Some(ri) = aria.row_index { o.insert("ri".into(), json!(ri)); }
         if let Some(ci) = aria.column_index { o.insert("ci".into(), json!(ci)); }
+        self.web_attach_caret_selection(i, &mut o);
+        Value::Object(o)
+    }
+
+    fn web_attach_caret_selection(&self, host: usize, o: &mut serde_json::Map<String, Value>) {
+        let n = &self.tree.nodes[host];
         if n.input.is_none() && self.is_caret_browsing_node(n) {
             o.insert("ro".into(), json!(true));
             if let Some((h, ai, a_byte, fi, f_byte)) = self.caret_browse_endpoints()
-                && h == i
+                && h == host
                 && let (Some(a_spec), Some(f_spec)) = (self.tree.nodes[ai].text.as_deref(), self.tree.nodes[fi].text.as_deref())
             {
                 let a_u16 = clean_slice(a_spec, 0, a_byte).encode_utf16().count();
@@ -155,6 +180,5 @@ impl RuntimeCore {
                 }));
             }
         }
-        Value::Object(o)
     }
 }

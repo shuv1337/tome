@@ -85,18 +85,6 @@ copy's source revision and what the build changes.
 
 The icon picker in `strata-components` reads this data.
 
-## GTK and GStreamer media-runtime patch kit
-
-- Projects: <https://gitlab.gnome.org/GNOME/gtk> and <https://gitlab.freedesktop.org/gstreamer/gstreamer>
-- Source versions: GTK 4.22.4 and gst-plugins-bad 1.28.6
-- License of the patched source files: LGPL-2.0-or-later (GTK's project license is LGPL-2.1-or-later)
-- Included material: source-context patches under `packaging/media-runtime/patches/`
-- Full licenses: [GTK](packaging/media-runtime/licenses/GTK-COPYING) and [GStreamer](packaging/media-runtime/licenses/GSTREAMER-COPYING)
-
-The experimental patch kit preserves upstream source notices and identifies pinned
-source archives. It does not bundle toolkit binaries or alter Strata's release
-artifacts. See its [build and redistribution requirements](packaging/media-runtime/README.md).
-
 ## UnRAR
 
 - Project: <https://www.rarlab.com/rar_add.htm>
@@ -117,7 +105,7 @@ The source distribution retains this notice for builds that enable RAR support.
 ## Rune
 
 - Project: <https://github.com/anomalyco/rune>
-- Revision: `657ec3e90ec15812630dc2107ba9dc0866eae9e1` (`rune`, `rune-kit`, `rune-fx` 0.0.1 and internal workspace crates)
+- Revision: `6d488408af517569e0aaabf7e122e61d09cba4ec` (`rune`, `rune-kit`, `rune-fx` 0.0.1 and internal workspace crates)
 - Copyright: 2026 Anomaly
 - License: MIT
 
@@ -163,9 +151,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Because Cargo does not inherit `[patch.crates-io]` from a dependency, Strata's root
 `Cargo.toml` mirrors Rune's `[patch.crates-io]` table at the same pinned revision
-(and `rune-text` depends on Rune's vendored `rune-tiny-skia-path`). Each vendored
-crate starts from the published upstream version and applies the matching patch under
-`vendor/` in Rune:
+(and `rune-text` depends on Rune's vendored `rune-tiny-skia-path`). Rune's `sctk-adwaita`
+patch is left out because Strata builds Rune without Wayland client-side frames, so
+`sctk-adwaita` is not part of Strata. Each vendored crate starts from the published
+upstream version and applies the matching patch under `vendor/` in Rune:
 
 - **`winit` 0.30.13** (<https://github.com/rust-windowing/winit>, Apache-2.0):
   skips redundant Windows taskbar COM initialization, creates positioned windows at
@@ -173,11 +162,6 @@ crate starts from the published upstream version and applies the matching patch 
   `LOAD_LIBRARY_SEARCH_SYSTEM32`, adds `WindowExtWayland::content_corner_radius`, and
   starts Wayland CSD system configuration reads with the event loop
   (`sctk_adwaita::read_system_config_early`).
-- **`sctk-adwaita` 0.10.1** (<https://github.com/PolyMeilex/sctk-adwaita>, Copyright
-  2022 Bartłomiej Maryńczak, MIT): rounds the 1 pt Wayland client-side frame border
-  around bottom corners, exposes `AdwaitaFrame::content_corner_radius`, and runs
-  initial system configuration reads (`read_system_config_early`) on background
-  threads.
 - **`parley_engine` 0.12.0** (<https://github.com/linebender/parley>, Copyright 2025
   the Parley Authors, Apache-2.0 OR MIT): implements UAX #9 rule L1 for trailing
   whitespace and isolates, reuses ICU segmenters across analyses, and caches font
@@ -303,6 +287,17 @@ full per-syntax attribution list for this version is published at
 <https://codeberg.org/CosmicHarper/two-face/src/tag/v0.5.2+bat-0.26.1/generated/acknowledgements_full.md>
 and is also accessible programmatically through `two_face::acknowledgement::listing()`.
 
+### Luau syntax definition (`luau-goodies`)
+
+- Project: <https://github.com/vivainio/luau-goodies>
+- Revision: `134815413568f5149a1828d4ea0dd2e9053ac6a3`
+- Copyright: 2026 vivainio (derived from `sublimehq/Packages` Lua syntax)
+- Licenses: MIT (`luau-goodies`) and permissive `sublimehq/Packages` license
+- Included asset: `crates/strata-components/src/code_view/highlight/syntaxes/Luau.sublime-syntax`
+- Full licenses: [`data/licenses/Luau-Goodies-MIT.txt`](data/licenses/Luau-Goodies-MIT.txt) and [`data/licenses/Luau-Goodies-SublimeHQ-Packages.txt`](data/licenses/Luau-Goodies-SublimeHQ-Packages.txt)
+
+The syntax definition is distributed unmodified and loaded alongside `two-face`'s bundled definitions in `strata-components`.
+
 ## Rust dependencies
 
 Rust dependency licenses are declared in each package's metadata and are validated in CI with `cargo-deny`. To review the current dependency graph locally, run:
@@ -410,4 +405,38 @@ HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
 OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
+```
+
+### zstd-sys
+
+Zstandard compression uses `zstd-sys` 2.2.0, which compiles the bundled zstd library.
+Its legacy-format decoders are under the BSD-2-Clause license.
+
+Source: <https://github.com/gyscos/zstd-rs>
+
+```text
+Copyright (C) 2013-2016, Yann Collet.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

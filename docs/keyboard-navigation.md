@@ -63,8 +63,10 @@ window-close controls move into it and return to the normal header when only
 one tab remains. Scroll the strip horizontally (or use the wheel) when it
 outgrows the window; selecting a tab brings it into view without a scrollbar.
 Drag a tab label to reorder tabs; an accent-colored insertion line shows where
-it will land. Sidebar locations offer **Open in New Tab** in their context menu
-and open in a new tab on middle-click, as do the folders in the path bar.
+it will land. The folder background menu offers **Open in New Tab** for the
+folder shown there. Sidebar locations offer **Open in New Tab** in their
+context menu and open in a new tab on middle-click, as do the folders in the
+path bar.
 Dragging a sidebar location marks on the strip where a new tab will open;
 drop there to create a tab at that position. Folders dragged from a file view
 open in new tabs when dropped onto unused tab-bar space or **+**, not onto an
@@ -356,7 +358,12 @@ as URIs. If a local filename is not valid UTF-8, Strata copies a `file://` URI
 instead so the clipboard text still identifies the exact file. When pasting a
 path into a shell command, quote it for that shell yourself.
 
-The location bar (**Ctrl+L**) also accepts a path as a terminal writes it.
+Click the current folder name or the empty space beside the breadcrumbs, or
+press **Ctrl+L**, to edit the location. Click anywhere outside the editor or
+press **Esc** to close it without navigating. Dragging from the empty space
+moves the window instead of editing.
+
+The location bar also accepts a path as a terminal writes it.
 Backslash escapes and `'…'`, `"…"` or `$'…'` quoting are read as a shell would,
 so `~/My\ Documents` and `'~/My Documents'` open the same folder, and a
 `file://` URI opens its local path. Text not written that way, such as a path
@@ -488,6 +495,9 @@ Icons, in the browser or the file chooser, they list the back history instead.
 Right-clicking an item also makes it the keyboard cursor, without opening it.
 An already-selected item keeps the existing multi-selection; an unselected item
 becomes the only selected item. Escape returns keyboard focus to that clicked item.
+The menu targets the clicked item without switching or closing an open preview,
+so a playing video or audio file keeps its place. Choose **Quick preview** to
+show the clicked item instead.
 
 Once open: **Up/Down** move between enabled actions, wrapping past the first/last;
 **Home/End** jump to the first/last enabled action; separators and disabled actions

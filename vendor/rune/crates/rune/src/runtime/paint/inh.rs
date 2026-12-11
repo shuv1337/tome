@@ -165,6 +165,8 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) anchor: [f32; 2],
     pub(in crate::runtime) anchor_to: [f32; 2],
     pub(in crate::runtime) blur: f32,
+    /// Composed `El::brightness` / hover / press brightness multiplier for this subtree (default `1.0`).
+    pub(in crate::runtime) brightness: f32,
     /// The part of `dx`/`dy` from flights' covers above.
     pub(in crate::runtime) cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -181,19 +183,50 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) held: (f32, [f32; 2], [f32; 2]),
     /// Composed resting target scale when a `P_SCALE` track drives this subtree (no live scale).
     pub(in crate::runtime) scale_target: f32,
+    /// True while every active scale animation on this subtree settles back to scale `1.0`.
+    pub(in crate::runtime) scale_lands_at_one: bool,
     /// Accumulated `(current - target)` residual of any animating `El::press_offset` here or above.
     pub(in crate::runtime) press_off_by: [f32; 2],
     /// Paint containments' origins alone (overlays start it again at zero).
     pub(in crate::runtime) snap_steady: [f32; 2],
     /// Origin in points of the paint containment above (`El::paint_contained`).
     pub(in crate::runtime) snap_contain: [f32; 2],
+    /// Accumulated paint-only whole-pixel snap delta (device px) for unscaled `El::offset` /
+    /// `El::live_offset` targets above, keeping `Scene` / `Runtime::elements` fractional.
+    pub(in crate::runtime) snap_offset: [f32; 2],
     /// Vertical device-pixel phase in `[-0.5, 0.5)` (1/64 px grid) absorbed from reflow above
     /// stationary rows inside an ancestor scroll viewport (`scroll_drawn::SnapPhase`).
     pub(in crate::runtime) snap_phase: f32,
+    /// Exact `f64` residual of the rigid vertical phase (`snap_phase + snap_phase_err`) when a
+    /// virtual list origin shifts `pinh.rigid[1]` by an off-1/64-px amount.
+    pub(in crate::runtime) snap_phase_err: f64,
+    /// Exact unquantized vertical layout-reflow device-pixel phase paired with `snap_phase` on
+    /// the same integer wrap branch, cancelled before 1/64-px quantization in `paint_exact_rect`.
+    pub(in crate::runtime) snap_phase_exact: f64,
+    /// Whole device pixels wrapped out of `snap_phase_exact` so scaled snap layers ignore
+    /// compensated reflow integer shifts when deciding whether a layer moved.
+    pub(in crate::runtime) snap_shift_int: i64,
+    /// Compensated `f64` residual of `Inh::dy` across nested scroll viewports / spring `row_dy`.
+    pub(in crate::runtime) scroll_dy_err: f64,
+    /// Compensated `f64` residual of `Inh::rigid[1]` across nested scroll viewports / spring `row_dy`.
+    pub(in crate::runtime) scroll_rigid_err: f64,
+    /// Phase-compensated `f64` device-pixel vertical scale anchor for scaled subtrees in scroll.
+    pub(in crate::runtime) exact_anchor_y: f64,
+    /// Phase-compensated `f64` device-pixel mapped vertical scale anchor matching `exact_anchor_y`.
+    pub(in crate::runtime) exact_anchor_to_y: f64,
+    /// True when `exact_anchor_y` / `exact_anchor_to_y` hold a scaled ancestor's pivot in scroll.
+    pub(in crate::runtime) has_exact_anchor: bool,
+    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
+    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
+    /// grid as reflowed subtrees.
+    pub(in crate::runtime) in_scroll: bool,
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     pub(in crate::runtime) snap_layer: u32,
     /// The parent's edges, for centring.
     pub(in crate::runtime) snap_parent: Option<pixel_snap::Parent>,
+    /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
+    /// marked with `El::growth_card` keep their rounded bottom border intact while growing.
+    pub(in crate::runtime) growth_bottom: Option<f32>,
 }
 
 impl InhCold {
@@ -208,6 +241,7 @@ impl InhCold {
         anchor: [0.0; 2],
         anchor_to: [0.0; 2],
         blur: 0.0,
+        brightness: 1.0,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
@@ -216,12 +250,24 @@ impl InhCold {
         still: (1.0, [0.0; 2], [0.0; 2]),
         held: (1.0, [0.0; 2], [0.0; 2]),
         scale_target: 1.0,
+        scale_lands_at_one: true,
         press_off_by: [0.0; 2],
         snap_steady: [0.0; 2],
         snap_contain: [0.0; 2],
+        snap_offset: [0.0; 2],
         snap_phase: 0.0,
+        snap_phase_err: 0.0,
+        snap_phase_exact: 0.0,
+        snap_shift_int: 0,
+        scroll_dy_err: 0.0,
+        scroll_rigid_err: 0.0,
+        exact_anchor_y: 0.0,
+        exact_anchor_to_y: 0.0,
+        has_exact_anchor: false,
+        in_scroll: false,
         snap_layer: 0,
         snap_parent: None,
+        growth_bottom: None,
     };
 
     /// `El::paint_contained` at `o` (points): children snap against it, rounded on its own.
@@ -231,6 +277,34 @@ impl InhCold {
         *rigid = [rigid[0] - c[0] + o[0], rigid[1] - c[1] + o[1]];
         self.snap_steady = [self.snap_steady[0] - c[0] + o[0], self.snap_steady[1] - c[1] + o[1]];
         self.snap_contain = o;
+    }
+
+    /// `El::paint_contained_self` at this element's window-point origin `o`: establishes a fresh
+    /// containment root for the element itself and its subtree so a nested `El::paint_contained`
+    /// cleanly replaces `o` without double-counting it.
+    /// Clears inherited vertical scroll-reflow snap phase and compensated residuals.
+    #[inline]
+    pub(in crate::runtime) fn clear_scroll_snap(&mut self) {
+        self.snap_phase = 0.0;
+        self.snap_phase_err = 0.0;
+        self.snap_phase_exact = 0.0;
+        self.snap_shift_int = 0;
+        self.scroll_dy_err = 0.0;
+        self.scroll_rigid_err = 0.0;
+        self.exact_anchor_y = 0.0;
+        self.exact_anchor_to_y = 0.0;
+        self.has_exact_anchor = false;
+        self.in_scroll = false;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn contain_self(&mut self, rigid: &mut [f32; 2], o: [f32; 2]) {
+        *rigid = o;
+        self.snap_steady = o;
+        self.snap_contain = o;
+        self.snap_offset = [0.0; 2];
+        self.clear_scroll_snap();
+        self.snap_parent = None;
     }
 }
 
@@ -261,7 +335,13 @@ impl ScaleMotion {
             ScaleMotion::Live => 2.0f32.powf((sc.max(1e-4).log2() * 4.0).round() * 0.25),
             ScaleMotion::Moving => rest,
         };
-        if (1.0 / 16.0..=4.0).contains(&k) { k } else { 1.0 }
+        if self == ScaleMotion::Still {
+            if k.is_finite() && k > 0.0 { k.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+        } else if (1.0 / 16.0..=4.0).contains(&k) {
+            k
+        } else {
+            1.0
+        }
     }
 }
 
@@ -283,8 +363,6 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
     use std::hash::Hasher;
     let mut h = rune_motion::Fx::default();
     hash_f32s(&mut h, &[p.opacity, p.paint_opacity, p.hit_opacity, p.scale, p.group]);
-    hash_f32s(&mut h, &p.clip);
-    hash_f32s(&mut h, &p.paint_clip);
     h.write_u32(p.mark);
     h.write_u32(p.turn);
     h.write_u8(p.scale_motion as u8);
@@ -293,18 +371,28 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         h.write_u8(0);
     } else {
         h.write_u8(1);
-        hash_f32s(&mut h, &[c.first_fade, c.blur, c.pressed, c.scale_target]);
+        hash_f32s(&mut h, &[c.first_fade, c.blur, c.brightness, c.pressed, c.scale_target]);
         for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin] {
             hash_f32s(&mut h, &a);
         }
-        h.write_u8(u8::from(c.group_hidden));
+        h.write_u8(
+            u8::from(c.group_hidden)
+                | (u8::from(c.scale_lands_at_one) << 1)
+                | (u8::from(c.in_scroll) << 2)
+                | (u8::from(c.has_exact_anchor) << 3),
+        );
         hash_f32s(&mut h, &c.anchor);
         hash_f32s(&mut h, &c.anchor_to);
         hash_f32s(&mut h, &c.cover);
         hash_f32s(&mut h, &c.press_off_by);
         hash_f32s(&mut h, &c.snap_steady);
         hash_f32s(&mut h, &c.snap_contain);
+        hash_f32s(&mut h, &c.snap_offset);
         hash_f32s(&mut h, &[c.snap_phase]);
+        for v in [c.snap_phase_err, c.snap_phase_exact, c.scroll_dy_err, c.scroll_rigid_err, c.exact_anchor_y, c.exact_anchor_to_y] {
+            h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
+        }
+        h.write_i64(c.snap_shift_int);
         match c.rounded {
             Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }
             None => h.write_u8(0),
@@ -330,7 +418,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         }
     }
     let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip);
     (full, base)
 }
 

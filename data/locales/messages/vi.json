@@ -145,7 +145,7 @@
   "An item named “%{name}” already exists in %{folder}. Undoing the move will overwrite its contents.": "Một mục tên “%{name}” đã tồn tại trong %{folder}. Hoàn tác thao tác di chuyển sẽ ghi đè nội dung của mục đó.",
   "An update is available": "Có bản cập nhật",
   "Another install is already running — try again shortly.": "Một tiến trình cài đặt khác đang chạy — hãy thử lại sau giây lát.",
-  "Another per-user FileManager1 provider is already installed: %{path}": "Một trình cung cấp FileManager1 theo người dùng khác đã được cài đặt: %{path}",
+  "Another per-user FileManager1 provider is already installed: %{path}": "Tài khoản này đã có một dịch vụ FileManager1 khác: %{path}",
   "Append photos as the device lists them; not necessarily chronological. Selecting this reloads the library.": "Thêm ảnh theo thứ tự thiết bị liệt kê, không nhất thiết theo thời gian. Chọn tùy chọn này sẽ tải lại thư viện.",
   "Applications": "Ứng dụng",
   "Apply / cancel it": "Áp dụng / hủy",
@@ -761,6 +761,8 @@
   "The file “%{path}” belongs to another user": "Tệp “%{path}” thuộc về người dùng khác",
   "The folder association did not change (current value: %{value})": "Liên kết thư mục không thay đổi (giá trị hiện tại: %{value})",
   "The folder check stopped unexpectedly": "Quá trình kiểm tra thư mục đã dừng đột ngột",
+  "The folder is a mount point or a separate volume": "Thư mục là điểm gắn kết hoặc một phân vùng riêng",
+  "The folders were merged, but originals that could not be put back are in “%{folder}”: %{error}": "Đã hợp nhất các thư mục, nhưng các bản gốc không thể đưa về chỗ cũ nằm trong “%{folder}”: %{error}",
   "The folders were merged, but the replaced originals could not be removed from “%{folder}”: %{error}": "Đã hợp nhất các thư mục, nhưng không thể xóa các bản gốc bị thay thế khỏi “%{folder}”: %{error}",
   "The inotify watch limit is %{limit}, so some folders may not refresh automatically.": "Giới hạn theo dõi inotify là %{limit} nên một số thư mục có thể không tự làm mới.",
   "The installed package decides the release channel.": "Gói đã cài đặt quyết định kênh phát hành.",
@@ -882,7 +884,7 @@
   "Unable to play this media preview: %{message}": "Không thể phát bản xem trước phương tiện này: %{message}",
   "Unable to read the selected file type": "Không thể đọc loại của tệp đã chọn",
   "Unable to read this directory\n%{message}": "Không thể đọc thư mục này\n%{message}",
-  "Unable to start the sandbox: %{error}": "Không thể khởi động hộp cát: %{error}",
+  "Unable to start the sandbox: %{error}": "Không thể khởi động sandbox: %{error}",
   "Unable to write the action file: %{error}": "Không thể ghi tệp hành động: %{error}",
   "Unavailable": "Không khả dụng",
   "Undo the last file operation": "Hoàn tác thao tác tệp gần nhất",
@@ -937,6 +939,7 @@
   "package repository returned an invalid version": "kho gói trả về phiên bản không hợp lệ",
   "package repository version has no matching stable release": "phiên bản trong kho gói không có bản phát hành ổn định tương ứng",
   "prlimit wasn't found at %{path}, so no thumbnails or previews can be shown.": "Không tìm thấy prlimit tại %{path} nên không thể hiển thị hình thu nhỏ hay bản xem trước.",
+  "The preview sandbox runtime path wasn't found at %{path}. Check STRATA_SANDBOX_ROOT.": "Không tìm thấy đường dẫn runtime của sandbox xem trước tại %{path}. Hãy kiểm tra STRATA_SANDBOX_ROOT.",
   "the AUR packaging marker contains an invalid package name": "tệp đánh dấu gói AUR chứa tên gói không hợp lệ",
   "the AUR packaging marker does not name a package": "tệp đánh dấu gói AUR không ghi tên gói",
   "the AUR response exceeded the size limit": "phản hồi từ AUR vượt quá giới hạn kích thước",
@@ -1171,5 +1174,6 @@
   "“%{name}” is no longer there, so the move could not be undone. The replaced original is still in Trash.": "“%{name}” không còn ở đó nữa nên không thể hoàn tác thao tác di chuyển. Bản gốc bị thay thế vẫn còn trong Thùng rác.",
   "“%{name}” is no longer there, so the move could not be redone. The replaced original is still in Trash.": "“%{name}” không còn ở đó nữa nên không thể làm lại thao tác di chuyển. Bản gốc bị thay thế vẫn còn trong Thùng rác.",
   "The moved items are no longer there, so the move could not be undone. Their replaced originals are still in Trash.": "Các mục đã di chuyển không còn ở đó nữa nên không thể hoàn tác thao tác di chuyển. Các bản gốc bị thay thế vẫn còn trong Thùng rác.",
-  "The moved items are no longer there, so the move could not be redone. Their replaced originals are still in Trash.": "Các mục đã di chuyển không còn ở đó nữa nên không thể làm lại thao tác di chuyển. Các bản gốc bị thay thế vẫn còn trong Thùng rác."
+  "The moved items are no longer there, so the move could not be redone. Their replaced originals are still in Trash.": "Các mục đã di chuyển không còn ở đó nữa nên không thể làm lại thao tác di chuyển. Các bản gốc bị thay thế vẫn còn trong Thùng rác.",
+  "%{reason} Open Settings → Diagnostics to check the preview sandbox.": "%{reason} Mở Cài đặt → Chẩn đoán để kiểm tra sandbox xem trước."
 }

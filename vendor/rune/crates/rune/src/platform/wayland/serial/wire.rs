@@ -47,6 +47,7 @@ impl Drop for SerialGuard {
                         if listener.focused_surface == Some(surface_id) {
                             listener.focused_surface = None;
                         }
+                        let _ = step(&mut listener.state.tracker, SerialEvent::SurfaceDestroyed { surface: surface_id });
                     }
                 }
                 listener.refs = listener.refs.saturating_sub(1);
@@ -113,8 +114,11 @@ pub(crate) fn note_window_focus(window: &winit::window::Window, focused: bool) {
             if listener.live_surfaces.contains_key(&surface_id) {
                 listener.focused_surface = Some(surface_id);
             }
-        } else if listener.focused_surface == Some(surface_id) {
-            listener.focused_surface = None;
+        } else {
+            if listener.focused_surface == Some(surface_id) {
+                listener.focused_surface = None;
+            }
+            let _ = step(&mut listener.state.tracker, SerialEvent::WindowFocusLost { surface: surface_id });
         }
     }).ok();
 }
@@ -210,6 +214,16 @@ pub(crate) fn latest_activation_input(
     })
     .ok()
     .flatten()
+}
+
+/// Marks the serial listener for `display_ptr` dead so `Drop` skips `libwayland-client` teardown
+/// after a fatal display error or once winit has closed `wl_display`.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    LISTENERS.try_with(|map| {
+        if let Some(listener) = map.borrow_mut().get_mut(&display_ptr) {
+            listener.dead = true;
+        }
+    }).ok();
 }
 
 /// Tears down all remaining serial listeners on event-loop exit.
@@ -494,6 +508,7 @@ struct SerialListener {
     live_surfaces: HashMap<SurfaceId, (ObjectId, usize)>,
     focused_surface: Option<SurfaceId>,
     refs: usize,
+    dead: bool,
 }
 
 impl SerialListener {
@@ -522,14 +537,24 @@ impl SerialListener {
             live_surfaces: HashMap::new(),
             focused_surface: None,
             refs: 0,
+            dead: false,
         })
     }
 
     fn drain_pending(&mut self) {
-        let _ = drain_queue(&mut self.queue, &mut self.state);
+        if self.dead || crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            self.dead = true;
+            return;
+        }
+        if !drain_queue(&mut self.queue, &mut self.state) {
+            self.dead = true;
+            return;
+        }
         if self.state.needs_flush {
             self.state.needs_flush = false;
-            self.queue.flush().ok();
+            if self.queue.flush().is_err() && crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+                self.dead = true;
+            }
         }
     }
 }
@@ -537,6 +562,10 @@ impl SerialListener {
 impl Drop for SerialListener {
     fn drop(&mut self) {
         self.state.tearing_down = true;
+        if self.dead || crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         let qh = self.queue.handle();
         let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();

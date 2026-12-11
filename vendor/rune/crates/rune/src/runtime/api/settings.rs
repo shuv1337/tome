@@ -4,6 +4,28 @@ use super::*;
 
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
+    /// The key of the window hosting this runtime, matching [`Cx::window_key`] and
+    /// [`Tx::window_key`]. Returns `None` for a standalone headless `Runtime` unless set with
+    /// [`Self::set_window_key`].
+    #[inline(always)]
+    pub fn window_key(&self) -> Option<&str> { self.core().window_key() }
+
+    /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report in headless tests, marking the
+    /// view and its memos dirty when it changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(cx.window_key().unwrap_or("none"))
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("panel-1"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("panel-1").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn set_window_key(&mut self, key: Option<&str>) { self.core_mut().set_window_key(key); }
+
     #[inline(always)]
     pub fn set_system_dark(&mut self, dark: bool) { self.core_mut().set_system_dark(dark); }
 
@@ -140,11 +162,33 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_tab_visits_controls(&mut self, on: bool) { self.core_mut().set_tab_visits_controls(on); }
 
+    /// Overrides whether menu access-key underline cues are always shown (matching Windows'
+    /// `SPI_GETKEYBOARDCUES` setting). Headless runtimes default to `false`.
+    #[inline(always)]
+    pub fn set_keyboard_cues(&mut self, always_show: bool) { self.core_mut().set_keyboard_cues(always_show); }
+
+    /// Whether menu access-key underline cues are currently visible on this window.
+    #[inline(always)]
+    pub fn keyboard_cues(&self) -> bool { self.core().keyboard_cues() }
+
+    /// Whether pop-up and text-field menus route to
+    /// [`App::on_popup_menu`](crate::App::on_popup_menu) /
+    /// [`App::on_field_menu`](crate::App::on_field_menu) on macOS and Windows too (default `false`).
+    #[inline(always)]
+    pub fn in_window_popup_menus(&self) -> bool { self.core().in_window_popup_menus() }
+
+    /// Configures [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) on this runtime.
+    #[inline(always)]
+    pub fn set_in_window_popup_menus(&mut self, enabled: bool) { self.core_mut().set_in_window_popup_menus(enabled); }
+
     #[inline(always)]
     pub fn set_system_contrast(&mut self, contrast: Option<crate::SystemContrast>) { self.core_mut().set_system_contrast(contrast); }
 
     #[inline(always)]
     pub fn set_system_increased_contrast(&mut self, on: bool) { self.core_mut().set_system_increased_contrast(on); }
+
+    #[inline(always)]
+    pub fn system_increased_contrast(&self) -> bool { self.core().system_increased_contrast() }
 
     #[inline(always)]
     pub fn set_system_reduced_transparency(&mut self, reduced: bool) { self.core_mut().set_system_reduced_transparency(reduced); }
@@ -292,6 +336,30 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn emoji_family(&self) -> Option<&str> { self.core().emoji_family() }
 
+    /// Sets or clears a per-script fallback font family across every runtime on this thread
+    /// (matching [`Tx::set_script_fallback`](crate::Tx::set_script_fallback)).
+    #[inline(always)]
+    pub fn set_script_fallback(&mut self, script: impl Into<crate::ScriptTag>, family: Option<&str>) {
+        self.core_mut().set_script_fallback(script, family);
+    }
+
+    /// Replaces the entire per-script fallback font map across every runtime on this thread
+    /// (matching [`Tx::set_script_fallbacks`](crate::Tx::set_script_fallbacks)).
+    #[inline(always)]
+    pub fn set_script_fallbacks<T, F>(&mut self, entries: impl IntoIterator<Item = (T, F)>)
+    where
+        T: Into<crate::ScriptTag>,
+        F: AsRef<str>,
+    {
+        self.core_mut().set_script_fallback_map(crate::text::build_script_map(entries));
+    }
+
+    /// Registered fallback family names for ISO 15924 `script` on this runtime (empty when none).
+    #[inline(always)]
+    pub fn script_fallback(&self, script: impl Into<crate::ScriptTag>) -> &[String] {
+        self.core().script_fallback(script)
+    }
+
     #[inline(always)]
     pub(crate) fn follow_font_families(&mut self) -> bool { self.core_mut().follow_font_families() }
 
@@ -316,6 +384,62 @@ impl<S: 'static> Runtime<S> {
     /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
     #[inline(always)]
     pub fn srgb_blend(&self) -> bool { self.core().srgb_blend() }
+
+    /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
+    /// drawn in this runtime without rebuilding the view, matching
+    /// [`Tx::set_animated_images_paused`](crate::Tx::set_animated_images_paused) (`false` by
+    /// default).
+    ///
+    /// While paused, visible animated images hold their currently displayed frame with zero
+    /// frame-advance timer wakes or background stream prefetches, and newly inserted animated
+    /// images hold their initial frame. Resuming continues smoothly from each held frame without
+    /// fast-forwarding across the paused interval. Per-view
+    /// [`AnimationControl`](crate::AnimationControl) pause flags remain independent.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// assert!(!rt.animated_images_paused());
+    /// rt.set_animated_images_paused(true);
+    /// assert!(rt.animated_images_paused());
+    /// rt.set_animated_images_paused(false);
+    /// assert!(!rt.animated_images_paused());
+    /// ```
+    #[inline(always)]
+    pub fn set_animated_images_paused(&mut self, paused: bool) {
+        self.core_mut().set_animated_images_paused(paused);
+    }
+
+    /// Whether animated raster images drawn in this runtime are currently paused (`false` by
+    /// default).
+    #[inline(always)]
+    pub fn animated_images_paused(&self) -> bool {
+        self.core().animated_images_paused()
+    }
+
+    /// Enables or disables a transparent alpha background for this runtime, matching
+    /// [`WindowOptions::transparent`](crate::WindowOptions::transparent) (`false` by default).
+    ///
+    /// When enabled (and no opaque backdrop fallback is active), [`Self::clear_color`] returns
+    /// `[0.0, 0.0, 0.0, 0.0]` instead of the root element's opaque fill, allowing headless and
+    /// offscreen renders to exercise transparent compositing.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// assert!(!rt.transparent());
+    /// rt.set_transparent(true);
+    /// assert!(rt.transparent());
+    /// assert_eq!(rt.clear_color(), [0.0, 0.0, 0.0, 0.0]);
+    /// ```
+    #[inline(always)]
+    pub fn set_transparent(&mut self, transparent: bool) { self.core_mut().set_transparent(transparent); }
+
+    /// Whether this runtime uses a transparent alpha background (`false` by default).
+    #[inline(always)]
+    pub fn transparent(&self) -> bool { self.core().transparent() }
 
     /// Set the maximum number of native `El::system_material` views this runtime admits per frame
     /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), as
@@ -377,6 +501,12 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn font_smoothing(&self) -> crate::FontSmoothing { self.core().font_smoothing() }
+
+    #[inline(always)]
+    pub fn set_subpixel_order(&mut self, order: crate::SubpixelOrder) { self.core_mut().set_subpixel_order(order); }
+
+    #[inline(always)]
+    pub fn subpixel_order(&self) -> crate::SubpixelOrder { self.core().subpixel_order() }
 
     #[inline(always)]
     pub fn clear_color(&self) -> [f32; 4] { self.core().clear_color() }

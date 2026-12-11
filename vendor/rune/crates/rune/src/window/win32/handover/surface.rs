@@ -73,7 +73,7 @@ pub(in crate::window) struct Prepared {
     pub(super) surface: wgpu::Surface<'static>,
     pub(super) config: wgpu::SurfaceConfiguration,
     pub(super) handover: Option<Handover>,
-    pub(super) gpu: Gpu,
+    pub(super) gpu: Arc<Gpu>,
 }
 
 // SAFETY: wgpu's objects are `Send`; a new `Renderer` has no native surface renderer (the one
@@ -86,6 +86,15 @@ unsafe impl Send for Prepared {}
 impl SurfaceMode {
     /// Whether the CPU renderer draws this window's frames now.
     pub(in crate::window) fn cpu_draws(&self) -> bool { matches!(self, SurfaceMode::Cpu { .. } | SurfaceMode::HandingOver { .. }) }
+
+    /// Mutable access to the active CPU painter for rest/trim layer-cache reclamation (skipped
+    /// during `HandingOver`, when the GPU renderer owns `resident_caches`).
+    pub(in crate::window) fn cpu_painter_mut(&mut self) -> Option<&mut crate::render::cpu_boot::CpuPainter> {
+        match self {
+            SurfaceMode::Cpu { cpu, .. } => Some(&mut cpu.painter),
+            SurfaceMode::Gpu | SurfaceMode::HandingOver { .. } | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => None,
+        }
+    }
 
     /// The visual a handed-over window's swap chain goes on.
     pub(in crate::window) fn visual(&self) -> Option<*mut std::ffi::c_void> {
@@ -160,4 +169,17 @@ pub(crate) const fn vrr_alpha_mode(
     } else {
         None
     }
+}
+
+/// Whether `VideoLayers` holds the swap chain in `PreMultiplied` alpha rather than downgrading
+/// back to `Opaque` after `OPAQUE_AFTER`: true for transparent windows (whose swap-chain alpha
+/// mode is fixed by window transparency) and NVIDIA DirectComposition surfaces (`vrr_guard`),
+/// whenever the configured surface actually composites `PreMultiplied`.
+pub(crate) const fn hold_premultiplied(
+    transparent: bool,
+    vendor: u32,
+    alpha_mode: wgpu::CompositeAlphaMode,
+) -> bool {
+    (transparent || vrr_guard(vendor))
+        && matches!(alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied)
 }

@@ -55,6 +55,7 @@ mod responsive;
 mod search_index;
 mod slider_field;
 mod surfaces;
+mod terminal_section;
 #[cfg(test)]
 pub(crate) mod tests;
 mod theme_editor;
@@ -245,6 +246,7 @@ pub(crate) struct SettingsDialog {
     notice: notice::NoticeState,
     later: crate::slots::Later<App>,
     exclusions: exclusions::ExclusionsState,
+    terminal: terminal_section::TerminalState,
     updates: updates::UpdatesState,
     actions: actions::ActionsState,
     keyboard: keyboard::KeyboardState,
@@ -346,6 +348,7 @@ impl SettingsDialog {
             notice: notice::NoticeState::default(),
             later: later.clone(),
             exclusions: exclusions::ExclusionsState::new(),
+            terminal: terminal_section::TerminalState::new(),
             updates,
             actions: actions::ActionsState::new(later.clone()),
             keyboard: keyboard::KeyboardState::default(),
@@ -450,6 +453,7 @@ impl SettingsDialog {
         self.search.edit().focused
             || self.appearance_field_focused()
             || self.exclusions.focused()
+            || self.terminal.input.focused
             || self.numeric_field_focused()
             || self.keyboard.query.focused
             || self.actions.has_focused_field()
@@ -522,6 +526,7 @@ pub(crate) fn open_settings_tx(app: &mut App, tx: &mut Tx) {
     let state = &mut app.settings_dialog;
     general::sync_general_fields(&mut state.workers, &mut state.video_start, &prefs);
     appearance_page::sync_appearance_fields(state, &prefs);
+    terminal_section::sync_field(&mut state.terminal, &prefs);
     state.transparency.sync(transparency);
     state.open = true;
     state.return_focus = return_focus;
@@ -535,6 +540,7 @@ pub(crate) fn open_settings_tx(app: &mut App, tx: &mut Tx) {
         state.integrations.mark_needs_scan();
     }
     desktop_integration::on_open(app);
+    terminal_section::on_open(app);
     if on_integrations {
         integrations::ensure_scanned(app);
     }
@@ -542,6 +548,15 @@ pub(crate) fn open_settings_tx(app: &mut App, tx: &mut Tx) {
         updates::on_updates_page_shown(app);
     }
     tx.focus_when_shown(initial_focus_key(app), tx.focus_visible() || tx.by_keys());
+}
+
+pub(crate) fn open_diagnostics_tx(app: &mut App, tx: &mut Tx) {
+    open_settings_tx(app, tx);
+    on_nav_press(app, PageId::Diagnostics, tx);
+    tx.focus_when_shown(
+        PageId::Diagnostics.nav_key(),
+        tx.focus_visible() || tx.by_keys(),
+    );
 }
 
 pub(crate) fn open_update_dialog_tx(app: &mut App, opener: Option<String>, tx: &mut Tx) {
@@ -664,6 +679,7 @@ impl Part for SettingsDialog {
         let state = &mut app.settings_dialog;
         general::sync_general_fields(&mut state.workers, &mut state.video_start, &prefs);
         appearance_page::sync_appearance_fields(state, &prefs);
+        terminal_section::sync_field(&mut state.terminal, &prefs);
         state.transparency.sync(transparency);
         changed
     }

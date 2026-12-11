@@ -19,8 +19,12 @@ repository = "https://github.com/LGSE/strata"
 
 # Versions shared by the root package and the crates under crates/.
 [workspace.dependencies]
+bzip2 = "0.6.1"
 cairo-rs = { version = "0.22.9", features = ["pdf", "png"] }
-calamine = "0.38.0"
+calamine = { version = "0.39.0", features = ["chrono"] }
+cfb = "0.16.0"
+chrono = { version = "0.4", default-features = false }
+codepage = "0.1.3"
 csv = "1.4.0"
 docx-rs = { version = "0.4.22", default-features = false }
 fitparser = "0.12.0"
@@ -40,15 +44,16 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 kamadak-exif = "0.6.1"
 landlock = "0.4.7"
 libc = "0.2"
+lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "xz"] }
 mermaid-svg = "0.7.0"
 pango = "0.22.9"
 poppler = { package = "poppler-rs", version = "0.26.0" }
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.41.0"
 regex = "1.13.1"
-resvg = { version = "0.48.1", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.50.0", default-features = false, features = ["text", "system-fonts"] }
 ring = "0.17.14"
-rquickjs = "0.13.0"
+rquickjs = "0.15.0"
 rust-i18n = "4.2.4"
 rust-i18n-support = { version = "4.2.4", features = ["codegen"] }
 rustix = { version = "1.1.4", features = ["fs", "process", "event", "net", "mount", "thread", "stdio", "pipe", "time"] }
@@ -57,8 +62,9 @@ seccompiler = "0.5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_norway = "0.9"
-sevenz-rust2 = "0.22.2"
+sevenz-rust2 = "0.27.0"
 sha2 = "0.11.0"
+ssf-rs = "0.1.1"
 tar = "0.4.46"
 tempfile = "3.27.0"
 toml = "1.1"
@@ -69,7 +75,7 @@ unrar = "0.5.8"
 unrar_sys = "0.5.8"
 # The update downloader implements `ureq::unversioned` transport traits, which
 # may change in a minor release.
-ureq = { version = "~3.4", features = ["json"] }
+ureq = { version = "~3.5", features = ["json"] }
 zip = "9.0.4"
 zstd = "0.14.3"
 
@@ -84,11 +90,12 @@ strata-test-support = { version = "0.0.0", path = "crates/strata-test-support" }
 # Rune is pre-release and not on crates.io. Every Rune crate pins the same `dev` rev; move
 # them together, on purpose (AGENTS.md, "Rune").
 # Rune's defaults minus `embedded-fonts` (strata-kit supplies JetBrains Mono; tests enable it),
-# `wayland-csd-title` (Strata windows are borderless with custom chrome), the macOS-only
-# `metal-backend`, `hunspell`, and `ogg-audio` (MPL-2.0 decoders).
-rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1", default-features = false, features = ["accessibility", "dbus", "svg"] }
-rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+# `wayland-csd-frame` and `wayland-csd-title` (Strata windows are borderless with custom chrome),
+# the macOS-only `metal-backend`, the web-only `jspi` and `web-video`, `hunspell`, `png`, and
+# `audio-decode` and `ogg-audio` (MPL-2.0 decoders).
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec", default-features = false, features = ["accessibility", "dbus", "svg", "x11"] }
+rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
+rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
 
 strata-app = { version = "0.0.1", path = "crates/strata-app", default-features = false }
 strata-components = { version = "0.0.1", path = "crates/strata-components" }
@@ -102,7 +109,7 @@ png = "0.18"
 swash = "0.2.10"
 syntect = { version = "5.3.0", default-features = false }
 tokio = { version = "1", default-features = false }
-two-face = { version = "0.5.2", default-features = false, features = ["syntect-onig"] }
+two-face = { version = "0.5.2", default-features = false }
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 wayland-backend = "0.3"
@@ -117,7 +124,7 @@ zbus = { version = "6", default-features = false }
 
 [package]
 name = "strata"
-version = "1.2.2"
+version = "1.3.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "A fast, keyboard-first file manager for Linux"
@@ -214,13 +221,15 @@ rune = { path = "vendor/rune/crates/rune" }
 
 # Patches Rune's root Cargo.toml carries ("Depending on Rune" in crates/rune/README.md).
 # Cargo does not inherit a dependency's [patch] table; move these revs with `rune` above.
+# Rune's `sctk-adwaita` patch is left out: only `wayland-csd-frame` and `wayland-csd-title` build
+# that crate, and an unused patch breaks offline builds from vendored sources (the source RPM).
+# Add it back with either feature.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "657ec3e90ec15812630dc2107ba9dc0866eae9e1" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "6d488408af517569e0aaabf7e122e61d09cba4ec" }

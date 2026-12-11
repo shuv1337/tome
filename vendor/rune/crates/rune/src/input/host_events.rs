@@ -4,17 +4,15 @@
 //! Rune values so both winit and DOM-bridge callers share one translation and unit tests run
 //! natively.
 
-use std::ops::Range;
-
-use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, Ime as WIme, MouseScrollDelta, TouchPhase};
+use winit::event::{ElementState, MouseScrollDelta, TouchPhase};
 use winit::keyboard::{ModifiersState, PhysicalKey};
-use winit::window::Window;
 
-use crate::edit::Ime;
 use crate::runtime::{AppDriver, RuntimeCore, Unhandled};
 use crate::window::{consumed_mods, key_base, map_key_event, map_mods, platform_text};
 
+mod ime;
+#[allow(unused_imports)]
+pub(crate) use ime::*;
 mod wheel;
 #[allow(unused_imports)]
 pub(crate) use wheel::*;
@@ -39,9 +37,16 @@ pub(crate) struct KeyInput {
 pub(crate) struct WheelInput {
     pub dx: f32,
     pub dy: f32,
-    /// Vertical wheel ticks (notches) for line-delta wheels, independent of OS scroll-lines
-    /// scaling; `None` for pixel-precise deltas or Shift-turned horizontal wheels.
+    /// Raw vertical wheel ticks (notches for line-delta wheels, page counts for browser
+    /// `DOM_DELTA_PAGE`), independent of OS scroll-lines scaling and preserved under Shift
+    /// re-routing and page-scroll modes; `None` for pixel-precise deltas.
     pub ticks: Option<f32>,
+    /// Pre-shift vertical delta in window points (before dividing by `rt.zoom()`) when Shift
+    /// re-routed a vertical wheel delta into `dx`; `None` when no Shift re-routing occurred.
+    pub unrouted_dy: Option<f32>,
+    /// Whether this input came from a page-granularity wheel event (Windows
+    /// `SPI_GETWHEELSCROLLLINES == WHEEL_PAGESCROLL` or browser `DOM_DELTA_PAGE`).
+    pub page: bool,
     pub mods: crate::Mods,
     pub phase: crate::GesturePhase,
     pub precise: bool,
@@ -135,6 +140,18 @@ pub(crate) fn mouse_button_action(
     }
 }
 
+/// Whether a `Ctrl` + primary press at view point `at` should be translated into a secondary
+/// press on this platform (`ctrl_click_is_secondary`), honoring [`crate::El::control_click_presses`].
+#[inline]
+pub(crate) fn is_control_click(
+    rt: &RuntimeCore,
+    at: Option<(f32, f32)>,
+    ctrl_held: bool,
+    ctrl_click_is_secondary: bool,
+) -> bool {
+    ctrl_click_is_secondary && ctrl_held && !at.is_some_and(|(x, y)| rt.control_click_presses_at(x, y))
+}
+
 /// Dispatches a host-neutral mouse button event through the runtime, returning the resolved
 /// [`ButtonAction`] so callers can run host-specific side effects.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -144,11 +161,16 @@ pub(crate) fn mouse_button_core(
     input: MouseButtonInput,
     control_click: &mut bool,
 ) -> ButtonAction {
+    let ctrl_click_is_secondary = if input.pressed && input.button == crate::PointerButton::Primary {
+        is_control_click(rt, Some((input.x, input.y)), input.mods.ctrl, input.ctrl_click_is_secondary)
+    } else {
+        input.ctrl_click_is_secondary
+    };
     let action = mouse_button_action(
         input.button,
         input.pressed,
         input.mods.ctrl,
-        input.ctrl_click_is_secondary,
+        ctrl_click_is_secondary,
         control_click,
     );
     match action {
@@ -265,6 +287,72 @@ pub(crate) fn modifiers_from_flags(shift: bool, ctrl: bool, alt: bool, meta: boo
     state
 }
 
+/// Builds a `ModifiersState` from browser DOM modifier and lock flags (`getModifierState`).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn modifiers_from_web_flags(
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+    caps_lock: bool,
+    num_lock: bool,
+    scroll_lock: bool,
+    alt_graph: bool,
+    hyper: bool,
+) -> ModifiersState {
+    let mut state = modifiers_from_flags(shift, ctrl, alt, meta);
+    if caps_lock { state |= ModifiersState::CAPS_LOCK; }
+    if num_lock { state |= ModifiersState::NUM_LOCK; }
+    if scroll_lock { state |= ModifiersState::SCROLL_LOCK; }
+    if alt_graph { state |= ModifiersState::ALT_GRAPH; }
+    if hyper { state |= ModifiersState::HYPER; }
+    state
+}
+
+/// Extracts extended lock and modifier flags (`CapsLock`, `NumLock`, `ScrollLock`, `AltGraph`,
+/// `Hyper`, and XKB `Meta`) from a winit `ModifiersState`.
+pub(crate) fn map_key_modifier_state(m: ModifiersState) -> crate::KeyModifierState {
+    crate::KeyModifierState::default()
+        .with_caps_lock(m.caps_lock())
+        .with_num_lock(m.num_lock())
+        .with_scroll_lock(m.scroll_lock())
+        .with_alt_graph(m.alt_graph())
+        .with_hyper(m.hyper_key())
+        .with_xkb_meta(m.xkb_meta_key())
+}
+
+/// Layout-level logical modifier override for a winit `KeyEvent`, checked ahead of the physical
+/// key code in `ModifierKeys` so AltGr, Hyper, and dedicated XKB Meta keys report their logical
+/// modifier instead of the underlying physical key (such as `AltRight`, `CapsLock`, or
+/// `SuperLeft`). When `Meta` only appears as a shifted level on an `Alt` key (e.g. XKB's
+/// default `[ Alt_L, Meta_L ]`), `key_without_modifiers` is `NamedKey::Alt` and this returns
+/// `None` so `Shift+Alt` still pairs cleanly as `AltLeft`/`AltRight`.
+pub(crate) fn logical_modifier_from_winit(
+    key: &winit::keyboard::Key,
+    location: winit::keyboard::KeyLocation,
+    key_without_modifiers: Option<&winit::keyboard::Key>,
+) -> Option<crate::Modifier> {
+    use winit::keyboard::{Key as WKey, KeyLocation, NamedKey};
+    match key {
+        WKey::Named(NamedKey::AltGraph) => Some(crate::Modifier::AltGraph),
+        WKey::Named(NamedKey::Hyper) => Some(match location {
+            KeyLocation::Right => crate::Modifier::HyperRight,
+            _ => crate::Modifier::HyperLeft,
+        }),
+        WKey::Named(NamedKey::Meta) => {
+            if matches!(key_without_modifiers, Some(WKey::Named(NamedKey::Alt))) {
+                return None;
+            }
+            Some(match location {
+                KeyLocation::Right => crate::Modifier::MetaRight,
+                _ => crate::Modifier::MetaLeft,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Notifies the runtime of the current modifier state; returns whether a redraw is needed.
 pub(crate) fn modifiers_core(
     rt: &mut RuntimeCore,
@@ -282,6 +370,7 @@ pub(crate) fn modifiers(
     next: ModifiersState,
 ) -> bool {
     *mods = next;
+    rt.set_key_modifier_state(map_key_modifier_state(next));
     modifiers_core(rt, app, map_mods(*mods))
 }
 
@@ -300,14 +389,26 @@ pub(crate) fn sync_modifiers(
 
 /// Translates a host-neutral key input into runtime physical/logical key calls. Returns whether a
 /// redraw is needed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keyboard_core(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
     input: KeyInput,
 ) -> bool {
+    keyboard_core_with_modifier(rt, app, input, None)
+}
+
+/// [`keyboard_core`] with a layout-level logical modifier override (such as
+/// [`Modifier::AltGraph`](crate::Modifier::AltGraph)).
+pub(crate) fn keyboard_core_with_modifier(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    input: KeyInput,
+    logical_modifier: Option<crate::Modifier>,
+) -> bool {
     let logical = input.logical.filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
     if let Some(key) = input.physical {
-        rt.physical_then(
+        rt.physical_then_with_modifier(
             app,
             crate::PhysicalInput::Key {
                 key,
@@ -320,6 +421,7 @@ pub(crate) fn keyboard_core(
             logical,
             input.base,
             input.unhandled,
+            logical_modifier,
         )
     } else if let Some(ev) = logical {
         if !input.pressed {
@@ -347,18 +449,27 @@ pub(crate) fn keyboard(
     unhandled: Option<Unhandled>,
     suppress_logical: bool,
 ) -> bool {
+    rt.set_key_modifier_state(map_key_modifier_state(mods));
     let pressed = event.state == ElementState::Pressed;
     let logical = (!suppress_logical && (pressed || rt.wants_key_up()))
         .then(|| map_key_event(event, mods))
         .flatten()
         .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    let key_without_mods = {
+        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+        Some(event.key_without_modifiers())
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let key_without_mods: Option<winit::keyboard::Key> = None;
+    let logical_modifier = logical_modifier_from_winit(&event.logical_key, event.location, key_without_mods.as_ref());
     let physical = match event.physical_key {
         PhysicalKey::Code(key) => Some(key),
         PhysicalKey::Unidentified(_) => None,
     };
     let text = (!suppress_logical).then(|| platform_text(event)).flatten();
     let consumed_mods = consumed_mods(event, text.as_deref(), map_mods(mods));
-    keyboard_core(
+    keyboard_core_with_modifier(
         rt,
         app,
         KeyInput {
@@ -372,140 +483,8 @@ pub(crate) fn keyboard(
             text,
             consumed_mods,
         },
+        logical_modifier,
     )
-}
-
-/// Translates a host-neutral IME event (with any reconversion selection range) into the runtime.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime_core(rt: &mut RuntimeCore, select: Option<Range<usize>>, ime: Ime) {
-    // A reconversion the input method confirmed comes first: the composition it starts replaces
-    // that range.
-    if let Some(range) = select {
-        rt.ime(Ime::Select(range));
-    }
-    rt.ime(ime);
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-enum ImeAllowed {
-    #[default]
-    Disabled,
-    Enabled { sent: Option<([f32; 4], f32)> },
-}
-
-/// Host-side IME sync state (avoiding redundant Wayland `zwp_text_input_v3` commits) and
-/// pending dead-key tracking for one window or overlay.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) struct ImeSync {
-    allowed: ImeAllowed,
-    /// Last IME purpose published to the host window, or `None` when unknown after `clear()`.
-    purpose: Option<crate::ImePurpose>,
-    dead_key: super::dead_key::State,
-}
-
-impl Default for ImeSync {
-    fn default() -> Self {
-        Self { allowed: ImeAllowed::Disabled, purpose: Some(crate::ImePurpose::Normal), dead_key: Default::default() }
-    }
-}
-
-/// Native window IME calls needed for one frame or focus sync.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) struct ImeStep {
-    pub(crate) cancel: bool,
-    pub(crate) set_allowed: Option<bool>,
-    pub(crate) set_purpose: Option<crate::ImePurpose>,
-    pub(crate) cursor_area: Option<[f32; 4]>,
-}
-
-impl ImeSync {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn is_enabled(self) -> bool { matches!(self.allowed, ImeAllowed::Enabled { .. }) }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn clear(&mut self) {
-        let purpose = (self.purpose == Some(crate::ImePurpose::Normal)).then_some(crate::ImePurpose::Normal);
-        *self = Self { allowed: ImeAllowed::Disabled, purpose, dead_key: Default::default() };
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn step_dead_key(&mut self, event: &winit::event::KeyEvent) -> bool {
-        self.dead_key.step_winit(event)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn step_dead_key_parts(&mut self, logical: &winit::keyboard::Key, text: Option<&str>, pressed: bool, repeat: bool) -> bool {
-        let has_printable = text.is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control));
-        let ev = super::dead_key::classify(logical, has_printable, pressed, repeat);
-        super::dead_key::step(&mut self.dead_key, ev).into_iter().any(|e| e == super::dead_key::Effect::SwallowEscape)
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn reset_dead_key(&mut self) { self.dead_key.reset(); }
-
-    /// Drops the last-sent cursor area while keeping the current enabled state.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn invalidate_area(&mut self) {
-        if let ImeAllowed::Enabled { sent } = &mut self.allowed { *sent = None; }
-    }
-
-    /// Advances host IME state for one sync and returns the window calls to issue.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn step(&mut self, reset: bool, area: Option<[f32; 4]>, purpose: crate::ImePurpose, secure_focus: bool, focused: bool, scale: f32) -> ImeStep {
-        let allowed = area.is_some() && !secure_focus && focused;
-        let changed = reset || allowed != self.is_enabled();
-        if changed || !focused { self.dead_key.reset(); }
-        let set_allowed = changed.then(|| {
-            self.allowed = if allowed { ImeAllowed::Enabled { sent: None } } else { ImeAllowed::Disabled };
-            allowed
-        });
-        let set_purpose = (allowed && self.purpose != Some(purpose)).then(|| { self.purpose = Some(purpose); purpose });
-        let cursor_area = match (&mut self.allowed, area) {
-            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => { *sent = Some((a, scale)); Some(a) }
-            _ => None,
-        };
-        ImeStep { cancel: reset, set_allowed, set_purpose, cursor_area }
-    }
-}
-
-/// Translates a winit `Ime` event (plus any native reconversion range and clauses) into the
-/// runtime.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime(rt: &mut RuntimeCore, window: &Window, ime_state: &mut ImeSync, ime: WIme) {
-    ime_state.reset_dead_key();
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if matches!(ime, WIme::Preedit(..) | WIme::Commit(_)) {
-        window.reset_dead_keys();
-    }
-    if matches!(ime, WIme::Enabled | WIme::Disabled) {
-        ime_state.invalidate_area();
-    }
-    let select = crate::platform::ime::take_select(window);
-    let event = match ime {
-        WIme::Preedit(s, cur) => {
-            let clauses = crate::platform::ime::take_clauses(window, &s);
-            Ime::Preedit(s, cur, clauses)
-        }
-        WIme::Commit(s) => Ime::Commit(s),
-        WIme::Enabled => Ime::Enabled,
-        WIme::Disabled => Ime::Disabled,
-    };
-    ime_core(rt, select, event);
-}
-
-/// Returns the current IME cursor area converted to window points.
-pub(crate) fn ime_area_window(rt: &RuntimeCore) -> Option<[f32; 4]> {
-    rt.ime_area.map(|a| rt.to_window(a))
-}
-
-/// Takes any pending IME reset flag and returns the current IME cursor area in window points.
-pub(crate) fn ime_sync_state(rt: &mut RuntimeCore) -> (bool, Option<[f32; 4]>) {
-    let reset = std::mem::take(&mut rt.edit.ime_reset);
-    let area = ime_area_window(rt);
-    (reset, area)
 }
 
 /// Releases held keys, cancels active pointer/drag capture, finishes open IME composition,
@@ -518,6 +497,7 @@ pub(crate) fn hide_reset(
 ) {
     *mods = ModifiersState::empty();
     *control_click = false;
+    rt.set_key_modifier_state(crate::KeyModifierState::default());
     rt.cancel_pointer();
     rt.finish_composition();
     rt.keys_lost();
@@ -533,110 +513,12 @@ pub(crate) fn pointer_cancel(
     control_click: &mut bool,
     only_if_captured: bool,
 ) -> bool {
-    if only_if_captured && !rt.pointer_captured() && !*control_click {
+    if only_if_captured && !rt.pointer_captured() && !rt.autoscroll_held() && !*control_click {
         return false;
     }
     *control_click = false;
     rt.cancel_pointer();
     true
-}
-
-/// Computes the IME sync step for `rt` and advances `ime_state`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime_sync_step(rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) -> ImeStep {
-    let (reset, area) = ime_sync_state(rt);
-    ime_state.step(reset, area, rt.edit.ime_purpose, rt.has_secure_focus(), focused, rt.window_scale())
-}
-
-/// Maps Rune's [`ImePurpose`](crate::ImePurpose) to winit's `ImePurpose`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn winit_ime_purpose(purpose: crate::ImePurpose) -> winit::window::ImePurpose {
-    match purpose {
-        crate::ImePurpose::Normal => winit::window::ImePurpose::Normal,
-        crate::ImePurpose::Password => winit::window::ImePurpose::Password,
-        crate::ImePurpose::Terminal => winit::window::ImePurpose::Terminal,
-    }
-}
-
-/// Maps Rune's active `OptionAsAlt` mode and IME allowance to winit's macOS `OptionAsAlt`.
-#[cfg(target_os = "macos")]
-pub(crate) fn winit_option_as_alt(
-    ime_allowed: bool,
-    mode: crate::OptionAsAlt,
-) -> winit::platform::macos::OptionAsAlt {
-    use winit::platform::macos::OptionAsAlt as WinitOptionAsAlt;
-    if !ime_allowed {
-        return WinitOptionAsAlt::None;
-    }
-    match mode {
-        crate::OptionAsAlt::None => WinitOptionAsAlt::None,
-        crate::OptionAsAlt::Left => WinitOptionAsAlt::OnlyLeft,
-        crate::OptionAsAlt::Right => WinitOptionAsAlt::OnlyRight,
-        crate::OptionAsAlt::Both => WinitOptionAsAlt::Both,
-    }
-}
-
-/// Ordered native window IME calls produced by [`sync_ime`] for one [`ImeStep`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) enum ImeOp {
-    Cancel,
-    SetAllowed(bool),
-    SetPurpose(crate::ImePurpose),
-    SetCursorArea([f32; 4]),
-}
-
-/// Expands `step` into the host window IME calls to issue, given whether IME was already enabled
-/// before `step`. Enabling from a disabled state skips a redundant `set_ime_allowed(false)`,
-/// while resetting an already-enabled session (for example switching between editable fields)
-/// still toggles `false -> true` to drop any prior composition.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime_ops(was_enabled: bool, step: ImeStep) -> crate::machine::Effects<ImeOp> {
-    let mut ops = crate::machine::Effects::none();
-    if step.cancel { ops.push(ImeOp::Cancel); }
-    if let Some(allowed) = step.set_allowed {
-        if !allowed || was_enabled { ops.push(ImeOp::SetAllowed(false)); }
-        if allowed {
-            if let Some(purpose) = step.set_purpose { ops.push(ImeOp::SetPurpose(purpose)); }
-            ops.push(ImeOp::SetAllowed(true));
-        }
-    } else if let Some(purpose) = step.set_purpose {
-        ops.push(ImeOp::SetPurpose(purpose));
-    }
-    if let Some(a) = step.cursor_area { ops.push(ImeOp::SetCursorArea(a)); }
-    ops
-}
-
-/// Synchronizes a window's OS IME allowance, cursor area, and published text with the runtime.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) {
-    let was_enabled = ime_state.is_enabled();
-    let step = ime_sync_step(rt, ime_state, focused);
-    let ime_allowed = ime_state.is_enabled();
-    let mut cursor_area = None;
-    for op in ime_ops(was_enabled, step) {
-        match op {
-            ImeOp::Cancel => crate::platform::ime::cancel(window),
-            ImeOp::SetAllowed(allowed) => window.set_ime_allowed(allowed),
-            ImeOp::SetPurpose(purpose) => window.set_ime_purpose(winit_ime_purpose(purpose)),
-            ImeOp::SetCursorArea(a) => cursor_area = Some(a),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use winit::platform::macos::WindowExtMacOS;
-        let want = winit_option_as_alt(ime_allowed, rt.edit.ime_option_as_alt);
-        if window.option_as_alt() != want {
-            window.set_option_as_alt(want);
-        }
-    }
-    crate::platform::ime::sync(window, if ime_allowed { rt.ime_text() } else { None });
-    if let Some(a) = cursor_area {
-        window.set_ime_cursor_area(
-            LogicalPosition::new(a[0] as f64, a[1] as f64),
-            LogicalSize::new(a[2] as f64, a[3] as f64),
-        );
-    }
 }
 
 /// Samples OS accessibility preferences (reduced motion, contrast theme, increased contrast,

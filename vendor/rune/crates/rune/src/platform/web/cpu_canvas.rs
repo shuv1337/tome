@@ -128,7 +128,7 @@ impl CpuCanvas {
     /// `Effect`, `NativeSurface`, `LinearBlend`) paint live via `Scene::degraded(true)` instead
     /// of freezing frames; non-degradable reasons (`SlugText`, `OutlineGlyph`, `UnknownKind`,
     /// `Target`) log once, leave the last frame up, and return `Err(reason)`.
-    pub(super) fn paint(&mut self, rt: &mut RuntimeCore, size: (u32, u32)) -> Result<Cost, NeedsGpu> {
+    pub(super) fn paint(&mut self, rt: &mut RuntimeCore, size: (u32, u32), has_compositor: bool, sync_caches: bool) -> Result<Cost, NeedsGpu> {
         debug_assert_eq!(rt.renderer_kind(), crate::RendererKind::Cpu);
         let (w, h) = (size.0.max(1), size.1.max(1));
         if self.size != (w, h) {
@@ -153,58 +153,89 @@ impl CpuCanvas {
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
             .native_surfaces(!rt.surfaces.is_empty())
+            .compositor(has_compositor)
             .font_smoothing(rt.font_smoothing());
         if self.transparent {
             scene = scene.lcd(false);
         }
         let (painted, degraded) = match self.painter.paint(&scene, &mut Target::new(&mut self.buffer, w, h)) {
             Ok(painted) => (painted, false),
-            Err(reason) => match classify_cpu_needs_gpu(reason) {
-                WebCpuNeedsGpuAction::PaintDegraded(why) => {
-                    if self.logged_needs_gpu.note(why) {
-                        web_sys::console::warn_1(
-                            &format!(
-                                "rune: web CPU canvas degraded GPU-only feature {why:?} so frames stay live until GPU hand-over"
-                            )
-                            .into(),
-                        );
-                    }
-                    let degraded_scene = scene.degraded(true);
-                    match self.painter.paint(&degraded_scene, &mut Target::new(&mut self.buffer, w, h)) {
-                        Ok(painted) => {
-                            crate::marks::mark("cpu_first.degraded_paint");
-                            (painted, true)
+            Err(reason) => {
+                let cause_idx = scene.needs_gpu_cause().and_then(|(_, idx)| idx);
+                match classify_cpu_needs_gpu(reason) {
+                    WebCpuNeedsGpuAction::PaintDegraded(why) => {
+                        if self.logged_needs_gpu.note(why) {
+                            let element = rt.needs_gpu_element_label(why, cause_idx);
+                            let detail = match element.as_deref() {
+                                Some(path) => format!("{}, element {path:?}", why.name()),
+                                None => why.name().to_owned(),
+                            };
+                            web_sys::console::warn_1(
+                                &format!(
+                                    "rune: web CPU canvas degraded GPU-only feature ({detail}) so frames stay live until GPU hand-over"
+                                )
+                                .into(),
+                            );
                         }
-                        Err(non_degradable) => {
-                            self.last_degraded = false;
-                            if self.logged_needs_gpu.note(non_degradable) {
-                                web_sys::console::warn_1(
-                                    &format!(
-                                        "rune: web CPU canvas cannot paint {non_degradable:?}; holding previous frame for GPU"
-                                    )
-                                    .into(),
-                                );
+                        let degraded_scene = scene.degraded(true);
+                        match self.painter.paint(&degraded_scene, &mut Target::new(&mut self.buffer, w, h)) {
+                            Ok(painted) => {
+                                drop(degraded_scene);
+                                crate::marks::mark("cpu_first.degraded_paint");
+                                (painted, true)
                             }
-                            crate::marks::mark("cpu_first.needs_gpu");
-                            return Err(non_degradable);
+                            Err(non_degradable) => {
+                                self.last_degraded = false;
+                                let block_idx = degraded_scene
+                                    .blocking_needs_gpu_cause()
+                                    .and_then(|(_, idx)| idx);
+                                let element = rt.needs_gpu_element_label(non_degradable, block_idx);
+                                if self.logged_needs_gpu.note(non_degradable) {
+                                    let detail = match element.as_deref() {
+                                        Some(path) => {
+                                            format!("{}, element {path:?}", non_degradable.name())
+                                        }
+                                        None => non_degradable.name().to_owned(),
+                                    };
+                                    web_sys::console::warn_1(
+                                        &format!(
+                                            "rune: web CPU canvas cannot paint ({detail}); holding previous frame for GPU"
+                                        )
+                                        .into(),
+                                    );
+                                }
+                                crate::window::cpu_first::record_needs_gpu_marks(
+                                    non_degradable,
+                                    element.as_deref(),
+                                );
+                                return Err(non_degradable);
+                            }
                         }
                     }
-                }
-                WebCpuNeedsGpuAction::HoldPreviousFrame(why) => {
-                    self.last_degraded = false;
-                    if self.logged_needs_gpu.note(why) {
-                        web_sys::console::warn_1(
-                            &format!(
-                                "rune: web CPU canvas cannot paint {why:?}; holding previous frame for GPU"
-                            )
-                            .into(),
-                        );
+                    WebCpuNeedsGpuAction::HoldPreviousFrame(why) => {
+                        self.last_degraded = false;
+                        let element = rt.needs_gpu_element_label(why, cause_idx);
+                        if self.logged_needs_gpu.note(why) {
+                            let detail = match element.as_deref() {
+                                Some(path) => format!("{}, element {path:?}", why.name()),
+                                None => why.name().to_owned(),
+                            };
+                            web_sys::console::warn_1(
+                                &format!(
+                                    "rune: web CPU canvas cannot paint ({detail}); holding previous frame for GPU"
+                                )
+                                .into(),
+                            );
+                        }
+                        crate::window::cpu_first::record_needs_gpu_marks(why, element.as_deref());
+                        return Err(why);
                     }
-                    crate::marks::mark("cpu_first.needs_gpu");
-                    return Err(why);
                 }
-            },
+            }
         };
+        if sync_caches {
+            self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
+        }
         self.last_degraded = degraded;
         let put = crate::time::Instant::now();
         let plan = self.painter.upload_plan(&painted, (w, h));
@@ -272,6 +303,19 @@ impl CpuCanvas {
 
     /// Whether the most recently painted CPU frame used degraded fallback mode.
     pub(super) fn last_degraded(&self) -> bool { self.last_degraded }
+
+    /// Fulfills any pending `Tx::capture_subtree` requests on this CPU canvas painter.
+    pub(super) fn capture_pending_subtrees(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        if !rt.has_pending_subtree_captures() {
+            return false;
+        }
+        let requests = rt.take_subtree_captures();
+        for (id, key) in requests {
+            let res = self.painter.capture_subtree_core(rt, &key);
+            rt.resolve_subtree_capture(id, res);
+        }
+        true
+    }
 
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.
     pub(super) fn pixels(&self) -> &[u8] { &self.buffer }

@@ -14,7 +14,7 @@ use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
     self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
 };
-use crate::frame::stage::{FrameStage, StageGuard};
+use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::chrome::sync_platform_core;
@@ -25,7 +25,10 @@ use crate::window::surface::{
     reblend_core,
 };
 #[cfg(target_os = "macos")]
-use crate::window::surface::{RedrawEvent, TIMER_FRAME, configure};
+use crate::window::surface::{
+    RedrawEvent, TIMER_FRAME, configure, frame_needs_drawable_copy_src,
+    sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
+};
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 #[cfg(target_os = "windows")]
@@ -69,7 +72,7 @@ fn apply_missed_core(
     if !stepped { state.app.covered_wake(); }
     state.clipboard.flush_core(state.app.rt_mut());
     crate::haptics::flush_live(state.app.rt_mut(), false);
-    state.reports.skipped();
+    state.reports.skipped(crate::FrameSkip::from_missed(missed));
     effects
 }
 
@@ -85,7 +88,7 @@ enum LostPresent {
 /// and either arms a bounded backoff retry or reports `GiveUp` once `SurfaceRetries` is exhausted.
 #[allow(clippy::too_many_arguments)]
 fn apply_lost_present_core(
-    surface_retries: &SurfaceRetries,
+    surface_retries: &mut SurfaceRetries,
     policy: crate::gpu::fallback::Policy,
     software_available: bool,
     surface_ok: &mut bool,
@@ -95,10 +98,11 @@ fn apply_lost_present_core(
     idle: &mut bool,
     now: Instant,
 ) -> LostPresent {
+    surface_retries.note_lost();
     *surface_ok = false;
     *presented = None;
     *idle = true;
-    reports.skipped();
+    reports.skipped(crate::FrameSkip::Surface);
     match surface_retries.loss_retry(now, policy, software_available) {
         Some(at) => {
             let _ = backoff.step(BackoffEvent::At(at));
@@ -176,7 +180,7 @@ impl Host {
             self.app.covered_wake();
             let _ = self.app.rt_mut().take_hold_frame();
             self.clipboard.flush_core(self.app.rt_mut());
-            self.frame_reports.skipped();
+            self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
     }
@@ -186,6 +190,13 @@ impl Host {
     /// Draws a frame. `resizing` draws one for a size the user just dragged the window to, at
     /// once: AppKit shows the new size when the event returns, with or without it.
     pub(in crate::window) fn draw(&mut self, resizing: bool) {
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing));
+        #[cfg(not(target_os = "macos"))]
+        self.draw_inner(resizing);
+    }
+
+    fn draw_inner(&mut self, resizing: bool) {
         self.reset_frame_hold();
         if self.poll_gpu_loss() { return; }
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
@@ -199,14 +210,18 @@ impl Host {
         // Linux: so does one there (`linux::cpu_frame`).
         #[cfg(target_os = "linux")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
-        let seq = self.frame_reports.next_seq();
-        let _stage_scope = self.observability.scope_stages(seq);
+        // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
+        #[cfg(target_os = "macos")]
+        if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
+        let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+        let saved_attempt = frame_scope.saved_attempt();
         let mut frame = WindowFrame {
             host: self,
             resizing,
-            state: FrameState { redraw_stage: StageGuard::enter(FrameStage::Redraw), ..FrameState::default() },
+            state: FrameState { frame_scope, ..FrameState::default() },
         };
         host_step::run(&mut frame);
+        self.frame_reports.end_attempt(saved_attempt);
     }
 }
 
@@ -227,13 +242,20 @@ struct FrameState {
     materials_checked: bool,
     #[cfg(target_os = "macos")]
     frame_time: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    transactional: bool,
+    #[cfg(target_os = "macos")]
+    used_copy_src: bool,
     only_loops: bool,
+    ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
     post_acquire_done: bool,
     now: Option<Instant>,
+    quiet_step: Option<std::time::Duration>,
+    report_started: Option<Instant>,
     encoded: Option<Instant>,
-    redraw_stage: StageGuard,
+    frame_scope: FrameStageScope,
     present_returned: Option<Instant>,
     urgent_admitted: bool,
 }
@@ -248,13 +270,125 @@ impl WindowFrame<'_> {
     fn reblend_surface(&mut self) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut()) else { return false };
         let Some(surface) = l.surface.as_ref() else { return false };
-        let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut());
+        let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(), Some(&mut self.host.meter));
         l.damage.reset();
         #[cfg(target_os = "windows")]
         l.native.slot.reconfigured(ok);
         #[cfg(target_os = "macos")]
         if ok { l.note_surface_configured(); }
         ok
+    }
+
+    #[cfg(target_os = "macos")]
+    fn frame_needs_copy_src(&self) -> bool {
+        let Some(l) = self.host.win.as_ref() else { return false };
+        let rt = self.host.app.rt();
+        frame_needs_drawable_copy_src(
+            &rt.instances,
+            (l.config.width, l.config.height),
+            self.host.app.has_compositor(),
+            rt.has_pending_frame_captures(),
+            l.alpha.is_some(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_macos_acquire(&mut self) -> bool {
+        if let Some(l) = self.host.win.as_mut() {
+            l.restore_hidden_drawable();
+            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() {
+                l.ensure_after_presented_hook();
+            }
+        }
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return true;
+        };
+        if !l.surface_ok {
+            return true;
+        }
+        let Some(surface) = l.surface.as_ref() else { return true };
+        let rt = self.host.app.rt();
+        let has_compositor = self.host.app.has_compositor();
+        let size = (l.config.width, l.config.height);
+        let has_alpha = l.alpha.is_some();
+        match sync_metal_copy_src_before_acquire(
+            surface,
+            gpu,
+            &mut l.config,
+            &mut l.native.copy_src,
+            || frame_needs_drawable_copy_src(&rt.instances, size, has_compositor, rt.has_pending_frame_captures(), has_alpha),
+            Some(&mut self.host.meter),
+        ) {
+            Ok(true) => {
+                l.damage.reset();
+                l.note_surface_configured();
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                eprintln!("rune: could not reconfigure a Metal surface for COPY_SRC: {error}");
+                l.surface_ok = false;
+                self.host.meter.failed(Missed::Unconfigured);
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn needs_copy_src_upgrade(&self) -> bool {
+        self.host.gpu.as_ref().is_some_and(|(gpu, _)| gpu.backend() == wgpu::Backend::Metal)
+            && self.host.win.as_ref().is_some_and(|l| l.native.copy_src.needs_post_step_check())
+            && self.frame_needs_copy_src()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn upgrade_copy_src(&mut self) -> bool {
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return false;
+        };
+        let Some(surface) = l.surface.as_ref() else { return false };
+        match upgrade_metal_copy_src(surface, gpu, &mut l.config, &mut l.native.copy_src, Some(&mut self.host.meter)) {
+            Ok(true) => {
+                l.damage.reset();
+                l.note_surface_configured();
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                eprintln!("rune: could not upgrade a Metal surface for COPY_SRC: {error}");
+                l.surface_ok = false;
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_copy_src_usage(&mut self) {
+        self.state.used_copy_src = self.host.win.as_ref().is_some_and(|l| l.native.copy_src.tracks_presented())
+            && self.frame_needs_copy_src();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn settle_launch_drawables(&mut self, now: Instant) {
+        let Some(l) = self.host.win.as_mut() else { return };
+        if self.state.hidden { return; }
+        let Some(latency) = l.native.launch_drawables.settle(self.host.idle, now) else { return };
+        l.config.desired_maximum_frame_latency = latency;
+        let configured = match (l.surface.as_ref(), self.host.gpu.as_ref()) {
+            (Some(surface), Some((gpu, _))) => Some(configure(surface, gpu, &l.config)),
+            _ => None,
+        };
+        match configured {
+            Some(Ok(())) => {
+                l.note_surface_configured();
+                self.host.meter.configured();
+            }
+            Some(Err(error)) => {
+                eprintln!("rune: a window's surface refused its frame latency: {error}");
+                l.surface_ok = false;
+            }
+            None => {}
+        }
     }
 }
 
@@ -291,6 +425,28 @@ pub(super) fn prepare_window_acquire(
     }
 }
 
+/// Computes `(update_ms, report_started)` for `FrameReports::drawn_with_present`.
+///
+/// On `Gate::QuietTimer` frames that draw, the runtime stepped before `on_quiet_will_draw`
+/// (`DisplayLink`) and `acquire`. Adding the recorded `quiet_step` duration to the post-acquire
+/// span and shifting `report_started` back by `quiet_step` keeps both `update_ms` and
+/// `encode_ms = (encoded - started) - update_ms` free of `DisplayLink` and `Acquire` waits.
+pub(super) fn quiet_adjusted_timing(
+    post_acquire: Instant,
+    sync_at: Instant,
+    quiet_step: Option<std::time::Duration>,
+) -> (f64, Instant) {
+    let post_acquire_dur = sync_at.saturating_duration_since(post_acquire);
+    match quiet_step {
+        Some(quiet) => {
+            let total_update = quiet.saturating_add(post_acquire_dur);
+            let report_started = post_acquire.checked_sub(quiet).unwrap_or(post_acquire);
+            (total_update.as_secs_f64() * 1000.0, report_started)
+        }
+        None => (post_acquire_dur.as_secs_f64() * 1000.0, post_acquire),
+    }
+}
+
 /// The window's display refresh: its display link's on macOS, else the monitor's.
 pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     #[cfg(target_os = "macos")]
@@ -298,6 +454,22 @@ pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|hz| hz as f64 / 1000.0)
 }
 
+/// Whether macOS native window presentation state currently blocks `only_loops` and
+/// `Gate::QuietTimer` (`PresumeShown` launch priming or unsettled/transactional native materials).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[inline]
+pub(super) fn macos_native_blocking(presumed_shown: bool, materials_require_sync: bool) -> bool {
+    presumed_shown || materials_require_sync
+}
+
 #[cfg(test)]
 #[path = "draw_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "draw/material_gate_tests.rs"]
+mod material_gate_tests;
+
+#[cfg(test)]
+#[path = "draw/skip_tests.rs"]
+mod skip_tests;

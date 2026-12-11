@@ -3,6 +3,7 @@
 use super::*;
 use crate::edit::Key;
 
+pub(in crate::runtime) mod access_keys;
 mod keys;
 mod query;
 mod set;
@@ -32,11 +33,67 @@ const LANDMARK_ROLES: [&str; 6] = ["banner", "navigation", "main", "complementar
 
 const PRESSABLE_ROLES: [&str; 9] = ["button", "link", "tab", "checkbox", "switch", "radio", "combobox", "treeitem", "gridcell"];
 
-/// The innermost open modal and the nodes input may reach while it shows: its subtree, the
-/// popovers anchored inside it, and the window's caption buttons.
+/// Invalidation stamp for per-build modal bounding boxes and overflow candidate lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct ModalGeomStamp {
+    pub(in crate::runtime) nodes_gen: u64,
+    pub(in crate::runtime) node_count: usize,
+    pub(in crate::runtime) grid_seq: u64,
+    pub(in crate::runtime) live_layout_gen: u64,
+    pub(in crate::runtime) scale_bits: u32,
+    pub(in crate::runtime) turn_len: usize,
+}
+
+/// Lazily computed per-build screen-space bounds and non-root-contained overflow indices for one
+/// [`ActiveModal`], keeping outside pointer-move checks O(1) when nothing overflows the root/host.
+#[derive(Default)]
+pub(in crate::runtime) struct ModalGeomCache {
+    pub(in crate::runtime) surface_stamp: Option<ModalGeomStamp>,
+    pub(in crate::runtime) surface_overflow_bbox: [f32; 4],
+    pub(in crate::runtime) surface_root_covered: bool,
+    pub(in crate::runtime) surface_overflow: Vec<usize>,
+    pub(in crate::runtime) host_stamp: Option<ModalGeomStamp>,
+    pub(in crate::runtime) host_overflow_bbox: [f32; 4],
+    pub(in crate::runtime) host_overflow: Vec<usize>,
+    #[cfg(test)]
+    pub(in crate::runtime) surface_rebuilds: usize,
+    #[cfg(test)]
+    pub(in crate::runtime) host_rebuilds: usize,
+}
+
+/// One active modal layer: its modal node index, optional host container (`None` = whole
+/// window), its own live surface (`own`), the host nodes it isolates (`host_nodes`), and
+/// compact pre-collected candidate node lists for O(K) pointer isolation checks.
+pub(in crate::runtime) struct ActiveModal {
+    pub(in crate::runtime) index: usize,
+    pub(in crate::runtime) host: Option<usize>,
+    pub(in crate::runtime) own: Vec<bool>,
+    pub(in crate::runtime) host_nodes: Option<Vec<bool>>,
+    /// Ascending indices `j != index` in `own` qualifying as surface members (`above`,
+    /// `takes_hit`, or `focus.enabled`). `index` itself is tested directly first.
+    pub(in crate::runtime) surface_nodes: Vec<usize>,
+    /// Ascending indices `j != host` in `host_nodes` excluding `above.backdrop` overlays.
+    pub(in crate::runtime) host_surface_nodes: Vec<usize>,
+    /// Lazily populated per-build geometry culling cache.
+    pub(in crate::runtime) geom_cache: std::cell::RefCell<ModalGeomCache>,
+}
+
+/// Active modal layer(s) and the combined reachability mask while any modal shows.
+/// Layers are ordered outermost-first; the last entry is the topmost active modal.
 pub(in crate::runtime) struct ModalScope {
-    index: usize,
-    members: Vec<bool>,
+    pub(in crate::runtime) layers: Vec<ActiveModal>,
+    pub(in crate::runtime) members: Vec<bool>,
+    pub(in crate::runtime) has_window_modal: bool,
+    /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
+    pub(in crate::runtime) nodes_gen: u64,
+}
+
+/// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
+/// document-order (`tab_index <= 0`) nodes, tie-broken by tree index.
+#[inline]
+pub(in crate::runtime) fn tab_sort_key(nodes: &[Node], i: usize) -> (i32, usize) {
+    let n = nodes[i].focus.order;
+    (if n > 0 { n } else { i32::MAX }, i)
 }
 
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
@@ -91,13 +148,21 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 }
 
 /// Pushes focus (and a secure flag) into an input's app-owned editor and mirrors it back.
-fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool) -> bool {
+/// When `select_all` is true and no IME composition is active, selects the entire buffer.
+/// Returns `None` when a fallible edit lens declines (target `TextEdit` is gone).
+fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<bool> {
     let Some(access) = &input.access else {
         input.edit.focused = focused;
+        if select_all && !input.edit.is_composing() {
+            let len = input.edit.text.len();
+            if input.edit.anchor != 0 || input.edit.focus != len || input.edit.secondary_carets().next().is_some() {
+                input.edit.set_selection(0, len);
+            }
+        }
         input.model_flags.focused = focused;
-        return false;
+        return Some(false);
     };
-    let edit = access(states);
+    let edit = access(states)?;
     let mut changed = false;
     if input.edit.is_secure() && !edit.is_secure() {
         edit.set_secure(true);
@@ -107,7 +172,6 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
         changed = true;
     }
     edit.set_single_line(input.single_line);
-    edit.set_max_len(input.max_len);
     if let Some(revealed) = input.revealed_override
         && edit.is_revealed() != revealed
     {
@@ -126,6 +190,13 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
         edit.break_history_group();
         changed = true;
     }
+    if select_all && !edit.is_composing() {
+        let len = edit.text.len();
+        if edit.anchor != 0 || edit.focus != len || edit.secondary_carets().next().is_some() {
+            edit.set_selection(0, len);
+            changed = true;
+        }
+    }
     input.model_flags = crate::el::InputModelFlags::of(edit);
     if edit.is_secure() {
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
@@ -141,7 +212,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
         text.clone_from(&edit.text);
         input.edit.text = text;
     }
-    changed
+    Some(changed)
 }
 
 /// Whether node `i` in `nodes` is a landmark F6 cycles between.
@@ -151,7 +222,7 @@ fn is_landmark(nodes: &[Node], i: usize) -> bool {
 }
 
 /// Node `j` is node `i` or inside it.
-fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
+pub(in crate::runtime) fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
     let (p, root) = (nodes[j].path.as_str(), nodes[i].path.as_str());
     p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
 }
@@ -164,30 +235,231 @@ fn landmark_of(nodes: &[Node], mut i: usize) -> Option<usize> {
     }
 }
 
-impl ModalScope {
-    fn build(nodes: &[Node], is_exiting: impl Fn(usize) -> bool, is_unmounted: impl Fn(usize) -> bool) -> Option<Self> {
-        let index = nodes.iter().enumerate().rev()
-            .find(|(i, n)| n.handlers.get().is_some_and(|h| h.modal.is_some()) && !is_exiting(*i) && !is_unmounted(*i)).map(|(i, _)| i)?;
-        // The caption buttons are the window's, not the view's: a modal in the view leaves them
-        // to the pointer and assistive technology, as the native ones are. So are a Linux
-        // frame's resize edges (`titlebar::linux`).
-        let caption = |n: &Node| matches!(n.key.as_deref(), Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY))
-            && n.parent.is_some_and(|p| nodes[p].key.as_deref() == Some(crate::titlebar::FRAME_KEY));
-        let mut members: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| i == index || caption(n)).collect();
-        // Portals are root siblings. Follow their anchor ownership, including chained
-        // popovers, rather than requiring their layout parent to be the modal.
-        loop {
-            let mut changed = false;
-            for (i, n) in nodes.iter().enumerate() {
-                if members[i] || is_exiting(i) || is_unmounted(i) { continue; }
-                let parent_inside = n.parent.is_some_and(|p| members[p]);
-                let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
-                    .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && members[j]));
-                if parent_inside || anchor_inside { members[i] = true; changed = true; }
-            }
-            if !changed { break; }
+/// Window caption buttons and Linux frame resize edges stay outside modal isolation.
+fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
+    matches!(n.key.as_deref(), Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY))
+        && n.parent.is_some_and(|p| nodes[p].key.as_deref() == Some(crate::titlebar::FRAME_KEY))
+}
+
+/// Whether `candidate` is `root` or a descendant of `root`.
+fn node_in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
+    loop {
+        if candidate == root { return true; }
+        let Some(p) = nodes[candidate].parent else { return false };
+        candidate = p;
+    }
+}
+
+/// Whether node `n` matches a modal scope selector `key` (key, path, or keyed suffix).
+fn matches_scope_key(n: &Node, key: &str, has_slash: bool) -> bool {
+    n.named(key)
+        || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/'))
+            || crate::runtime::element_path::keyed_suffix_matches(&n.path, key)))
+}
+
+/// Resolves `El::modal_scope(key)` for modal `modal` to a live container outside `modal`'s
+/// subtree: nearest enclosing ancestor of `modal` first, then nearest enclosing ancestor of its
+/// `above` anchor chain, then the first live match in tree order.
+fn resolve_modal_host(
+    nodes: &[Node],
+    modal: usize,
+    key: &str,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if key.is_empty() { return None; }
+    let has_slash = key.contains('/');
+    let ok = |j: usize| {
+        j != modal
+            && !node_in_subtree(nodes, j, modal)
+            && !is_exiting(j)
+            && !is_unmounted(j)
+            && matches_scope_key(&nodes[j], key, has_slash)
+    };
+    let mut anc = nodes[modal].parent;
+    while let Some(a) = anc {
+        if ok(a) { return Some(a); }
+        anc = nodes[a].parent;
+    }
+    let mut cur = modal;
+    for _ in 0..crate::runtime::anchor::MAX_ANCHOR_CHAIN {
+        let Some(a) = nodes[cur].above.as_ref() else { break };
+        let Some(anchor) = nodes.iter().enumerate().find_map(|(j, n)| {
+            (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
+                && n.key.as_deref() == Some(&a.key))
+            .then_some(j)
+        }) else { break };
+        let mut p = Some(anchor);
+        while let Some(j) = p {
+            if ok(j) { return Some(j); }
+            p = nodes[j].parent;
         }
-        Some(Self { index, members })
+        cur = anchor;
+    }
+    (0..nodes.len()).find(|&j| ok(j))
+}
+
+/// Builds the live-surface mask for modal `index`: itself, its descendants, transitive anchored
+/// popovers, and window captions.
+fn build_own_mask(
+    nodes: &[Node],
+    index: usize,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let mut own: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| i == index || is_window_caption(nodes, n)).collect();
+    loop {
+        let mut changed = false;
+        for (i, n) in nodes.iter().enumerate() {
+            if own[i] || is_exiting(i) || is_unmounted(i) { continue; }
+            let parent_inside = n.parent.is_some_and(|p| own[p]);
+            let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
+                .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
+            if parent_inside || anchor_inside { own[i] = true; changed = true; }
+        }
+        if !changed { break; }
+    }
+    own
+}
+
+/// Builds the isolated host mask for `host` excluding `own` (and window captions): `host`, its
+/// descendants not in `own`, and transitive popovers anchored inside `host` outside `own`.
+fn build_host_mask(
+    nodes: &[Node],
+    host: usize,
+    own: &[bool],
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let mut mask = vec![false; nodes.len()];
+    if !own[host] && !is_window_caption(nodes, &nodes[host]) {
+        mask[host] = true;
+    }
+    loop {
+        let mut changed = false;
+        for (i, n) in nodes.iter().enumerate() {
+            if mask[i] || own[i] || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
+            let parent_inside = n.parent.is_some_and(|p| mask[p]);
+            let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
+                .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
+            if parent_inside || anchor_inside { mask[i] = true; changed = true; }
+        }
+        if !changed { break; }
+    }
+    mask
+}
+
+fn collect_surface_nodes(nodes: &[Node], index: usize, own: &[bool]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (j, n) in nodes.iter().enumerate() {
+        if j == index || !own[j] { continue; }
+        if n.above.is_some()
+            || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+            || n.focus.get().is_some_and(|f| f.enabled)
+        {
+            out.push(j);
+        }
+    }
+    out
+}
+
+fn collect_host_surface_nodes(nodes: &[Node], host: usize, host_nodes: &[bool]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (j, n) in nodes.iter().enumerate() {
+        if j != host && host_nodes[j] && !n.above.as_ref().is_some_and(|a| a.backdrop) {
+            out.push(j);
+        }
+    }
+    out
+}
+
+impl ModalScope {
+    pub(in crate::runtime) fn rest(&mut self) {
+        for layer in &mut self.layers {
+            let cache = layer.geom_cache.get_mut();
+            cache.surface_stamp = None;
+            cache.host_stamp = None;
+            crate::runtime::rest::shrink_clear(&mut cache.surface_overflow, 16);
+            crate::runtime::rest::shrink_clear(&mut cache.host_overflow, 16);
+        }
+    }
+
+    fn build(
+        nodes: &[Node],
+        nodes_gen: u64,
+        is_exiting: impl Fn(usize) -> bool,
+        is_unmounted: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        Self::build_from(nodes, nodes_gen, 0..nodes.len(), is_exiting, is_unmounted)
+    }
+
+    fn build_from(
+        nodes: &[Node],
+        nodes_gen: u64,
+        candidates: impl Iterator<Item = usize>,
+        is_exiting: impl Fn(usize) -> bool,
+        is_unmounted: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        let mut all: Vec<(usize, Option<usize>)> = Vec::new();
+        for i in candidates {
+            if is_exiting(i) || is_unmounted(i) { continue; }
+            let Some(m) = nodes[i].handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
+            let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, &is_exiting, &is_unmounted));
+            all.push((i, host));
+        }
+        if all.is_empty() { return None; }
+        let window_modal = all.iter().rev().find(|(_, h)| h.is_none()).map(|&(i, _)| i);
+        let mut layers = Vec::new();
+        let (mut members, has_window_modal) = if let Some(w) = window_modal {
+            let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
+            let surface_nodes = collect_surface_nodes(nodes, w, &own);
+            let members = own.clone();
+            layers.push(ActiveModal {
+                index: w,
+                host: None,
+                own,
+                host_nodes: None,
+                surface_nodes,
+                host_surface_nodes: Vec::new(),
+                geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
+            });
+            (members, true)
+        } else {
+            (vec![true; nodes.len()], false)
+        };
+        // Per host container, the last (topmost) mounted modal wins; process hosts outermost-first
+        // (ascending DFS pre-order index) so enclosing whole-window or outer-host modals take
+        // precedence over nested or occluded hosts.
+        let mut by_host: Vec<(usize, usize)> = Vec::new();
+        for &(m, h) in &all {
+            let Some(h) = h else { continue };
+            if let Some(slot) = by_host.iter_mut().find(|(eh, _)| *eh == h) {
+                slot.1 = m;
+            } else {
+                by_host.push((h, m));
+            }
+        }
+        by_host.sort_by_key(|&(h, _)| h);
+        for (h, m) in by_host {
+            if !members[h] || !members[m] { continue; }
+            let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
+            let host_nodes = build_host_mask(nodes, h, &own, &is_exiting, &is_unmounted);
+            let surface_nodes = collect_surface_nodes(nodes, m, &own);
+            let host_surface_nodes = collect_host_surface_nodes(nodes, h, &host_nodes);
+            for (slot, &blocked) in members.iter_mut().zip(host_nodes.iter()) {
+                if blocked { *slot = false; }
+            }
+            layers.push(ActiveModal {
+                index: m,
+                host: Some(h),
+                own,
+                host_nodes: Some(host_nodes),
+                surface_nodes,
+                host_surface_nodes,
+                geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
+            });
+        }
+        Some(Self { layers, members, has_window_modal, nodes_gen })
     }
 }
 
@@ -242,6 +514,26 @@ fn count_ancestor_walks<R>(f: impl FnOnce() -> R) -> (R, usize) {
     (out, count)
 }
 
+#[cfg(test)]
+mod disabled_request_tests;
+
+#[cfg(test)]
+mod keyboard_only_tests;
+
+#[cfg(test)]
+mod no_rescue_tests;
+
+#[cfg(test)]
+mod group_ring_tests;
+
+#[cfg(test)]
+mod ring_tests;
+
+#[cfg(test)]
+mod tab_always_tests;
+
+#[cfg(test)]
+mod type_select_tests;
 #[cfg(test)]
 #[path = "../focus_tests.rs"]
 mod tests;

@@ -6,8 +6,9 @@
 //! spaces or control characters. The check runs when the handler calls `open_url`; the open
 //! itself happens once the handler's frame is done.
 //!
-//! macOS asks `NSWorkspace`, Windows `ShellExecuteW`, Linux runs `xdg-open`, and Android sends
-//! `Intent.ACTION_VIEW`. Headless runs and tests never open anything: they keep the requests for
+//! macOS asks `NSWorkspace`, iOS asks `UIApplication`, Windows `ShellExecuteW`, Linux runs
+//! `xdg-open`, and Android sends `Intent.ACTION_VIEW`. Headless runs and tests never open
+//! anything: they keep the requests for
 //! [`crate::Runtime::take_url_requests`].
 //!
 //! [`Tx::open_url_then`](crate::Tx::open_url_then) also hands the app what came of the open, on
@@ -16,6 +17,7 @@
 pub(crate) mod incoming;
 pub(crate) mod instance;
 pub(crate) mod scheme;
+pub(crate) mod wayland;
 
 const MAX_LEN: usize = 8192;
 
@@ -248,10 +250,38 @@ impl crate::runtime::HostState {
         if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
         opened
     }
+
+    /// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN`, or records
+    /// it off a live window.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    pub(crate) fn open_link_with_token(&mut self, link: &Link, token: Option<&str>) -> Result<(), OpenUrlError> {
+        if !self.open_urls_natively {
+            self.push_url_request(link.url.clone());
+            return Ok(());
+        }
+        let opened = wayland::open_xdg(&link.url, token);
+        if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
+        opened
+    }
 }
 
 impl crate::runtime::RuntimeCore {
     pub(crate) fn open_urls(&mut self, links: Vec<Link>) {
+        if crate::compose::offscreen_dialogs_suppressed() {
+            if !links.is_empty() {
+                self.host.note_offscreen_url_refused();
+            }
+            for link in links {
+                if let Some(f) = link.opened.as_ref().and_then(Opened::take) {
+                    self.host.push_offscreen_url_refusal(f);
+                }
+            }
+            return;
+        }
+        if self.host.defer_open_urls && self.host.open_urls_natively {
+            self.host.push_pending_open_urls(links);
+            return;
+        }
         self.open_urls_with(links, crate::runtime::HostState::open_link);
     }
 
@@ -294,8 +324,8 @@ fn build_macos_url(url: &str) -> Option<objc2::rc::Retained<objc2_foundation::NS
 
 /// Percent-encodes non-ASCII bytes everywhere but an http(s) link's host, which Foundation
 /// IDNA-encodes. Only the host is left for it to fix, so it leaves existing `%XX` escapes alone.
-#[cfg(any(target_os = "macos", test))]
-fn encode_outside_host(url: &str) -> std::borrow::Cow<'_, str> {
+#[cfg(any(target_vendor = "apple", test))]
+pub(crate) fn encode_outside_host(url: &str) -> std::borrow::Cow<'_, str> {
     if url.is_ascii() { return std::borrow::Cow::Borrowed(url); }
     let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).map(|after| {
         let start = url.len() - after.len();
@@ -334,14 +364,12 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 fn open(url: &str) -> Result<(), OpenUrlError> {
-    debug_assert!(!url.starts_with('-'));
-    // xdg-open's argument loop rejects `--` as an unknown option; `check` guarantees a scheme prefix.
-    let mut child = std::process::Command::new("xdg-open").arg(url)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-        .spawn().map_err(|e| OpenUrlError::Failed(e.to_string()))?;
-    // Reap it so it doesn't linger as a zombie.
-    std::thread::spawn(move || { child.wait().ok(); });
-    Ok(())
+    wayland::open_xdg(url, None)
+}
+
+#[cfg(target_os = "ios")]
+fn open(url: &str) -> Result<(), OpenUrlError> {
+    crate::platform::ios::links::open_url(url)
 }
 
 #[cfg(target_os = "android")]
@@ -349,7 +377,7 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
     crate::platform::android::open_url(url).map_err(OpenUrlError::Failed)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows", target_os = "android", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
 fn open(_: &str) -> Result<(), OpenUrlError> { Err(OpenUrlError::Failed("this platform can't open links".into())) }
 
 #[cfg(test)]

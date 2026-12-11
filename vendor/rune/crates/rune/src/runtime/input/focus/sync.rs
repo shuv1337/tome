@@ -4,11 +4,26 @@ use super::*;
 
 impl RuntimeCore {
     pub(in crate::runtime) fn refresh_modal_index(&mut self) {
-        let scope = ModalScope::build(&self.tree.nodes, |i| self.subtree_exiting(i), |i| self.subtree_unmounted(i));
+        let nodes_gen = self.tree.nodes_gen();
+        let scope = if let Some(indices) = self.tree.fresh_input_indices() {
+            if indices.modal_nodes.is_empty() {
+                None
+            } else {
+                ModalScope::build_from(
+                    &self.tree.nodes,
+                    nodes_gen,
+                    indices.modal_nodes.iter().copied(),
+                    |i| self.subtree_exiting(i),
+                    |i| self.subtree_unmounted(i),
+                )
+            }
+        } else {
+            ModalScope::build(&self.tree.nodes, nodes_gen, |i| self.subtree_exiting(i), |i| self.subtree_unmounted(i))
+        };
         self.kbd.set_modal_scope(scope);
     }
 
-    pub(in crate::runtime) fn sync_requested_focus(&mut self, app: &mut dyn AppDriver, nodes: &mut Vec<Node>) -> bool {
+    pub(in crate::runtime) fn sync_requested_focus(&mut self, app: &mut dyn AppDriver, nodes: &mut Vec<Node>, no_focus_rescue: bool) -> bool {
         // A `Tx::focus_when_shown` still owed stands until the user's own input or another ask,
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
         let owed = self.kbd.focus_owed.take().map(|(key, ring)| (key, ring, crate::el::FocusAsk::WhenShown));
@@ -36,6 +51,10 @@ impl RuntimeCore {
                 Some((j, k))
             })
         };
+        let pointer_return_blocked = |j: usize| {
+            !self.kbd.focus.keyboard() && !self.allows_press_focus(&nodes[j]) && nodes[j].input.is_none()
+        };
+        let mut restore_suppressed = false;
         let restore = (!blurred).then(|| self.tree.nodes.iter().enumerate().rev().find_map(|(i, old)| {
             let key = old.focus.return_to.as_deref()?;
             if self.subtree_exiting(i) || nodes.iter().any(|n| n.path == old.path) { return None; }
@@ -63,6 +82,10 @@ impl RuntimeCore {
                     .map(|j| (j, first_link(j)))
             });
             let (j, link) = by_key.or_else(|| link_target(key).map(|(j, k)| (j, Some(k))))?;
+            if pointer_return_blocked(j) {
+                restore_suppressed = true;
+                return None;
+            }
             Some((nodes[j].path.clone(), link))
         })).flatten();
         // With `Cx::focus_into_popovers`, a non-modal dialog (a popover) mounting while the
@@ -87,6 +110,7 @@ impl RuntimeCore {
         }).flatten();
         // `Tx::focus`: the first shown element with the key, or its first focusable child,
         // else a shown text's `Link` with that id.
+        let mut return_suppressed = false;
         let asked = asked.and_then(|(key, ring, ask)| {
             let by_key = (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j))
                 .and_then(|anchor| {
@@ -95,11 +119,15 @@ impl RuntimeCore {
                         .map(|j| (j, first_link(j)))
                 });
             let (j, link) = by_key.or_else(|| link_target(key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
+                return_suppressed = true;
+                return None;
+            }
             Some((nodes[j].path.clone(), link, ring, ask))
         });
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
             nodes.iter().enumerate().any(|(j, n)| n.input.as_ref().is_some_and(|i| i.edit.focused)
-                && !n.focus.opt_out && !n.inert && n.path == p && !ancestor_disabled(nodes, j))
+                && !n.focus.disabled && !n.focus.opt_out && !n.inert && n.path == p && !ancestor_disabled(nodes, j))
                 || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
         });
         let was_focused = |edit: &crate::edit::TextEdit, path: &str| {
@@ -114,6 +142,7 @@ impl RuntimeCore {
         // inside an `El::inert` subtree or disabled by `El::disabled` takes or keeps it.
         let requested = (0..nodes.len())
             .filter(|&j| nodes[j].input.as_ref().is_some_and(|i| i.edit.focused)
+                && !nodes[j].focus.disabled
                 && !nodes[j].focus.opt_out
                 && shown(j)
                 && !ancestor_disabled(nodes, j))
@@ -123,20 +152,34 @@ impl RuntimeCore {
         let newly_requested = |p: &str, edit: &crate::edit::TextEdit| {
             !self.kbd.focus.is(p) && !was_focused(edit, p)
         };
-        let next = requested.clone().find(|&(p, edit)| newly_requested(p, edit))
+        let drop_return = (restore.is_none() && restore_suppressed)
+            || (asked.is_none() && return_suppressed);
+        let keep_focus = !blurred && !drop_return;
+        let kbd_active = self.kbd.focus.keyboard();
+        let next_with_select = requested.clone().find(|&(p, edit)| newly_requested(p, edit))
             .or_else(|| virtual_req().filter(|&(p, edit)| newly_requested(p, edit)).min_by_key(|&(p, _)| p))
-            .map(|(p, _)| p.to_owned())
-            .or_else(|| asked.as_ref().map(|(p, ..)| p.clone()))
-            .or_else(|| restore.as_ref().map(|(p, _)| p.clone()))
-            .or_else(|| entered.clone())
-            .or_else(|| (!blurred).then(|| self.kbd.focus.owned().filter(|p| (0..nodes.len()).any(|j| &nodes[j].path == p
-                && (self.takes_focus(&nodes[j]) || (!nodes[j].focus.opt_out && nodes[j].input.as_ref().is_some_and(|i| i.edit.focused)))
-                && (node_sized(nodes, j) || nodes[j].input.is_some())
+            .map(|(p, _)| (p.to_owned(), true))
+            .or_else(|| asked.as_ref().map(|(p, _, ring, ask)| {
+                let sel = match ask {
+                    crate::el::FocusAsk::Focus | crate::el::FocusAsk::WhenShown => true,
+                    crate::el::FocusAsk::Return => *ring || kbd_active,
+                };
+                (p.clone(), sel)
+            }))
+            .or_else(|| restore.as_ref().map(|(p, _)| (p.clone(), kbd_active)))
+            .or_else(|| entered.clone().map(|p| (p, true)))
+            .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| nodes.iter().enumerate().any(|(j, n)| &n.path == p
+                && (self.takes_focus(n) || (!n.focus.disabled && !n.focus.opt_out && n.input.as_ref().is_some_and(|i| i.edit.focused)))
+                && (node_sized(nodes, j) || n.input.is_some())
                 && node_visible(nodes, j)
                 && !ancestor_disabled(nodes, j))
-                || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused))).flatten())
-            .or_else(|| (!blurred).then(|| requested.into_iter().next().or_else(|| virtual_req().min_by_key(|&(p, _)| p)).map(|(p, _)| p.to_owned())).flatten())
-            .or_else(|| (!blurred).then(|| self.focus_fallback(nodes)).flatten());
+                || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused))).flatten().map(|p| (p, false)))
+            .or_else(|| keep_focus.then(|| requested.into_iter().next().or_else(|| virtual_req().min_by_key(|&(p, _)| p)).map(|(p, _)| (p.to_owned(), false))).flatten())
+            .or_else(|| (keep_focus && !no_focus_rescue).then(|| self.focus_fallback(nodes).map(|p| (p, kbd_active))).flatten());
+        let (next, select_all) = match next_with_select {
+            Some((p, sel)) => (Some(p), sel),
+            None => (None, false),
+        };
         // State may have deleted a row. Only the new view's accessors are valid now.
         // Use the same focus path as input events, then restore the old presentation
         // tree so apply can retain its exit visuals.
@@ -146,13 +189,14 @@ impl RuntimeCore {
         let keep_entry = explicit.is_none() && next.as_deref() == self.kbd.focus.path();
         let keyboard = explicit.map_or_else(|| self.kbd.focus.keyboard(), |(_, _, ring, _)| *ring);
         self.kbd.set_focus_returned(matches!(explicit, Some((_, _, _, crate::el::FocusAsk::Return))));
+        if drop_return && next.is_none() { self.kbd.focus_before_commit = None; }
         if asked.is_none() && let Some(owed) = waits { self.kbd.focus_owed = Some(owed); }
         let old_path = self.kbd.focus.owned();
         let moved = old_path.as_deref() != next.as_deref();
         let was_built = std::mem::replace(&mut self.tree.built, false);
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.nodes_replaced();
-        let mut changed = self.set_focus_entry(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry });
+        let mut changed = self.set_focus_entry(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all);
         if let Some(link) = target_link {
             match link {
                 Some(k) => self.edit.set_link_focus(k),
@@ -168,15 +212,20 @@ impl RuntimeCore {
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.tree.built = was_built;
         self.nodes_replaced();
-        if let Some((dirty, mut cb_tx)) = cb {
+        if let Some((dirty, cb_shared, mut cb_tx)) = cb {
             changed |= dirty;
+            if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
         }
-        if blurred && self.kbd.focus.path().is_none() {
-            // An explicit blur is not the temporary pointer-down blur of a scrim, and nothing
-            // hands focus on from it: only a control the user blurred and then left does.
+        if (blurred || drop_return || no_focus_rescue) && self.kbd.focus.path().is_none() {
+            // An explicit blur, suppressed pointer focus-return, or `Cx::no_focus_rescue` hands
+            // nothing on from a gone control. Keep `blurred` intact while a pointer press is held
+            // unless this was an explicit `Tx::blur` or suppressed focus-return, so a scrim press
+            // that closes an `El::focus_return` popover still sees what was blurred on pointer-up.
             self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
-            self.kbd.focus.step(focus_machine::FocusEvent::Settled);
+            if blurred || drop_return {
+                self.kbd.focus.step(focus_machine::FocusEvent::Settled);
+            }
         }
         if self.edit.input_click.dragging_path().is_some_and(|p| !nodes.iter().any(|n| n.path == p && !n.inert && n.input.is_some())) {
             self.edit.drop_input_drag();

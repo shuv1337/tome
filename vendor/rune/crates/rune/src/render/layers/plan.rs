@@ -24,9 +24,12 @@ pub(super) struct Layer {
     pub(super) opacity: f32,
     pub(super) blend: Blend,
     pub(super) blur: f32,
+    pub(super) shader: Option<usize>,
     pub(super) support: f32,
     /// The node and signature `El::cache` asked to keep it under.
     pub(super) cache: Option<(u64, u64)>,
+    /// Whether `cache` matched a retained texture at the start of `prepare_layers`.
+    pub(super) cached_hit: bool,
     pub(super) planned: Planned,
     /// `Instance::turned`: the composite turns `angle` radians about `pivot`.
     pub(super) turn: Option<(f32, [f32; 2])>,
@@ -119,6 +122,8 @@ pub(super) enum Move {
     /// Drops a slot target's blur scratch: the layer draws unblurred from now on, and the scratch
     /// must go before a later layer makes a texture of its own (dev dropped it in the same place).
     Unblur(usize),
+    /// Drops a slot target's element-shader scratch when reused by an unshaded layer.
+    Unshader(usize),
     /// Drops a kept target.
     Drop(Kept),
 }
@@ -174,9 +179,11 @@ pub(crate) fn isolated_surfaces(
                 let additive = inst.params[0] == 1.0;
                 let blur = layer_blur::sigma(inst.params[2]);
                 let cache = inst.params[3] == 1.0;
+                let shader = inst.params[3] == LAYER_SHADER_PARAM;
                 let turn = inst.border[1] != 0.0;
                 let hole = if cache { 0.0 } else { inst.radii[3] };
                 let isolates = cache
+                    || shader
                     || opacity != 1.0
                     || additive
                     || parent_additive
@@ -243,11 +250,6 @@ fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool 
             <= 2 * u64::from(width.max(BUCKET)) * u64::from(height.max(BUCKET)))
 }
 
-/// What a texel of a layer target costs.
-fn bpp() -> u64 {
-    u64::from(FORMAT.block_copy_size(None).unwrap())
-}
-
 /// Where a target the plan has placed is before the frame's moves: in a layer's slot, at a place
 /// in a pool, or not yet made. The plan reads its [`Held`] there, in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +270,7 @@ pub(super) struct Pools<'a, T> {
     pub(super) slots: &'a [Option<T>],
     pub(super) retained: &'a [T],
     pub(super) spare: &'a [T],
+    pub(super) bpp: u64,
 }
 
 impl<T: Describe> Pools<'_, T> {
@@ -276,7 +279,7 @@ impl<T: Describe> Pools<'_, T> {
             Source::Slot(index) => self.slots[index].as_ref().expect("the plan places only targets that exist").held(),
             Source::Retained(at) => self.retained[at].held(),
             Source::Spare(at) => self.spare[at].held(),
-            Source::New(size) => Held::new(size, bpp()),
+            Source::New(size) => Held::new(size, self.bpp),
         }
     }
 }
@@ -405,7 +408,7 @@ impl Planner {
     /// frames drives it. A cache's target is at most `max_dim` a side; any target at most
     /// `max_target`, the device's limit, past which a layer draws straight into its parent.
     pub(super) fn decide<T: Describe>(&mut self, plan: &[Layer], pools: &Pools<'_, T>, budget: u64, isolate: bool, max_dim: u32, max_target: u32) {
-        let bpp = bpp();
+        let bpp = pools.bpp;
         self.dispositions.clear();
         self.dispositions.resize(plan.len(), Disposition::Skip);
         self.slots.clear();
@@ -414,6 +417,7 @@ impl Planner {
         self.kept.reset(pools.retained.len());
         self.parked.reset(pools.spare.len());
         let mut active = 0u64;
+        let mut active_caches = 0usize;
         // First claim resident cache hits, so caches already on screen never thrash under a tight
         // budget.
         for (index, layer) in plan.iter().enumerate() {
@@ -422,10 +426,10 @@ impl Planner {
             let Some(cache) = layer.cache else { continue };
             let Some(at) = self.kept.position(pools, |t| t.cache == Some(cache)) else { continue };
             let bytes = self.kept.held(at, pools).bytes;
-            let over = active + bytes > budget;
+            let over = active + bytes > budget || active_caches >= MAX_RETAINED_TARGETS;
             // A cache with contents keeps its place under the budget: it can't be made again cheaply.
             if over && layer.begin + 1 < layer.end { continue; }
-            if !over { active += bytes; }
+            if !over { active += bytes; active_caches += 1; }
             self.dispositions[index] = Disposition::Cached { rect, cache: (!over).then_some(cache) };
             self.slots[index] = Some(self.kept.swap_remove(at));
             self.moves.push(Move::Set { slot: index, from: Kept::Retained(at) });
@@ -453,9 +457,16 @@ impl Planner {
             let mut cache = None;
             if let Some((node, sig)) = layer.cache {
                 let previous = self.kept.position(pools, |t| t.cache.is_some_and(|(n, _)| n == node));
+                // Never publish a cache key for an empty marker-only scope (`begin + 1 == end`)
+                // that missed `retained` (e.g. elided after a layer-format switch): leaving
+                // `cache = None` clears it from `resident_caches` so children re-emit next frame.
+                let has_contents = layer.begin + 1 < layer.end;
                 let needed = u64::from(bucket[0]) * u64::from(bucket[1]) * bpp;
-                if bucket[0] <= max_dim && bucket[1] <= max_dim && active + needed <= budget {
+                if has_contents && bucket[0] <= max_dim && bucket[1] <= max_dim
+                    && active + needed <= budget && active_caches < MAX_RETAINED_TARGETS
+                {
                     active += needed;
+                    active_caches += 1;
                     cache = Some((node, sig));
                     match previous {
                         // Take the target this node kept: the new bounds may only be smaller.
@@ -464,7 +475,7 @@ impl Planner {
                             self.slots[index] = Some(self.kept.swap_remove(at));
                             self.moves.push(Move::Set { slot: index, from: Kept::Retained(at) });
                         }
-                        None => self.trim(active, budget, pools),
+                        None => self.trim(active, active_caches, budget, pools),
                     }
                 } else {
                     if let Some(at) = previous {
@@ -480,7 +491,7 @@ impl Planner {
             // group draws straight into its parent too (`Renderer::draw_layer_range`). That keeps a
             // clipped pane's video in the window's own pass, where its own layer can show it.
             let scissor_clip = is_scissor_clip(layer.clip, layer.fade);
-            if cache.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
+            if cache.is_none() && layer.shader.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
                 && layer.blur == 0.0 && layer.fade[3] == 0 && scissor_clip
                 && layer.turn.is_none() && layer.hole[3] == 0.0 {
                 self.dispositions[index] = Disposition::Inline;
@@ -503,7 +514,7 @@ impl Planner {
                 Disposition::Render { rect: bounds, cache }
             };
         }
-        self.trim(active, budget, pools);
+        self.trim(active, active_caches, budget, pools);
         // Reconcile slots against the settled dispositions. Closed or flattened layers park their
         // targets so a menu reopens without allocating; a target that no longer fits hands off to
         // a later offscreen layer that needs it, or drops before the replacement is created.
@@ -524,6 +535,7 @@ impl Planner {
                     self.slots.swap(index, later);
                     self.moves.push(Move::Swap(index, later));
                     if plan[later].blur == 0.0 { self.moves.push(Move::Unblur(later)); }
+                    if plan[later].shader.is_none() { self.moves.push(Move::Unshader(later)); }
                 } else {
                     self.slots[index] = None;
                     self.moves.push(Move::DropSlot(index));
@@ -543,8 +555,9 @@ impl Planner {
                     }
                 }
             }
-            // The scratch a blur left behind goes before the next layer makes its own texture.
+            // The scratch a blur or element shader left behind goes before the next layer makes its own texture.
             if layer.blur == 0.0 { self.moves.push(Move::Unblur(index)); }
+            if layer.shader.is_none() { self.moves.push(Move::Unshader(index)); }
         }
     }
 
@@ -592,14 +605,19 @@ impl Planner {
             self.kept.order.capacity(), self.parked.order.capacity()]
     }
 
-    /// Parks slot `index`'s target for a later layer of its size: what `spare` stops holding once
-    /// it passes `SPARE_BYTES`, least recently used first, goes.
+    /// Parks slot `index`'s target for a later layer of its size: targets larger than `SPARE_BYTES`
+    /// drop directly without evicting smaller warm spares; otherwise, what pushes `spare` past
+    /// `SPARE_BYTES` drops least recently used first.
     fn park_slot<T: Describe>(&mut self, index: usize, pools: &Pools<'_, T>) {
         let Some(source) = self.slots[index].take() else { return };
+        if pools.held(source).bytes > SPARE_BYTES {
+            self.moves.push(Move::DropSlot(index));
+            return;
+        }
         self.moves.push(Move::Park(index));
         self.parked.push(source);
         let mut bytes = self.parked.bytes(pools);
-        while bytes > SPARE_BYTES {
+        while bytes > SPARE_BYTES || self.parked.len > MAX_SPARE_TARGETS {
             let oldest = self.parked.oldest(pools);
             bytes -= self.parked.held(oldest, pools).bytes;
             self.parked.swap_remove(oldest);
@@ -607,12 +625,13 @@ impl Planner {
         }
     }
 
-    /// Drops the least recently used kept targets until the budget left after this frame's `active`
-    /// cache bytes holds them.
-    fn trim<T: Describe>(&mut self, active: u64, budget: u64, pools: &Pools<'_, T>) {
+    /// Drops the least recently used kept targets until both the byte budget left after `active`
+    /// and `MAX_RETAINED_TARGETS` left after `active_caches` hold them.
+    fn trim<T: Describe>(&mut self, active: u64, active_caches: usize, budget: u64, pools: &Pools<'_, T>) {
         let available = budget.saturating_sub(active);
+        let max_kept = MAX_RETAINED_TARGETS.saturating_sub(active_caches);
         let mut bytes = self.kept.bytes(pools);
-        while bytes > available {
+        while bytes > available || self.kept.len > max_kept {
             let oldest = self.kept.oldest(pools);
             bytes -= self.kept.held(oldest, pools).bytes;
             self.kept.swap_remove(oldest);

@@ -78,7 +78,7 @@ impl WindowOptions {
     /// Optional AppKit settings without adding fields to existing WindowOptions literals.
     /// Ignored on other platforms.
     pub fn macos(self, native: MacWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions { options: self, native, windows: WindowsWindowOptions::default() }
+        ConfiguredWindowOptions { options: self, native, windows: WindowsWindowOptions::default(), resize_edges: None, transient: super::TransientSpec::default() }
     }
     /// Optional Win32 settings without adding fields to existing `WindowOptions` literals.
     /// Ignored on other platforms.
@@ -91,7 +91,7 @@ impl WindowOptions {
     /// let _ = configured;
     /// ```
     pub fn windows(self, windows: WindowsWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions { options: self, native: MacWindowOptions::default(), windows }
+        ConfiguredWindowOptions { options: self, native: MacWindowOptions::default(), windows, resize_edges: None, transient: super::TransientSpec::default() }
     }
     /// One transparent, borderless, topmost, click-through overlay covering this display.
     pub fn overlay(display: &Display) -> Self {
@@ -197,6 +197,94 @@ pub enum MacColorSpace {
     Unmanaged,
 }
 
+/// Native macOS window tabbing policy (`NSWindow.tabbingMode` / `NSWindowTabbingMode`).
+///
+/// Controls how AppKit groups windows that share a
+/// [`MacWindowOptions::tabbing_identifier`](crate::MacWindowOptions::tabbing_identifier) into an
+/// `NSWindowTabGroup`. Ignored on non-macOS platforms and for non-activating panels.
+///
+/// ```no_run
+/// use rune::{App, AppSpec, MacTabbingMode, MacWindowOptions, el};
+///
+/// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+///     .macos_window(
+///         MacWindowOptions::default()
+///             .tabbing_identifier("com.example.editor")
+///             .tabbing_mode(MacTabbingMode::Preferred),
+///     )
+///     .run();
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MacTabbingMode {
+    /// Follow the user's System Settings tabbing preference (`NSWindowTabbingModeAutomatic`).
+    #[default]
+    Automatic,
+    /// Prefer opening this window as a tab in an existing matching tab group
+    /// (`NSWindowTabbingModePreferred`).
+    Preferred,
+    /// Opt this window out of native window tabbing (`NSWindowTabbingModeDisallowed`).
+    Disallowed,
+}
+
+impl MacTabbingMode {
+    /// Raw `NSWindowTabbingMode` (`NSInteger`) representation verified at compile time on macOS.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn to_raw(self) -> isize {
+        match self {
+            Self::Automatic => 0,
+            Self::Preferred => 1,
+            Self::Disallowed => 2,
+        }
+    }
+
+    /// Converts a raw `NSWindowTabbingMode` (`NSInteger`) value back to [`MacTabbingMode`].
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn from_raw(raw: isize) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Automatic),
+            1 => Some(Self::Preferred),
+            2 => Some(Self::Disallowed),
+            _ => None,
+        }
+    }
+}
+
+/// Pure eligibility snapshot for macOS native window tabbing actions.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabbingEligibility {
+    pub(crate) is_panel: bool,
+    pub(crate) is_titled: bool,
+    pub(crate) mode: Option<MacTabbingMode>,
+}
+
+impl TabbingEligibility {
+    /// Whether this window may participate in `mergeAllWindows:`, `toggleTabBar:`, or
+    /// `addTabbedWindow:ordered:`. Panels, untitled (borderless) windows, and windows with
+    /// [`MacTabbingMode::Disallowed`] are rejected.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn allows_action(self) -> bool {
+        !self.is_panel && self.is_titled && !matches!(self.mode, Some(MacTabbingMode::Disallowed))
+    }
+}
+
+/// Whether `other` may be added as a native macOS tab next to `host`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const fn can_add_tabbed_window(
+    same_window: bool,
+    host: TabbingEligibility,
+    other: TabbingEligibility,
+) -> bool {
+    !same_window && host.allows_action() && other.allows_action()
+}
+
+/// Normalizes a macOS window `tabbingIdentifier`: trims surrounding whitespace and turns blank
+/// strings into `None` so AppKit retains its default identifier.
+pub(crate) fn normalize_tabbing_identifier(id: Option<&str>) -> Option<String> {
+    id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
 /// AppKit properties for an ordinary window, reapplied on native recreation.
 /// Omitted properties keep winit's defaults.
 #[derive(Clone, Debug, Default)]
@@ -215,6 +303,9 @@ pub struct MacWindowOptions {
     pub(crate) document_edited: bool,
     pub(crate) show_title: bool,
     pub(crate) color_space: MacColorSpace,
+    pub(crate) restorable_state: Option<Vec<u8>>,
+    pub(crate) tabbing_identifier: Option<String>,
+    pub(crate) tabbing_mode: Option<MacTabbingMode>,
 }
 
 impl MacWindowOptions {
@@ -356,6 +447,50 @@ impl MacWindowOptions {
     pub fn color_space(mut self, color_space: MacColorSpace) -> Self {
         self.color_space = color_space;
         self
+    }
+    /// Restores opaque AppKit state captured by
+    /// [`WindowHandle::restorable_state`](crate::WindowHandle::restorable_state) before first
+    /// order-in so the window reopens on its saved macOS Space when it still exists. Explicit
+    /// bounds (`WindowOptions`, `App::logical_position`, `App::window_placement`, and
+    /// `on_window` adjustments) are re-applied afterward and win over archived geometry. Applied
+    /// once on initial creation; empty or invalid bytes and other platforms ignore it.
+    pub fn restorable_state(mut self, bytes: Vec<u8>) -> Self {
+        self.restorable_state = (!bytes.is_empty()).then_some(bytes);
+        self
+    }
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn has_restorable_state(&self) -> bool { self.restorable_state.as_ref().is_some_and(|b| !b.is_empty()) }
+
+    /// Sets AppKit's native window tabbing group identifier (`NSWindow.tabbingIdentifier`).
+    ///
+    /// Windows sharing the same non-blank identifier can merge into one native `NSWindowTabGroup`
+    /// automatically on open (per [`Self::tabbing_mode`] and System Settings) or via
+    /// `Window -> Merge All Windows` / [`WindowHandle::merge_all_windows`](crate::WindowHandle::merge_all_windows).
+    /// Unlike winit's `with_tabbing_identifier`, setting an identifier alone does **not** force
+    /// [`MacTabbingMode::Preferred`]; pair with [`Self::tabbing_mode`] to choose the mode.
+    /// Surrounding whitespace is trimmed, and an empty/blank string clears the override back to
+    /// AppKit's default. Applied before first order-in and reapplied on native recreation; ignored
+    /// for non-activating panels and on other platforms.
+    pub fn tabbing_identifier(mut self, identifier: impl Into<String>) -> Self {
+        let raw = identifier.into();
+        self.tabbing_identifier = normalize_tabbing_identifier(Some(&raw));
+        self
+    }
+
+    /// Sets AppKit's native window tabbing policy (`NSWindow.tabbingMode`).
+    ///
+    /// Omitted leaves AppKit's default (`NSWindowTabbingModeAutomatic`). Applied before first
+    /// order-in and reapplied on native recreation; ignored for non-activating panels and on other
+    /// platforms.
+    pub fn tabbing_mode(mut self, mode: MacTabbingMode) -> Self {
+        self.tabbing_mode = Some(mode);
+        self
+    }
+
+    /// Whether explicit macOS tabbing properties must be applied before first order-in.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn has_tabbing_config(&self) -> bool {
+        self.tabbing_identifier.is_some() || self.tabbing_mode.is_some()
     }
 
     /// Returns a copy with portable `exclude_from_capture` taking precedence when set, falling
@@ -577,7 +712,8 @@ pub(crate) fn apply_unix_app_id(
 ) -> winit::window::WindowAttributes {
     if let Some(id) = effective_app_id(window, process) {
         attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
-        attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id);
+        #[cfg(x11)]
+        { attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id); }
     }
     attrs
 }
@@ -604,141 +740,8 @@ pub(crate) fn represented_path_is_dir(path: &std::path::Path) -> bool {
     path.to_string_lossy().ends_with('/')
 }
 
-/// Win32 properties for an ordinary window, reapplied on native recreation and ignored on other
-/// platforms. Omitted properties keep winit's defaults.
-///
-/// ```no_run
-/// use rune::{App, AppSpec, WindowOptions, WindowsWindowOptions, el};
-///
-/// let options = WindowOptions { borderless: true, always_on_top: true, ..Default::default() }
-///     .windows(
-///         WindowsWindowOptions::default()
-///             .exclude_from_capture(true)
-///             .no_activate(true)
-///             .tool_window(true)
-///             .undecorated_shadow(true),
-///     );
-/// App::new(AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| el()))
-///     .configured_options(options)
-///     .run();
-/// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WindowsWindowOptions {
-    pub(crate) exclude_from_capture: Option<bool>,
-    pub(crate) no_activate: bool,
-    pub(crate) tool_window: bool,
-    pub(crate) undecorated_shadow: Option<bool>,
-    pub(crate) composition_topmost: bool,
-}
-
-impl WindowsWindowOptions {
-    /// Requests `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (`true`) or `WDA_NONE`
-    /// (`false`) before the window shows. Unset leaves Windows' default affinity unchanged.
-    /// Portable [`App::exclude_from_capture`](crate::App::exclude_from_capture) and
-    /// [`WindowHandle::set_exclude_from_capture`](crate::WindowHandle::set_exclude_from_capture)
-    /// override this when set. Capture exclusion is native best effort, not a security boundary.
-    ///
-    /// ```no_run
-    /// use rune::WindowsWindowOptions;
-    ///
-    /// let opts = WindowsWindowOptions::default().exclude_from_capture(true);
-    /// let _ = opts;
-    /// ```
-    pub fn exclude_from_capture(mut self, exclude: bool) -> Self {
-        self.exclude_from_capture = Some(exclude);
-        self
-    }
-
-    /// Sets `WS_EX_NOACTIVATE` on the window and skips foreground activation on every reveal
-    /// (create, show, and open), so clicking or showing the window does not take focus from
-    /// another app. Reapplied after style-changing window operations and across recreation.
-    ///
-    /// ```no_run
-    /// use rune::WindowsWindowOptions;
-    ///
-    /// let opts = WindowsWindowOptions::default().no_activate(true);
-    /// let _ = opts;
-    /// ```
-    pub fn no_activate(mut self, enabled: bool) -> Self {
-        self.no_activate = enabled;
-        self
-    }
-
-    /// Sets `WS_EX_TOOLWINDOW` (and clears `WS_EX_APPWINDOW`) so the window stays off the
-    /// taskbar and Alt-Tab switcher. Reapplied after style-changing window operations and across
-    /// recreation.
-    ///
-    /// ```no_run
-    /// use rune::WindowsWindowOptions;
-    ///
-    /// let opts = WindowsWindowOptions::default().tool_window(true);
-    /// let _ = opts;
-    /// ```
-    pub fn tool_window(mut self, enabled: bool) -> Self {
-        self.tool_window = enabled;
-        self
-    }
-
-    /// Requests the system drop shadow on a borderless (`WindowOptions { borderless: true, .. }`)
-    /// window via winit's `with_undecorated_shadow`. Omitted keeps winit's default (`false`).
-    /// Retained across native recreation and ignored on non-Windows platforms.
-    ///
-    /// Client-area sizing stays unchanged; visible system borders and rounded corners depend on
-    /// the Windows version and window state (for example maximized or snapped), and Windows may
-    /// show a thin 1px top border line when enabled.
-    ///
-    /// ```no_run
-    /// use rune::{WindowOptions, WindowsWindowOptions};
-    ///
-    /// let opts = WindowOptions { borderless: true, ..Default::default() }
-    ///     .windows(WindowsWindowOptions::default().undecorated_shadow(true));
-    /// let _ = opts;
-    /// ```
-    pub fn undecorated_shadow(mut self, enabled: bool) -> Self {
-        self.undecorated_shadow = Some(enabled);
-        self
-    }
-
-    /// Places a transparent DX12 DirectComposition window's swap chain in the HWND's
-    /// `topmost = true` target slot (`IDCompositionDevice::CreateTargetForHwnd(hwnd, true)`),
-    /// leaving the `topmost = false` slot exclusively free for an external
-    /// `Windows.UI.Composition` `DesktopWindowTarget` to render underneath Rune's premultiplied
-    /// UI surface.
-    ///
-    /// When enabled, Rune's built-in `windows-system-material` compositor is explicitly disabled
-    /// on this window so the two targets never collide on the `topmost = false` slot. Defaults to
-    /// `false`. Ignored for opaque windows, non-DirectComposition swap chains, and non-Windows
-    /// platforms.
-    ///
-    /// ```no_run
-    /// use rune::{WindowOptions, WindowsWindowOptions};
-    ///
-    /// let opts = WindowOptions { transparent: true, ..Default::default() }
-    ///     .windows(WindowsWindowOptions::default().composition_topmost(true));
-    /// let _ = opts;
-    /// ```
-    pub fn composition_topmost(mut self, enabled: bool) -> Self {
-        self.composition_topmost = enabled;
-        self
-    }
-
-    /// Effective capture exclusion, with portable `exclude_from_capture` taking precedence over
-    /// `self.exclude_from_capture` when set.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-    pub(crate) fn effective_exclude_from_capture(&self, portable: Option<bool>) -> Option<bool> {
-        portable.or(self.exclude_from_capture)
-    }
-
-    /// Applies Windows creation-time winit attributes without changing defaults when unset.
-    #[cfg(target_os = "windows")]
-    pub(crate) fn apply_attributes(&self, mut attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
-        if let Some(shadow) = self.undecorated_shadow {
-            use winit::platform::windows::WindowAttributesExtWindows;
-            attrs = attrs.with_undecorated_shadow(shadow);
-        }
-        attrs
-    }
-}
+mod windows;
+pub use windows::WindowsWindowOptions;
 
 /// Ordinary options plus native builders, accepted by WindowSpec::configured_options.
 #[derive(Clone, Debug)]
@@ -746,11 +749,13 @@ pub struct ConfiguredWindowOptions {
     pub(crate) options: WindowOptions,
     pub(crate) native: MacWindowOptions,
     pub(crate) windows: WindowsWindowOptions,
+    pub(crate) resize_edges: Option<super::ResizeEdges>,
+    pub(crate) transient: super::TransientSpec,
 }
 
 impl From<WindowOptions> for ConfiguredWindowOptions {
     fn from(options: WindowOptions) -> Self {
-        Self { options, native: MacWindowOptions::default(), windows: WindowsWindowOptions::default() }
+        Self { options, native: MacWindowOptions::default(), windows: WindowsWindowOptions::default(), resize_edges: None, transient: super::TransientSpec::default() }
     }
 }
 

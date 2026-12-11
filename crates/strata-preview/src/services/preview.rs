@@ -65,6 +65,8 @@ pub struct PreviewRequest {
     pub render_document: bool,
     pub pdf_page: i32,
     pub media_size: MediaPreviewSize,
+    /// A still image's sharper render for a zoomed preview; `None` is the default preview.
+    pub image_edge: Option<crate::sandbox::ImageRenderEdge>,
     pub model_palette: super::ModelPalette,
     pub model_view: super::ModelView,
     pub archive_password: Option<SecretString>,
@@ -620,7 +622,12 @@ pub fn has_plain_text_extension(name: &OsStr) -> bool {
     Path::new(name)
         .extension()
         .and_then(OsStr::to_str)
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "conf" | "ini"))
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "conf" | "ini" | "luau"
+            )
+        })
 }
 
 pub fn normalize_preview_text(text: &str) -> Cow<'_, str> {
@@ -892,6 +899,9 @@ pub fn archive_preview_format(name: &OsStr) -> Option<ArchiveFormat> {
             format @ (ArchiveFormat::Zip
             | ArchiveFormat::SevenZ
             | ArchiveFormat::TarGz
+            | ArchiveFormat::TarXz
+            | ArchiveFormat::TarZst
+            | ArchiveFormat::TarBz2
             | ArchiveFormat::Tar),
         ) => Some(format),
         _ => None,

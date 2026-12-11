@@ -10,63 +10,63 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
     // 1. Press in deferred mode enters Holding with no action; motion inside threshold stays Holding.
     let mut state = TitlebarPress::Rest;
     let origin = (100.0, 20.0);
-    assert!(collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true }).is_empty());
-    assert_eq!(state, TitlebarPress::Holding(Pair { at: 1.0, point: origin }));
+    assert!(collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert_eq!(state, TitlebarPress::Holding(Pair { at: 1.0, point: origin, touch: false }));
     for delta in [(0.0, 0.0), (7.9, 0.0), (-7.9, 7.9), (0.0, -7.9)] {
         let point = (origin.0 + delta.0, origin.1 + delta.1);
         assert!(collect(&mut state, Event::Move { point }).is_empty(), "inside threshold: {delta:?}");
-        assert_eq!(state, TitlebarPress::Holding(Pair { at: 1.0, point: origin }));
+        assert_eq!(state, TitlebarPress::Holding(Pair { at: 1.0, point: origin, touch: false }));
     }
 
     // 2. Motion reaching DRAG_THRESHOLD (8 pt) on any axis emits Drag once and keeps Pair armed
     //    (Chromium's WindowEventFilterLinux rule: double-click is judged by press time & distance).
     for delta in [(DRAG_THRESHOLD, 0.0), (-DRAG_THRESHOLD, 0.0), (0.0, DRAG_THRESHOLD), (0.0, -DRAG_THRESHOLD)] {
         let mut s = TitlebarPress::Rest;
-        assert!(collect(&mut s, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true }).is_empty());
+        assert!(collect(&mut s, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
         let moved = (origin.0 + delta.0, origin.1 + delta.1);
         assert_eq!(collect(&mut s, Event::Move { point: moved }), vec![Request::Action(TitlebarAction::Drag)], "at threshold: {delta:?}");
-        assert_eq!(s, TitlebarPress::Armed(Pair { at: 1.0, point: origin }));
+        assert_eq!(s, TitlebarPress::Armed(Pair { at: 1.0, point: origin, touch: false }));
         // Further motion and release emit nothing.
         assert!(collect(&mut s, Event::Move { point: (moved.0 + 20.0, moved.1) }).is_empty());
         assert!(collect(&mut s, Event::Release).is_empty());
         // A second press after double_click_interval (a real drag) starts a new Holding.
-        assert!(collect(&mut s, Event::Region { now: 1.5, point: origin, interval: 0.3, defer: true }).is_empty());
-        assert_eq!(s, TitlebarPress::Holding(Pair { at: 1.5, point: origin }));
+        assert!(collect(&mut s, Event::Region { now: 1.5, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+        assert_eq!(s, TitlebarPress::Holding(Pair { at: 1.5, point: origin, touch: false }));
     }
     // Slow-hand double-click: first press crosses threshold (Drag), second press within interval
     // and CLICK_SLOP still emits DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 1.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert_eq!(
         collect(&mut state, Event::Move { point: (origin.0 + DRAG_THRESHOLD, origin.1) }),
         vec![Request::Action(TitlebarAction::Drag)],
     );
     assert!(collect(&mut state, Event::Leave).is_empty());
     assert_eq!(
-        collect(&mut state, Event::Region { now: 1.15, point: origin, interval: 0.3, defer: true }),
+        collect(&mut state, Event::Region { now: 1.15, point: origin, interval: 0.3, defer: true, touch: false }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
 
     // 3. Press -> release -> press (no motion): zero Drag, DoubleClick on second press.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 1.8, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 1.8, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
-    assert_eq!(state, TitlebarPress::Armed(Pair { at: 1.8, point: origin }));
+    assert_eq!(state, TitlebarPress::Armed(Pair { at: 1.8, point: origin, touch: false }));
     assert_eq!(
-        collect(&mut state, Event::Region { now: 1.9, point: origin, interval: 0.3, defer: true }),
+        collect(&mut state, Event::Region { now: 1.9, point: origin, interval: 0.3, defer: true, touch: false }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
 
     // 4. Press -> small motion inside threshold -> release -> press: zero Drag, DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 2.0, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 2.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert!(collect(&mut state, Event::Move { point: (origin.0 + 2.0, origin.1 - 1.0) }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
-    assert_eq!(state, TitlebarPress::Armed(Pair { at: 2.0, point: origin }));
+    assert_eq!(state, TitlebarPress::Armed(Pair { at: 2.0, point: origin, touch: false }));
     assert_eq!(
-        collect(&mut state, Event::Region { now: 2.2, point: (origin.0 + 3.0, origin.1), interval: 0.3, defer: true }),
+        collect(&mut state, Event::Region { now: 2.2, point: (origin.0 + 3.0, origin.1), interval: 0.3, defer: true, touch: false }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
@@ -75,58 +75,58 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
 
     // 5. Second press outside double-click interval starts a new Holding instead of DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 3.0, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 3.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
-    assert!(collect(&mut state, Event::Region { now: 3.4, point: origin, interval: 0.3, defer: true }).is_empty());
-    assert_eq!(state, TitlebarPress::Holding(Pair { at: 3.4, point: origin }));
+    assert!(collect(&mut state, Event::Region { now: 3.4, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert_eq!(state, TitlebarPress::Holding(Pair { at: 3.4, point: origin, touch: false }));
 
     // 6. Second press outside CLICK_SLOP (4 pt) starts a new Holding instead of DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 4.0, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 4.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
     let far = (origin.0 + 5.0, origin.1);
-    assert!(collect(&mut state, Event::Region { now: 4.1, point: far, interval: 0.3, defer: true }).is_empty());
-    assert_eq!(state, TitlebarPress::Holding(Pair { at: 4.1, point: far }));
+    assert!(collect(&mut state, Event::Region { now: 4.1, point: far, interval: 0.3, defer: true, touch: false }).is_empty());
+    assert_eq!(state, TitlebarPress::Holding(Pair { at: 4.1, point: far, touch: false }));
 
     // 7. Press -> leave -> enter (move) -> press with NO release in between:
     //    leave ends the held drag wait (so motion after re-enter never fires Drag) while keeping
     //    the pair armed so the second press within interval and slop emits DoubleClick.
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 6.0, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 6.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert!(collect(&mut state, Event::Leave).is_empty());
-    assert_eq!(state, TitlebarPress::Armed(Pair { at: 6.0, point: origin }));
+    assert_eq!(state, TitlebarPress::Armed(Pair { at: 6.0, point: origin, touch: false }));
     assert!(collect(&mut state, Event::Move { point: (origin.0 + 30.0, origin.1) }).is_empty(), "leave ended drag wait");
     assert_eq!(
-        collect(&mut state, Event::Region { now: 6.15, point: origin, interval: 0.3, defer: true }),
+        collect(&mut state, Event::Region { now: 6.15, point: origin, interval: 0.3, defer: true, touch: false }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
     // Leave while already Armed preserves the armed pair too.
-    assert!(collect(&mut state, Event::Region { now: 6.5, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 6.5, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert!(collect(&mut state, Event::Release).is_empty());
     assert!(collect(&mut state, Event::Leave).is_empty());
-    assert_eq!(state, TitlebarPress::Armed(Pair { at: 6.5, point: origin }));
+    assert_eq!(state, TitlebarPress::Armed(Pair { at: 6.5, point: origin, touch: false }));
 
     // 8. Clear, SecondaryDown, Resize, and OtherPress each cancel Holding.
     for cancel_event in [
         Event::Clear,
         Event::SecondaryDown { trigger: super::WindowMenuTrigger::None },
         Event::OtherPress,
-        Event::Empty { now: 7.05, point: origin, interval: 0.3, band: false },
+        Event::Empty { now: 7.05, point: origin, interval: 0.3, band: false, touch: false },
     ] {
         let mut s = TitlebarPress::Rest;
-        assert!(collect(&mut s, Event::Region { now: 7.0, point: origin, interval: 0.3, defer: true }).is_empty());
+        assert!(collect(&mut s, Event::Region { now: 7.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
         assert!(collect(&mut s, cancel_event).is_empty());
         assert_eq!(s, TitlebarPress::Rest);
         assert!(collect(&mut s, Event::Move { point: (origin.0 + 30.0, origin.1) }).is_empty());
     }
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 7.5, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 7.5, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert!(collect(&mut state, Event::SecondaryDown { trigger: super::WindowMenuTrigger::OnRelease }).is_empty());
     assert_eq!(state, TitlebarPress::SecondaryOnRegion(None));
     assert!(collect(&mut state, Event::Move { point: (origin.0 + 30.0, origin.1) }).is_empty());
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 7.75, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 7.75, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert_eq!(
         collect(&mut state, Event::SecondaryDown { trigger: super::WindowMenuTrigger::OnPress }),
         vec![Request::Menu],
@@ -134,7 +134,7 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
     assert_eq!(state, TitlebarPress::Rest);
     assert!(collect(&mut state, Event::Move { point: (origin.0 + 30.0, origin.1) }).is_empty());
     state = TitlebarPress::Rest;
-    assert!(collect(&mut state, Event::Region { now: 8.0, point: origin, interval: 0.3, defer: true }).is_empty());
+    assert!(collect(&mut state, Event::Region { now: 8.0, point: origin, interval: 0.3, defer: true, touch: false }).is_empty());
     assert_eq!(
         collect(&mut state, Event::Resize { edge: crate::ResizeEdge::North }),
         vec![Request::Resize(crate::ResizeEdge::North)],
@@ -144,12 +144,12 @@ fn deferred_titlebar_press_machine_holds_until_threshold_and_arms_double_click()
     // 9. Immediate mode (macOS / Windows) still emits Drag on press and DoubleClick on second press.
     state = TitlebarPress::Rest;
     assert_eq!(
-        collect(&mut state, Event::Region { now: 9.0, point: origin, interval: 0.3, defer: false }),
+        collect(&mut state, Event::Region { now: 9.0, point: origin, interval: 0.3, defer: false, touch: false }),
         vec![Request::Action(TitlebarAction::Drag)],
     );
-    assert_eq!(state, TitlebarPress::Armed(Pair { at: 9.0, point: origin }));
+    assert_eq!(state, TitlebarPress::Armed(Pair { at: 9.0, point: origin, touch: false }));
     assert_eq!(
-        collect(&mut state, Event::Region { now: 9.1, point: origin, interval: 0.3, defer: false }),
+        collect(&mut state, Event::Region { now: 9.1, point: origin, interval: 0.3, defer: false, touch: false }),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     assert_eq!(state, TitlebarPress::Rest);
@@ -497,4 +497,127 @@ mod linux_frame {
         assert!(rt.take_toggle_maximized());
         assert!(rt.state.modal, "neither press was one outside the modal");
     }
+    #[test]
+    fn server_resize_edges_resize_all_sides_and_corners_without_blocking_interior() {
+        use crate::titlebar::{FRAME_KEY, SERVER_EDGES_KEY};
+        use ResizeEdge::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
+
+        let mut rt = Runtime::new(State::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.set_server_resize_edges(Some(Sides::ALL));
+        rt.frame(0.0);
+
+        assert!(drawn(&rt, FRAME_KEY).is_some());
+        assert!(drawn(&rt, SERVER_EDGES_KEY).is_some());
+        assert!(drawn(&rt, BUTTONS_KEY).is_none(), "DecorationMode::Server draws no caption buttons");
+
+        let cases = [
+            ((200.0, 2.0), North, Cursor::ResizeNs),
+            ((200.0, 297.0), South, Cursor::ResizeNs),
+            ((2.0, 150.0), West, Cursor::ResizeEw),
+            ((397.0, 150.0), East, Cursor::ResizeEw),
+            ((2.0, 2.0), NorthWest, Cursor::ResizeNwse),
+            ((10.0, 2.0), NorthWest, Cursor::ResizeNwse),
+            ((390.0, 3.0), NorthEast, Cursor::ResizeNesw),
+            ((3.0, 290.0), SouthWest, Cursor::ResizeNesw),
+            ((397.0, 297.0), SouthEast, Cursor::ResizeNwse),
+        ];
+        for ((x, y), edge, cursor) in cases {
+            rt.pointer_move(x, y);
+            assert_eq!(rt.cursor(), cursor, "at {x}, {y}");
+            rt.pointer_down(x, y);
+            assert_eq!(rt.take_resize_action(), Some(edge), "at {x}, {y}");
+            rt.pointer_up(x, y);
+        }
+        rt.frame(0.1);
+        assert_eq!(rt.state.presses, 0, "edge presses must not leak to the view");
+
+        // Interior points pass through to the view.
+        rt.pointer_down(200.0, 150.0);
+        assert_eq!(rt.take_resize_action(), None);
+        rt.pointer_up(200.0, 150.0);
+        rt.frame(0.2);
+        assert_eq!(rt.state.presses, 1);
+
+        // Suppressing edges (full screen / maximized / non-resizable) drops SERVER_EDGES_KEY
+        // while keeping FRAME_KEY so view node paths remain stable.
+        let root_path_before = rt.tree.nodes[rt.core().tree.app_root()].path.clone();
+        rt.set_server_resize_edges(Some(Sides::NONE));
+        rt.frame(0.3);
+        assert!(drawn(&rt, FRAME_KEY).is_some());
+        assert!(drawn(&rt, SERVER_EDGES_KEY).is_none());
+        assert_eq!(rt.tree.nodes[rt.core().tree.app_root()].path, root_path_before);
+        rt.pointer_down(200.0, 2.0);
+        assert_eq!(rt.take_resize_action(), None);
+        rt.pointer_up(200.0, 2.0);
+        rt.frame(0.4);
+        assert_eq!(rt.state.presses, 2, "suppressed edge lets press reach the view");
+    }
+
+    #[test]
+    fn server_resize_edges_stay_outside_modal_scope_so_presses_dismiss_open_modals() {
+        let mut rt = Runtime::new(State { presses: 0, modal: true }, view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.set_server_resize_edges(Some(Sides::ALL));
+        rt.frame(0.0);
+
+        // Hovering a server resize edge while a modal is open does not show a resize cursor.
+        rt.pointer_move(200.0, 2.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+
+        // Pressing a server resize edge outside the modal dismisses the modal instead of resizing.
+        rt.pointer_down(200.0, 2.0);
+        assert_eq!(rt.take_resize_action(), None, "press over open modal must not start resize");
+        rt.pointer_up(200.0, 2.0);
+        rt.frame(0.1);
+        assert!(!rt.state.modal, "press on server resize band must dismiss the open modal");
+
+        // Once the modal is closed, the same band resumes resizing.
+        rt.pointer_move(200.0, 2.0);
+        assert_eq!(rt.cursor(), Cursor::ResizeNs);
+        rt.pointer_down(200.0, 2.0);
+        assert_eq!(rt.take_resize_action(), Some(ResizeEdge::North));
+        rt.pointer_up(200.0, 2.0);
+    }
+
+    #[test]
+    fn linux_own_frame_secondary_click_on_drag_region_respects_wm_window_menu_trigger() {
+        use crate::runtime::{WindowMenu, WindowMenuTrigger};
+
+        fn drag_view(_: &(), _: &mut Cx<()>) -> El {
+            el().key("root").w_full().h_full().child(el().key("bar").w_full().h(44.0).window_drag())
+        }
+
+        let cap = caption("appmenu:minimize,maximize,close", FLOATING);
+
+        // X11 WM without _GTK_SHOW_WINDOW_MENU (or Wayland with window_menu == Some(false)):
+        // explicit WindowMenuTrigger::None must not fall back to Windows' OnRelease trigger.
+        let mut none_rt = Runtime::new((), drag_view, (400.0, 300.0), Env::new(true, 1.0));
+        none_rt.set_caption(Some(cap));
+        none_rt.set_window_menu_trigger(WindowMenuTrigger::None);
+        none_rt.frame(0.0);
+        none_rt.secondary_down(120.0, 20.0);
+        assert_eq!(none_rt.take_window_menu(), None);
+        none_rt.secondary_up(120.0, 20.0);
+        assert_eq!(none_rt.take_window_menu(), None);
+
+        // X11 WM advertising _GTK_SHOW_WINDOW_MENU: opens on secondary release.
+        let mut x11_rt = Runtime::new((), drag_view, (400.0, 300.0), Env::new(true, 1.0));
+        x11_rt.set_caption(Some(cap));
+        x11_rt.set_window_menu_trigger(WindowMenuTrigger::OnRelease);
+        x11_rt.frame(0.0);
+        x11_rt.secondary_down(120.0, 20.0);
+        assert_eq!(x11_rt.take_window_menu(), None, "X11 waits for release to clear implicit grab");
+        x11_rt.secondary_up(120.0, 20.0);
+        assert_eq!(x11_rt.take_window_menu(), Some(WindowMenu::Pointer));
+
+        // Wayland compositor: opens on secondary press while button serial is live.
+        let mut wl_rt = Runtime::new((), drag_view, (400.0, 300.0), Env::new(true, 1.0));
+        wl_rt.set_caption(Some(cap));
+        wl_rt.set_window_menu_trigger(WindowMenuTrigger::OnPress);
+        wl_rt.frame(0.0);
+        wl_rt.secondary_down(120.0, 20.0);
+        assert_eq!(wl_rt.take_window_menu(), Some(WindowMenu::Pointer));
+        wl_rt.secondary_up(120.0, 20.0);
+        assert_eq!(wl_rt.take_window_menu(), None);
+    }
 }
+

@@ -266,7 +266,8 @@ Strata learns capabilities per mount instead of trusting the filesystem type. Th
 the device number. Entries are dropped whenever the mount table changes.
 
 - It records whether `RENAME_NOREPLACE`, `RENAME_EXCHANGE`, hard links, symbolic links and renaming
-  over an empty folder work, and what the mount's type says of the [names](#names) it stores, of
+  over an empty folder work, whether a mount with neither `RENAME_NOREPLACE` nor hard links renames
+  over a file, and what the mount's type says of the [names](#names) it stores, of
   file sizes and of [identity](#identity): FAT holds no file of 4 GiB or more, so a paste that
   selects one fails before copying anything.
 - A capability is recorded only from a definitive answer (`ENOSYS`, `EOPNOTSUPP`, or a rejected
@@ -434,8 +435,10 @@ Before copying anything, Replace chooses how to remove the original, in this ord
    and putting the original back use the [reserved-name step](#the-reserved-name-step-and-its-risk)
    for files, and for folders where renaming over an empty folder is refused.
 4. Otherwise Replace fails before any data is copied. This happens only where a probe cannot
-   settle what the mount supports, or for a folder on a mount without `RENAME_NOREPLACE` that has
-   hard links but cannot rename over an empty folder.
+   settle what the mount supports, for a folder on a mount without `RENAME_NOREPLACE` that has
+   hard links but cannot rename over an empty folder, or for a file on a mount with neither
+   `RENAME_NOREPLACE` nor hard links that refuses to rename over a file, as sshfs does without the
+   server's `posix-rename@openssh.com` extension.
 
 Right before it removes the original, after the whole copy, Replace checks that the item at its name
 is still the one it read before copying, by the mount's [identity rule](#identity). Where the mount
@@ -902,9 +905,10 @@ device. That covers the source of a move that copied, an original that Replace e
 aside, a merge's set-aside originals, an archive's replaced original, and the Trash copy after a
 restore copy. The flush goes through a folder opened before the copy wrote, because since Linux 5.8
 `syncfs` reports only the writeback errors that follow its descriptor's open; a folder others may
-only write into is replaced by the nearest readable folder above it on the same mount. Plain
-copies never sync, but every close is checked, which catches the write errors NFS, SMB and FUSE
-report there.
+only write into is replaced by the nearest readable folder above it on the same mount. Where the
+flush includes an `fsync` of the folder (FAT, exFAT, ntfs3 and FUSE below), another folder's `fsync`
+does not cover it, so there the operation fails and deletes nothing. Plain copies never sync, but
+every close is checked, which catches the write errors NFS, SMB and FUSE report there.
 
 | Destination | Flush | Why |
 | --- | --- | --- |
@@ -926,7 +930,9 @@ report there.
 
 **Batches.** A paste collects what it owes per destination filesystem and flushes once per batch:
 at 256 items, at 1 GiB copied, 5 s after the batch's first item (checked as items finish), and at
-the end of the paste, including on cancel or failure. Sources are deleted in batches, and each item
+the end of the paste, including on cancel or failure. Where the flush includes an `fsync` of the
+folder, a batch that placed into several folders, as undoing moves does, flushes each of them
+before it deletes anything. Sources are deleted in batches, and each item
 is recorded as moved, for Undo, once its source is deleted. Cancelling stops copying, then
 completes the deletions of the batch, whose copies are on disk. Between local folders, an item the
 cancel cuts off is removed from the destination and counted as not attempted; a merge keeps what it
@@ -1339,11 +1345,13 @@ Local renames go through the same routine instead of GIO's check-then-rename.
   taken even when it is another hard link to the same file, and so is one that differs from such a
   link's name only in case: renaming `a.txt` to its link `link.txt`, or to `Link.txt` on a
   case-insensitive folder, keeps the prompt open with "already exists", and nothing changes.
-  Another spelling of the item's own name passes where the folder lists no such name, as in
-  case-insensitive folders, and so does a case variant that a mount numbers separately when the
-  rule above counts it as the item itself. A name the folder matches to another link by rules
-  beyond case, such as Unicode normalization, passes the prompt; the rename then moves the item
-  aside and back and reports the name as taken.
+  Another spelling of the item's own name passes where the folder still lists the item's name and
+  no such name, as in case-insensitive folders, and so does a case variant that a mount numbers
+  separately when the rule above counts it as the item itself. A folder has only one name, so its
+  new spelling passes even where the folder matches it by rules beyond case, such as `ß` and `SS`
+  or NFC and NFD in casefolded ext4 folders. For a file with other hard links such a spelling may
+  be another link's name, so it counts as taken: the prompt keeps "already exists", and nothing
+  moves.
 - On mounts with neither `RENAME_NOREPLACE` nor usable hard links, renaming a file takes the
   [reserved-name step](#the-reserved-name-step-and-its-risk) like any other placement, and so does
   renaming a folder where renaming over an empty folder is refused, or on a
@@ -1482,6 +1490,13 @@ budget once more. A folder that empties goes at once and costs no wait. A folder
 for its leftovers does not stop the rest of a Delete or cleanup: everything else is removed, the
 folder and the folders above it stay, and the error names it. Any other error stops the removal at
 once.
+
+Strata never has a folder open when it removes it. An SMB server only marks a folder that a client
+still has open as pending deletion: `rmdir` succeeds, but the server keeps listing the folder, which
+`stat` and `open` then report missing, until that handle closes. A Delete and an extraction's stage
+therefore hold each folder they will remove with an `O_PATH` descriptor, which opens nothing on the
+server, and read its names through a descriptor of their own that is closed at once. A move's
+source deletions and an extraction's cleanup close their descriptor of a folder before removing it.
 
 ### Naming what holds it
 
@@ -1659,10 +1674,12 @@ replaces an existing item."
 ### Stale probes
 
 A `.strata-probe-*` name in a listed folder is removed in the background, through the mount's
-[request lane](#request-lanes), once per folder and name in a session, when `lstat` shows an empty
-file or a folder (removed with `rmdir`, so only when empty) whose modification time is over an hour
-old. Probes live for milliseconds. Any error, such as a read-only mount or share, a refusal or a
-device that went away, is ignored, never retried and never reported. On an unplugged FAT, exFAT or
+[request lane](#request-lanes), when a fresh `lstat` shows an empty file or a folder (removed with
+`rmdir`, so only when empty) whose modification time is over an hour old. Each folder and name is
+looked at once in a session; a probe found younger is looked at again once it has passed the hour,
+and a folder that could not be opened leaves its probes for the next listing. Probes live for
+milliseconds. Any other error, such as a read-only mount or share, a refusal or a device that went
+away, is ignored, never retried and never reported. On an unplugged FAT, exFAT or
 NTFS device an `unlink` can report success against the cache; such a probe is back after the
 device is plugged in again and goes then. vfat stores local times, so on a stick last written by a
 computer in a time zone to the west a fresh probe can look up to 26 hours old; removing such a live

@@ -10,6 +10,7 @@ mod device;
 mod draw;
 mod dxbc;
 mod effect_warm;
+pub(crate) mod element_shader;
 mod fill;
 mod first_use;
 pub(crate) mod loss_latch;
@@ -54,6 +55,7 @@ mod windfoil_metallib;
 pub(crate) mod csd_corners;
 pub(crate) mod gpu_events;
 pub(crate) mod layer_blur;
+pub(crate) mod subtree_readback;
 pub(crate) mod surface_alpha;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod translucency;
@@ -69,6 +71,14 @@ mod abi_tests;
 #[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
+mod draw_tests;
+#[cfg(test)]
+mod external_gpu_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_p3_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_scaled_tests;
+#[cfg(test)]
 mod image_tests;
 #[cfg(test)]
 #[path = "render/native_surface_tests.rs"]
@@ -78,16 +88,35 @@ mod opacity_tests;
 #[cfg(test)]
 mod prewarm_tests;
 #[cfg(test)]
+pub(crate) use prewarm_tests::lock_prewarm_for_test;
+#[cfg(test)]
 #[path = "render/warm_tests.rs"]
 mod warm_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod webgl_shader_tests;
 
+use draw::RunKind;
 use pass::{ActivePass, Backdrop};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use damaged::KeptDraw;
+pub(crate) use damaged::{KeptDraw, restore_via_copy as damage_restore_via_copy};
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[inline]
+pub(crate) fn backdrop_blur_visible(instance: &Instance, viewport: (u32, u32)) -> bool {
+    backdrop_blur::plan_region(instance, viewport).is_some()
+}
 pub(crate) use damaged::MAX_RECTS;
+pub(crate) use damaged::supports_clear;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use pipelines::cache::without_cache as without_pipeline_cache;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) use pipelines::cache::flush_pipeline_cache_async;
+pub(crate) use pipelines::cache::{note_pipeline_compiled, wgpu_pipeline_cache};
+#[cfg(target_os = "android")]
+pub(crate) use pipelines::vulkan_cache::validate_cache_dir as validate_vulkan_cache_dir;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) use uber_wgsl::vulkan_shader_fingerprint;
 pub(crate) use shader_check::ShaderError;
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,9 +142,12 @@ pub(crate) use instance::shader_consts;
 pub(crate) use instance::turned_bounds;
 pub(crate) use instance::unpack_u64_f32;
 pub(crate) use instance::word;
+pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
 pub(crate) use layers::MAX_CACHE_DIM;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use warmup::live_surface_gpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::surface_gpu;
 #[cfg(target_os = "linux")]
@@ -125,8 +157,12 @@ pub use backdrop_blur::MAX_BACKDROP_BLURS;
 pub use device::Gpu;
 pub use device::prewarm_gpu;
 pub use device::prewarm_gpu_on;
+pub use device::set_gpu_experimental_features;
+pub use device::set_gpu_limits;
 pub use device::set_gpu_memory_policy;
+pub use device::set_gpu_power_preference;
 pub use effect_warm::PrewarmEffects;
+pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;
 #[doc(hidden)]
 pub use fill::FillDrift;
@@ -134,6 +170,8 @@ pub use first_use::builtin_wgsl_hash;
 pub use first_use::make_layer_blur;
 pub use first_use::make_straight_alpha;
 pub use first_use::precompiled_misses;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use gpu_loss::RecoverWake;
 pub use instance::Instance;
 pub use instance::KIND_BACKDROP_BLUR;
 pub use instance::KIND_DASHED;
@@ -152,6 +190,7 @@ pub use instance::KIND_TRIANGLE;
 pub use instance::Kind;
 pub use instance::NO_CLIP;
 pub(crate) use instance::STOP_FADE_BIAS;
+pub(crate) use instance::f16_bits_to_f32;
 pub use instance::pack_clip_radii;
 pub use instance::pack_fade;
 pub use instance::unpack_clip_radii;
@@ -162,6 +201,7 @@ pub use offscreen::OFFSCREEN_FORMAT_LINEAR;
 pub use offscreen::Offscreen;
 pub use offscreen::write_png;
 pub use rune_core::Blend;
+pub use warmup::shutdown_gpu;
 pub use warmup::warm_gpu;
 pub use warmup::warm_gpu_cache;
 pub use warmup::{prewarm_gpu_with, warm_gpu_with};
@@ -217,7 +257,7 @@ impl Default for LayerSpec {
     fn default() -> Self { Self { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0 } }
 }
 
-/// WGSL for clipping like Rune does: `sd_rounded`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
+/// WGSL for clipping like Rune does: `sd_rounded`, `sd_slanted`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
 /// a window device-pixel position, `clip` an instance's `clip` and `fade` (`vec4<u32>`) its packed
 /// soft edges and rounded-clip radius, so a compositor shader cuts its effect with the same
 /// rectangle, feathers and circular or continuous corners as the primitives around it. Prepend it
@@ -252,6 +292,10 @@ pub struct EffectSite<'a> {
     /// and is fading on its own; when `in_layer` is `true`, any enclosing layer's opacity is
     /// still applied by Rune when that layer composites.
     pub opacity: f32,
+    /// Tangent of the slot's horizontal box slant (`El::slant(radians).tan()`, `instance.border[2]`),
+    /// positive leaning the top edge right and `0.0` when upright. Pass directly to `sd_slanted`
+    /// in [`CLIP_WGSL`].
+    pub slant: f32,
     /// Format of the pass being recorded.
     pub format: wgpu::TextureFormat,
     /// Window device-pixel position of this pass's top-left pixel: zero in the frame target,
@@ -259,19 +303,25 @@ pub struct EffectSite<'a> {
     pub origin: [f32; 2],
     /// Size of this pass's target in device pixels.
     pub size: [u32; 2],
+    /// The scissor Rune set for the slot (`[x, y, width, height]` in this pass's target pixels):
+    /// its clip rectangle, cut to the region the frame redraws. A hook that sets a scissor of its
+    /// own keeps inside this one: on a partial frame (`Compositor::partial_frames`), drawing
+    /// outside it would paint over pixels the frame keeps from the last.
+    pub scissor: [u32; 4],
     /// True inside an isolated layer: the pass is that layer's offscreen target.
     pub in_layer: bool,
     /// Whether colours are sRGB-encoded for blending (`Renderer::srgb_blend`). Choose a
     /// pipeline's encoding from this: encode the shader's output when it's true, write linear
-    /// values when it's false. Don't use `format.is_srgb()`: an isolated layer's `Rgba16Float`
-    /// target is neither, and holds whichever encoding the frame uses.
+    /// values when it's false. Don't use `format.is_srgb()`: an HDR isolated layer's `Rgba16Float`
+    /// target is non-sRGB regardless of `srgb_blend`, and holds whichever encoding the frame uses.
     pub srgb_blend: bool,
     /// Viewport-sized copy of the pass's target up to this slot when the slot asked for a
     /// backdrop (`El::effect_backdrop(true)`, `instance.params[0] != 0.0`) and the pass was run
     /// with a command encoder (`Renderer::draw_with`, `Renderer::draw_with_backdrop`,
     /// `Renderer::draw_target_range_with`, or `Renderer::encode_layers_with`). Has the same
-    /// `format` as the pass (`*Srgb` / `Rgba16Float` in linear frames, non-sRGB / `Rgba16Float`
-    /// holding sRGB-encoded premultiplied values when `srgb_blend` is true; pass it directly to
+    /// `format` as the pass (`Rgba8UnormSrgb` / `*Srgb` / `Rgba16Float` in linear frames,
+    /// `Rgba8Unorm` / `Bgra8Unorm` / `Rgba16Float` holding sRGB-encoded premultiplied values when
+    /// `srgb_blend` is true; pass it directly to
     /// `FxRenderer::blur_backdrop` or `FxRenderer::set_layer_backdrop`). Inside an isolated layer
     /// (`in_layer: true`), holds that layer's offscreen target copied at `origin` in window
     /// coordinates. Includes `wgpu::TextureUsages::COPY_SRC` so a compositor can copy regions out
@@ -284,8 +334,8 @@ pub struct EffectSite<'a> {
 }
 
 /// Called at each effect slot, with the pass open and everything painted before the slot already
-/// recorded, and the scissor set to the slot's clip rectangle (a slot clipped away entirely is
-/// skipped). Soft edges and rounded corners on a slot outside a layer are the hook's to apply
+/// recorded, and the scissor set to the slot's clip rectangle (`EffectSite::scissor`; a slot
+/// clipped away entirely, or on a partial frame outside what it redraws, is skipped). Soft edges and rounded corners on a slot outside a layer are the hook's to apply
 /// (`CLIP_WGSL`). It may record draws; the viewport and scissor are reset to the full target after.
 pub type EffectHook<'h> = dyn FnMut(&mut wgpu::RenderPass<'_>, &EffectSite<'_>) + 'h;
 
@@ -330,6 +380,7 @@ pub struct Renderer {
     shader: dxbc::Shaders,
     layout: wgpu::PipelineLayout,
     vertex_entry: &'static str,
+    uber_key: pipelines::cache::UberKey,
     /// Pipelines for other target formats a compositor draws into (`add_format`).
     extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     bind_group: wgpu::BindGroup,
@@ -349,8 +400,8 @@ pub struct Renderer {
     /// The pinned pipelines being made on their thread (`variant::start_pinned`), for this format.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pinned_building: Option<(wgpu::TextureFormat, std::sync::mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>)>,
-    /// Each instance's kind (`params[1]`), as batched: where a run of one kind starts and ends.
-    kinds: Vec<Option<Kind>>,
+    /// Each instance's pipeline-selection class, as batched: where a run of one pipeline starts and ends.
+    kinds: Vec<RunKind>,
     lcd_frame: bool,
     /// The window's wake, for work a frame starts on another thread (set_frame_wake).
     frame_wake: Option<std::sync::Arc<crate::live::Wake>>,
@@ -460,14 +511,39 @@ impl Renderer {
     /// assert!(!renderer.srgb_blend());
     /// ```
     pub fn set_srgb_blend(&mut self, enabled: bool) {
+        let old_layer_fmt = self.layer_format();
         self.srgb_blend = enabled;
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(enabled);
+        }
+        if self.layer_format() != old_layer_fmt {
+            self.invalidate_layer_format(old_layer_fmt);
+        }
+    }
+
+    /// Texture format used for isolated layer targets (`El::opacity`, `El::blur`, `El::cache`,
+    /// `El::shader`, rounded clips, transforms) and `BackdropBlur` pyramids for the renderer's
+    /// current surface format and blend mode: `Rgba8Unorm` on 8-bit SDR surfaces when
+    /// `srgb_blend()` is true, `Rgba8UnormSrgb` on 8-bit SDR surfaces when `srgb_blend()` is false,
+    /// and `Rgba16Float` on HDR, wide-color, 10-bit (`Rgb10a2Unorm`), or whenever a non-8-bit
+    /// secondary format was registered via [`Self::add_format`].
+    #[inline]
+    pub fn layer_format(&self) -> wgpu::TextureFormat {
+        if self.layers.secondary_hdr {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            layers::format_for(self.format, self.srgb_blend)
         }
     }
 
     pub fn set_fade_stops(&mut self, stops: [f32; 2]) {
         self.fade_stops = stops;
+    }
+
+    /// Supplies this frame's custom `El::shader` draw records ahead of `prepare` / `prepare_ui`.
+    pub(crate) fn set_element_shaders(&mut self, shaders: &[ElementShaderDraw]) {
+        self.layers.pending_shaders.clear();
+        self.layers.pending_shaders.extend_from_slice(shaders);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
@@ -531,35 +607,4 @@ pub(crate) fn report_pinned() {
     if std::env::var_os("RUNE_PINNED").is_none() || frame % 60 != 0 { return; }
     let [whole, split] = [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     eprintln!("rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})");
-}
-
-/// Most runs a span is split into (`few_runs`), and fewest instances a run has on average.
-const MAX_RUNS: usize = 64;
-const MIN_RUN: usize = 8;
-
-/// Whether `span` splits into few enough runs of one kind to draw them with the pinned pipelines: one run,
-/// or at most `MAX_RUNS` of `MIN_RUN` instances or more on average.
-fn few_runs(kinds: &[Option<Kind>], span: std::ops::Range<u32>) -> bool {
-    let len = span.len();
-    let runs = kind_runs(kinds, span).take(MAX_RUNS + 1).count();
-    runs <= 1 || (runs <= MAX_RUNS && runs * MIN_RUN <= len)
-}
-
-/// `span` split into runs of instances of one kind (`kinds` by instance).
-fn kind_runs(kinds: &[Option<Kind>], span: std::ops::Range<u32>) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
-    let mut at = span.start as usize;
-    let end = span.end as usize;
-    let slice = &kinds[..end.min(kinds.len())];
-    std::iter::from_fn(move || {
-        if at >= end { return None; }
-        let start = at;
-        let Some(&first) = slice.get(at) else {
-            at = end;
-            return Some(start as u32..end as u32);
-        };
-        let mut cur = at + 1;
-        while let Some(&k) = slice.get(cur) && k == first { cur += 1; }
-        at = cur;
-        Some(start as u32..cur as u32)
-    })
 }

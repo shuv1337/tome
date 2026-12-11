@@ -139,7 +139,7 @@ unsafe fn over4(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
         let (lo, hi, magic, one) = (_mm_setzero_ps(), _mm_set1_ps(255.0), _mm_set1_ps(MAGIC), _mm_set1_ps(1.0));
         let k = _mm_set1_ps(opacity);
         let byte = _mm_set1_epi32(0xff);
-        for (p, s) in row.chunks_exact_mut(16).zip(src.chunks_exact(4)) {
+        for (p, s) in row.as_chunks_mut::<16>().0.iter_mut().zip(src.as_chunks::<4>().0) {
             let mut t0 = _mm_mul_ps(_mm_loadu_ps(s[0].as_ptr()), k);
             let mut t1 = _mm_mul_ps(_mm_loadu_ps(s[1].as_ptr()), k);
             let mut t2 = _mm_mul_ps(_mm_loadu_ps(s[2].as_ptr()), k);
@@ -173,6 +173,51 @@ pub(super) fn over_lcd(p: &mut [u8], c: [f32; 4], k: [f32; 3]) {
     let s = [steps(c[2]), steps(c[1]), steps(c[0]), steps(c[3])];
     let keep = [1.0 - steps(k[2]) / 255.0, 1.0 - steps(k[1]) / 255.0, 1.0 - steps(k[0]) / 255.0, 1.0 - s[3] / 255.0];
     for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep[ch]); }
+}
+
+/// Interpolates B, G, R, A pixel `p` toward premultiplied RGBA `col` by coverage `cov`
+/// (`col * cov + dst * (1 - cov)`) in 8-bit steps. Matches `over_rgba` byte-for-byte when
+/// `col[3] == 1.0`, without leaking sharp destination pixels when `col[3] < 1.0`.
+#[inline]
+pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
+    let s = [steps(col[2] * cov), steps(col[1] * cov), steps(col[0] * cov), steps(col[3] * cov)];
+    let keep = 1.0 - steps(cov) / 255.0;
+    for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep); }
+}
+
+/// Blends one premultiplied sRGB `Bgra8` pixel `s` over destination `Bgra8` pixel `p`,
+/// matching `over_rgba` byte for byte when `s` is already in 8-bit steps.
+#[inline]
+pub(super) fn over_bgra8_px(p: &mut [u8], s: [u8; 4]) {
+    if u32::from_ne_bytes(s) == 0 { return; }
+    if s[3] == 255 {
+        p[..4].copy_from_slice(&s);
+        return;
+    }
+    let keep = 1.0 - s[3] as f32 / 255.0;
+    for ch in 0..4 {
+        p[ch] = q(s[ch] as f32 + p[ch] as f32 * keep);
+    }
+}
+
+/// Blends a tightly packed row of premultiplied sRGB `Bgra8` texels over destination row `dst`
+/// at full opacity, skipping clear pixels and copying opaque pixels directly.
+#[inline]
+pub(super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+        over_bgra8_px(d, *s);
+    }
+}
+
+/// Blends a tightly packed row of premultiplied sRGB `Bgra8` texels scaled by `opacity` over
+/// destination row `dst`.
+#[inline]
+pub(super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
+    let k = opacity / 255.0;
+    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+        if u32::from_ne_bytes(*s) == 0 { continue; }
+        over_rgba(d, [s[2] as f32 * k, s[1] as f32 * k, s[0] as f32 * k, s[3] as f32 * k]);
+    }
 }
 
 /// Writes pixel `px` over every pixel of `row`, as words when the row is word aligned.

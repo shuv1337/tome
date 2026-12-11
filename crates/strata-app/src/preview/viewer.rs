@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Cx, El, Tx, col, text};
+use rune::{Align, Cx, El, Tx, col, text};
 use rune_kit::{Button, Spinner};
 use strata_components::{
     code_view::{CodeIntent, CodeState, CodeView, highlight::Highlighter},
     contract::EntryId,
+    dialog::confirm_button,
     document_view::DocumentState,
     preview_drawer::{DocumentView, FindStatus, HostedPreview},
     sheet_grid::SheetGridState,
@@ -89,6 +90,7 @@ pub(super) struct DocumentViewer {
 pub(super) const MESSAGE_KEY: &str = "preview-message";
 /// The key of the external `Open` action button on a message preview card.
 pub(super) const OPEN_EXTERNAL_KEY: &str = "preview-open-external";
+pub(super) const DIAGNOSTICS_KEY: &str = "preview-open-diagnostics";
 
 pub(super) enum Viewer {
     Empty,
@@ -420,6 +422,27 @@ impl Viewer {
             return false;
         };
         rendered.state.scroll_to_edge(end, tx);
+        true
+    }
+
+    /// The key of the viewer that zooms, if this one does.
+    pub(super) fn zoom_key(&self) -> Option<&'static str> {
+        match self {
+            Self::Image(_) => Some(image::IMAGE_KEY),
+            Self::Pdf(_) => Some(pdf::PDF_KEY),
+            _ => None,
+        }
+    }
+
+    /// Back to the fitted zoom: false when this viewer does not zoom.
+    pub(super) fn reset_zoom(&mut self, tx: &mut Tx) -> bool {
+        match self {
+            Self::Image(img) => img.reset(),
+            Self::Pdf(pdf) => {
+                pdf.state.reset_zoom(tx);
+            }
+            _ => return false,
+        }
         true
     }
 
@@ -1158,8 +1181,18 @@ fn message_view(app: &App, title: &str, detail: Option<&str>, can_open: bool) ->
         card = card.child(
             text(detail.to_owned())
                 .font(look.kit.ty.ui)
-                .color(look.kit.c.text_muted),
+                .color(look.kit.c.text_muted)
+                .align(Align::Center)
+                .wrap(),
         );
+    }
+    if detail.is_some_and(strata_preview::sandbox::points_to_diagnostics) {
+        let button = confirm_button(
+            look,
+            tr("Open Diagnostics"),
+            Some(crate::settings_dialog::open_diagnostics_tx),
+        );
+        card = card.child(buttons::on_return(DIAGNOSTICS_KEY, button));
     }
     if can_open {
         let open_label = tr("Open");

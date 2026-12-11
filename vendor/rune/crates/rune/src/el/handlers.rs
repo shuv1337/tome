@@ -1,5 +1,25 @@
 //! Handlers: queued, run between frames with `&mut S`.
 
+mod drag_drop;
+mod handles;
+mod long_press;
+mod observers;
+mod pointer;
+mod setters;
+mod text;
+#[cfg(test)]
+mod handles_tests;
+#[cfg(test)]
+mod erased_tests;
+#[cfg(test)]
+mod erased_extra_tests;
+
+pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
+pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
+pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, RotateHandler, ScrollBoolHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, VisibleRowsHandler};
+pub use pointer::{PointerEvent, PointerPress};
+pub use text::{FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler, PasteHandler, PillPressHandler};
+
 use super::*;
 
 impl El {
@@ -15,6 +35,31 @@ impl El {
     pub fn set_on_press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> &mut Self {
         self.handlers.on_press = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
         if self.role == RoleTag::GROUP {
+            self.role = RoleTag::BUTTON;
+        }
+        self
+    }
+    /// Like [`El::on_press_tx`], but preserves any previously installed press handler on this
+    /// element instead of overwriting it.
+    ///
+    /// When no press handler is installed yet, behaves identically to [`El::on_press_tx`] with
+    /// zero extra `Rc` indirection and promotes a default `"group"` role to `"button"`. When a
+    /// handler is already installed, runs the previously installed handler first and `f` second
+    /// (reborrowing state across both layers and leaving the element's current role intact).
+    pub fn chain_on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        let prev = h.on_press.take();
+        let promote = prev.is_none();
+        h.on_press = Some(match prev {
+            Some(prev) => Rc::new(move |mut s, tx| {
+                prev(s.reborrow(), tx);
+                let flags = take_chain_flags(tx);
+                f(downcast::<S>(s), tx);
+                merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
+        });
+        if promote && self.role == RoleTag::GROUP {
             self.role = RoleTag::BUTTON;
         }
         self
@@ -203,6 +248,23 @@ impl El {
         self.handlers.press_on_down = true;
         self
     }
+    /// On macOS (native and web), keep `Ctrl` + primary click over this element or anything
+    /// inside it as a primary press with [`Mods::ctrl`](crate::Mods::ctrl) set instead of
+    /// translating it into a secondary (context-menu) press. A real secondary button still
+    /// reaches [`El::on_secondary_press`]; off macOS, `Ctrl` + primary is a primary press
+    /// already, so this changes nothing there.
+    ///
+    /// ```no_run
+    /// # use rune::{Drag, El, el};
+    /// # struct Canvas { panning: bool }
+    /// let _: El = el()
+    ///     .control_click_presses()
+    ///     .on_drag(|c: &mut Canvas, _d: &mut Drag, tx| c.panning = tx.mods().ctrl);
+    /// ```
+    pub fn control_click_presses(mut self) -> Self {
+        self.handlers.control_click_presses = true;
+        self
+    }
     /// How far (points) the pointer travels from the press before this element's
     /// [`El::drag_out`] starts (straight-line) or its [`El::claims_drag_axis`] takes over a
     /// descendant's press under a mouse (along or across the claimed axis), instead of
@@ -288,27 +350,55 @@ pub struct Drag {
     pub dy: f32,
     /// Scratch kept across one gesture's phases (e.g. a grab offset).
     pub data: f32,
+    /// Two-component scratch kept across one gesture's phases (e.g. a 2D grab offset).
+    pub(crate) data_xy: [f32; 2],
+    /// Four-component scratch kept across one gesture's phases (e.g. starting size and offset).
+    pub(crate) data_rect: [f32; 4],
     /// Which click of a run the press is, the same on every phase: 1, then 2 and 3 (and on, as
     /// AppKit's `clickCount`) for presses on this element each within the double-click
     /// interval and 4 pt of the one before. A press that drags past 4 pt ends the run. A text
     /// view selects by words on 2 and lines on 3, and extends by them as the drag moves.
     pub clicks: u32,
     pub(crate) cancelled: bool,
+    pub(crate) escaped: bool,
     /// Resolved layout flow of the dragged element (`Flow::Rtl`).
     pub(crate) rtl: bool,
+    /// Whether this gesture originated from touch input.
+    pub(crate) touch: bool,
     /// The pointer in window points.
     pub(crate) window: [f32; 2],
     /// The pointer in desktop pixels, when a native window hosts the view.
     pub(crate) screen: Option<(i32, i32)>,
     /// The window edge an [`El::on_edge_drag`] swipe started from (`None` for [`El::on_drag`]).
     pub(crate) edge: Option<SwipeEdge>,
+    /// The keyboard modifiers held when the press that started this gesture arrived.
+    pub(crate) press_mods: crate::Mods,
+    /// Pointer velocity in logical window points per second (`[0.0, 0.0]` on `Phase::Down`).
+    pub(crate) velocity: [f32; 2],
+    /// Event timestamp in seconds on the gesture's steady clock.
+    pub(crate) time: f64,
 }
 
 impl Drag {
     /// On `Phase::Up`: the gesture ended without a drop (Escape, the window lost focus, or the
-    /// pointer was taken away). Put back whatever the drag moved.
+    /// pointer was taken away). Put back whatever the drag moved. Use [`Drag::escaped`] to
+    /// distinguish an Escape cancellation from one the system or another interaction took away.
     pub fn cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// On `Phase::Up`: Escape cancelled the gesture. [`Drag::cancelled`] is true as well. A
+    /// gesture cancelled any other way (focus loss, a lost or cancelled touch, a modal, a
+    /// second press, a scroll or drag-axis claim, `cancel_pointer`) is not escaped, so a view
+    /// that closes on Escape can tell them apart: the Escape itself never reaches a key handler.
+    pub fn escaped(&self) -> bool {
+        self.escaped
+    }
+
+    /// Whether this gesture originated from touch input (including [`El::on_edge_drag`] swipes
+    /// and touch presses claimed by [`El::claims_drag_axis`]). Returns `false` for mouse drags.
+    pub fn touch(&self) -> bool {
+        self.touch
     }
 
     /// Which window edge started this gesture inside [`El::on_edge_drag`], or `None` inside
@@ -362,6 +452,81 @@ impl Drag {
     pub fn screen_point(&self) -> Option<(i32, i32)> {
         self.screen
     }
+
+    /// Two-component scratch kept across one gesture's phases (as [`Drag::data`] keeps one
+    /// `f32`, for a 2D grab offset or starting position). Starts at `[0.0, 0.0]` on
+    /// `Phase::Down`.
+    pub fn data_xy(&self) -> [f32; 2] {
+        self.data_xy
+    }
+
+    /// Stores two-component scratch for the remaining phases of this gesture.
+    pub fn set_data_xy(&mut self, value: [f32; 2]) {
+        self.data_xy = value;
+    }
+
+    /// Four-component scratch kept across one gesture's phases (as [`Drag::data_xy`] keeps two
+    /// `f32`s, for a starting size and offset or rectangle). Starts at `[0.0; 4]` on
+    /// `Phase::Down`.
+    pub fn data_rect(&self) -> [f32; 4] {
+        self.data_rect
+    }
+
+    /// Stores four-component scratch for the remaining phases of this gesture.
+    pub fn set_data_rect(&mut self, value: [f32; 4]) {
+        self.data_rect = value;
+    }
+
+    /// The keyboard modifiers held when the press that started this gesture arrived.
+    ///
+    /// Captured at press time and carried unchanged across `Phase::Down`, `Phase::Move`
+    /// (including [`Tx::drag_repeat_after`] repeats and drag-edge scroll moves), and `Phase::Up`
+    /// (including cancelled/escaped endings and [`El::claims_drag_axis`] handoffs), so a
+    /// `PhysicalInput::Modifiers` change arriving later in the same frame batch or mid-drag does
+    /// not overwrite them. Use [`Tx::mods`] for the live modifiers held as the handler runs.
+    ///
+    /// ```
+    /// # use rune::{Cx, Drag, El, Env, Mods, Phase, PhysicalInput, Runtime, el};
+    /// # fn view(_: &Option<Mods>, _: &mut Cx<Option<Mods>>) -> El {
+    /// #     el().size(100.0, 100.0).on_drag(|s: &mut Option<Mods>, d: &mut Drag, _| {
+    /// #         if d.phase == Phase::Down { *s = Some(d.press_mods()); }
+    /// #     })
+    /// # }
+    /// let mut rt = Runtime::new(None, view, (100.0, 100.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// let shift = Mods { shift: true, ..Mods::default() };
+    /// rt.physical_input(PhysicalInput::Modifiers(shift));
+    /// rt.pointer_down(50.0, 50.0);
+    /// rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, Some(shift));
+    /// ```
+    #[inline]
+    pub fn press_mods(&self) -> crate::Mods {
+        self.press_mods
+    }
+
+    /// Pointer velocity in logical window points per second (`+x` right, `+y` down).
+    /// Returns `[0.0, 0.0]` on `Phase::Down`, cancelled `Phase::Up`, or after a stationary pause.
+    #[inline]
+    pub fn velocity(&self) -> [f32; 2] {
+        self.velocity
+    }
+
+    /// Timestamp of this drag event in seconds on a steady clock.
+    ///
+    /// For touch drags (`El::on_drag` with [`Drag::touch`] and [`El::on_edge_drag`]), carries the
+    /// finite `time` passed to [`Runtime::touch`](crate::Runtime::touch) (on live hosts, the
+    /// platform touch timestamp; headless, the caller's explicit seconds), with timer-driven
+    /// follow-ups ([`Tx::drag_repeat_after`], drag-edge auto-scroll, or non-touch cancellations)
+    /// extrapolated forward on the same epoch. For mouse drags, uses the window clock in seconds
+    /// ([`Tx::clock`](crate::Tx::clock)'s epoch: on macOS the `NSEvent` timestamp mapped onto
+    /// `wall_start`, elsewhere arrival time, and headless the virtual clock). Several events
+    /// queued before one frame each keep their own timestamp.
+    #[inline]
+    pub fn time(&self) -> f64 {
+        self.time
+    }
 }
 
 /// What a press on an element does to the window (`El::window_drag`, `El::no_window_drag`,
@@ -381,51 +546,30 @@ pub(crate) enum WindowDrag {
 
 const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
 
+/// Save and reset `live_only` / `local_only` between two chained void handlers so each runs
+/// with clean flags; finish with [`merge_chain_flags`].
+#[inline]
+pub(crate) fn take_chain_flags(tx: &mut Tx) -> (bool, bool) {
+    let prev_live = std::mem::take(&mut tx.live_only);
+    let prev_local = prev_live || std::mem::take(&mut tx.local_only);
+    (prev_live, prev_local)
+}
+
+/// Meet the previous handler's saved flags with the second handler's flags: `live_only` holds
+/// only when both stayed live-only, and `local_only` holds only when both stayed local.
+#[inline]
+pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, bool)) {
+    let next_local = tx.stays_local();
+    tx.live_only &= prev_live;
+    tx.local_only = !tx.live_only && prev_local && next_local;
+}
+
 pub(crate) type A11yActionFn = Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
 pub(crate) type PressFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx)>;
 pub(crate) type InputKeyFn = Rc<dyn Fn(crate::states::States<'_>, &crate::KeyEvent, &mut Tx) -> bool>;
 pub(crate) type SetValueFn = Rc<dyn Fn(crate::states::States<'_>, f64, &mut Tx)>;
 pub(crate) type StepFn = Rc<dyn Fn(crate::states::States<'_>, i32, &mut Tx)>;
 pub(crate) type StepLimitFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
-
-/// A press position in window points, suitable for a context-menu anchor.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PointerPress {
-    pub x: f32,
-    pub y: f32,
-}
-
-/// Where the pointer is, for [`El::on_pointer_move_local`],
-/// [`El::on_secondary_press_local`], [`El::on_any_press`], [`El::on_drop_move`],
-/// [`Tx::press_point`] and [`Tx::drop_point`]: `x`, `y`, `w` and `h` in the element's own
-/// layout points, as [`Drag`] gives them (`x` and `y` from its top-left as drawn, divided by
-/// any scale it draws at, so they hold on a zoomed canvas, and `w` and `h` as its laid-out
-/// size in the same units), the same point in window points for a context menu's anchor, and
-/// whether any mouse button is currently held down.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PointerEvent {
-    pub x: f32,
-    pub y: f32,
-    /// The element's width in its own layout points (same units as `x`, matching [`Drag::w`]).
-    pub w: f32,
-    /// The element's height in its own layout points (same units as `y`, matching [`Drag::h`]).
-    pub h: f32,
-    pub window_x: f32,
-    pub window_y: f32,
-    /// Whether any mouse button is currently held down anywhere in the window (cleared on
-    /// release and [`crate::Runtime::cancel_pointer`], including when the element under
-    /// button-down was removed before release).
-    pub pressing: bool,
-}
-
-impl PointerEvent {
-    /// The point in window points, as `on_pointer_move` and `on_secondary_press` give it: a
-    /// popup or context menu's anchor.
-    pub fn window(&self) -> PointerPress {
-        PointerPress { x: self.window_x, y: self.window_y }
-    }
-}
 
 pub(crate) type PointerFn = Rc<dyn Fn(crate::states::States<'_>, PointerEvent, &mut Tx)>;
 pub(crate) type PointerMotionFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 2], &mut Tx)>;
@@ -602,6 +746,27 @@ impl El {
         self.handlers.pointer_lock = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_lock = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    /// Marks this element's handlers and text edits as local to the active window in shared-state
+    /// windows ([`App::shared_window`](crate::App::shared_window), [`Tx::open_shared_window`])
+    /// and sibling web islands ([`WebIsland`](crate::WebIsland)).
+    ///
+    /// When `true`, running a handler or edit bound to this element—or to a descendant that does
+    /// not override it with `local_only(false)`—commits this window's own view normally without
+    /// bumping the shared revision or waking peer windows. This lets `Tx`-less handlers such as
+    /// [`El::on_edit`], [`El::on_press`], [`El::on_hover`], and [`El::on_double_press`] (as well
+    /// as typing, caret moves, pastes, and IME edits in a [`text_input`](crate::text_input)) stay
+    /// local to the active window just like calling [`Tx::local_only`].
+    ///
+    /// Pass `false` on a descendant inside a `local_only(true)` subtree to restore shared-window
+    /// invalidation for that control.
+    pub fn local_only(mut self, local_only: bool) -> Self {
+        self.handlers.local_only = Some(local_only);
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.local_only = local_only;
+        }
         self
     }
 }
