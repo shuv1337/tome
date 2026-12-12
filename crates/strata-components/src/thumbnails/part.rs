@@ -363,10 +363,9 @@ pub fn entry_glyph_in(
         && wears_folder_badge(look, entry)
     {
         // A dialog's danger ink applies to plain glyphs, not the folder behind a badge.
-        let fill = entry.color.unwrap_or_else(|| match context {
-            IconStrokeContext::Interface => strata_kit::slots::collection::entry_icon(look),
-            IconStrokeContext::Grid => strata_kit::slots::icons::frame_icon(look),
-        });
+        let fill = entry
+            .color
+            .unwrap_or_else(|| strata_kit::slots::collection::entry_icon(look));
         return folder_badge_in(look, badge, points, (fill, None), context).key(GLYPH);
     }
     if let Some(EntryGlyph::Emoji(emoji)) = entry.glyph {
