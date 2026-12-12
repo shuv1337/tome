@@ -34,8 +34,8 @@ pub enum Label<'a> {
     /// it's named in the app's language ([`set_locale`]) where the platform can, else in
     /// English. The submenu lists them in the order of their names.
     Language(&'a str),
-    /// A top-level menu of the macOS menu bar, by the name its items give (`MenuItem::menu`):
-    /// Rune's own "Edit" and "Window", or one of the app's.
+    /// A top-level menu of the native menu bar (macOS and Windows), by the name its items give
+    /// (`MenuItem::menu`): Rune's own "Edit" and "Window", or one of the app's.
     Menu(&'a str),
     /// The Window menu's Minimize item (macOS) and the Windows custom-titlebar minimize button.
     Minimize,
@@ -131,6 +131,50 @@ pub enum Label<'a> {
     /// assert_eq!(rune::labels::label(rune::Label::CopyImageAddress), "Bildadresse kopieren");
     /// ```
     CopyImageAddress,
+    /// A keycap word longer than one character (`"Ctrl"`, `"Shift"`, `"Page Up"`, `"Space"`,
+    /// `"F5"`) returned by [`Shortcut::keycaps`](crate::Shortcut::keycaps),
+    /// [`Shortcut::menu_keycaps`](crate::Shortcut::menu_keycaps), and
+    /// [`modifier_keycaps`](crate::modifier_keycaps). Single characters and macOS glyphs stay
+    /// untouched so native key equivalents never pick up a translated word.
+    Key(&'a str),
+    /// A text field's clear button (English: `"Clear"`).
+    Clear,
+    /// A tab strip's close button (English: `"Close tab"`).
+    CloseTab,
+    /// A busy / in-progress status in a tab strip or sidebar row (English: `"Working"`).
+    Working,
+    /// A needs-attention status in a tab strip or sidebar row (English: `"Needs attention"`).
+    NeedsAttention,
+    /// An unread status in a tab strip or sidebar row (English: `"Unread"`).
+    Unread,
+    /// A failed status in a tab strip (English: `"Failed"`).
+    Failed,
+    /// An indeterminate spinner or loader (English: `"Loading"`).
+    Loading,
+    /// A search field's placeholder or accessible name, optionally naming what it searches
+    /// (English: `"Search"` for `None`, `"Search {name}"` for `Some(name)`).
+    Search(Option<&'a str>),
+    /// A zoom-in control (English: `"Zoom in"`).
+    ZoomIn,
+    /// A zoom-out control (English: `"Zoom out"`).
+    ZoomOut,
+    /// A zoom-to-fit control (English: `"Zoom to fit"`).
+    ZoomToFit,
+    /// A drawn pop-up or context menu's accessible name (English: `"Context menu"`).
+    ContextMenu,
+    /// A sortable item's assistive action that moves it up one slot (English: `"Move up"`).
+    MoveUp,
+    /// A sortable item's assistive action that moves it down one slot (English: `"Move down"`).
+    MoveDown,
+    /// A find bar's previous-match button (English: `"Previous match"`).
+    PreviousMatch,
+    /// A find bar's next-match button (English: `"Next match"`).
+    NextMatch,
+    /// A find bar's status readout when a non-empty query matches nothing (English: `"No matches"`).
+    NoMatches,
+    /// A find bar's status readout for `current` (1-based, or `0` when no match is active) of
+    /// `total` matches (English: `"{current} of {total}"`).
+    MatchCount(usize, usize),
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -221,6 +265,26 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::SaveImageAs => "Save Image As…".into(),
         Label::CopyImage => "Copy Image".into(),
         Label::CopyImageAddress => "Copy Image Address".into(),
+        Label::Key(word) => word.into(),
+        Label::Clear => "Clear".into(),
+        Label::CloseTab => "Close tab".into(),
+        Label::Working => "Working".into(),
+        Label::NeedsAttention => "Needs attention".into(),
+        Label::Unread => "Unread".into(),
+        Label::Failed => "Failed".into(),
+        Label::Loading => "Loading".into(),
+        Label::Search(Some(name)) if !name.is_empty() => format!("Search {name}"),
+        Label::Search(_) => "Search".into(),
+        Label::ZoomIn => "Zoom in".into(),
+        Label::ZoomOut => "Zoom out".into(),
+        Label::ZoomToFit => "Zoom to fit".into(),
+        Label::ContextMenu => "Context menu".into(),
+        Label::MoveUp => "Move up".into(),
+        Label::MoveDown => "Move down".into(),
+        Label::PreviousMatch => "Previous match".into(),
+        Label::NextMatch => "Next match".into(),
+        Label::NoMatches => "No matches".into(),
+        Label::MatchCount(current, total) => format!("{current} of {total}"),
     }
 }
 

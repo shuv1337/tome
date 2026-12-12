@@ -292,6 +292,12 @@ impl ModelState {
         Some(view)
     }
 
+    /// Starts a re-render of the active camera view without resetting camera state or the picture.
+    pub fn begin_render(&mut self) {
+        self.error = None;
+        self.set_stage(Some(Stage::Loading));
+    }
+
     /// Whether the camera buttons are sensitive: once the first picture is there.
     pub fn can_step(&self) -> bool {
         self.has_image && self.failed.is_none()
@@ -311,6 +317,14 @@ impl ModelState {
 
     pub fn file(&self) -> &ModelFile {
         &self.file
+    }
+
+    pub fn set_position(&mut self, position: Option<Position>) -> bool {
+        if self.file.position == position {
+            return false;
+        }
+        self.file.position = position;
+        true
     }
 
     pub fn labels(&self) -> &ModelLabels {

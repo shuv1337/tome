@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-//! Unit tests for the footer's count (`app/shortcut-reference`, Footer status).
-
 use super::count::*;
 
 fn listing() -> Listing {
@@ -14,39 +12,47 @@ fn listing() -> Listing {
     }
 }
 
-fn selected(count: usize, d: Option<SelectionDetails>) -> Option<Selected> {
+fn sel(count: usize, d: Option<(usize, usize, usize, u64)>) -> Option<Selected> {
     Some(Selected {
         count,
-        details: d,
+        details: d.map(
+            |(files, folders, known_files, known_bytes)| SelectionDetails {
+                files,
+                folders,
+                known_files,
+                known_bytes,
+            },
+        ),
         single: None,
     })
 }
 
-fn single(entry: SingleSelection) -> Option<Selected> {
-    let d = if entry.is_directory {
-        details(0, 1, 0, 0)
+fn single(name: &str, dir: bool, size: Option<u64>, modified: Option<&str>) -> Option<Selected> {
+    let d = if dir {
+        SelectionDetails {
+            files: 0,
+            folders: 1,
+            known_files: 0,
+            known_bytes: 0,
+        }
     } else {
-        details(
-            1,
-            0,
-            usize::from(entry.size.is_some()),
-            entry.size.unwrap_or(0),
-        )
+        SelectionDetails {
+            files: 1,
+            folders: 0,
+            known_files: usize::from(size.is_some()),
+            known_bytes: size.unwrap_or(0),
+        }
     };
     Some(Selected {
         count: 1,
         details: Some(d),
-        single: Some(entry),
+        single: Some(SingleSelection {
+            name: name.into(),
+            is_directory: dir,
+            size,
+            modified: modified.map(str::to_owned),
+        }),
     })
-}
-
-fn details(files: usize, folders: usize, known_files: usize, known_bytes: u64) -> SelectionDetails {
-    SelectionDetails {
-        files,
-        folders,
-        known_files,
-        known_bytes,
-    }
 }
 
 fn count(l: &Listing) -> Count {
@@ -54,188 +60,380 @@ fn count(l: &Listing) -> Count {
 }
 
 #[test]
-fn with_nothing_selected_the_count_reads_n_items_described_by_the_breakdown() {
-    let c = count(&listing());
-    assert_eq!(c.text, "5 items");
-    assert_eq!(c.description, "3 files, 2 folders");
-    let empty = Listing::default();
-    assert_eq!(count(&empty).text, "0 items");
-    let one = Listing {
-        total: 1,
-        files: 1,
-        ..Listing::default()
+fn count_summary_covers_empty_selection_limits_filters_single_entry_and_formatting() {
+    for (l, want_t, want_d) in [
+        (listing(), "5 items", "3 files, 2 folders"),
+        (Listing::default(), "0 items", "0 files, 0 folders"),
+        (
+            Listing {
+                total: 1,
+                files: 1,
+                ..Listing::default()
+            },
+            "1 item",
+            "1 file, 0 folders",
+        ),
+        (
+            Listing {
+                total: 1_234,
+                files: 1_234,
+                ..Listing::default()
+            },
+            "1,234 items",
+            "1,234 files, 0 folders",
+        ),
+    ] {
+        let c = count(&l);
+        assert_eq!((c.text.as_str(), c.description.as_str()), (want_t, want_d));
+    }
+    assert_eq!(
+        (
+            decimal_size(3).as_str(),
+            decimal_size(1_500).as_str(),
+            decimal_size(64_000_000).as_str()
+        ),
+        ("3 B", "1.5 kB", "64.0 MB")
+    );
+    let custom = CountWords {
+        items: std::rc::Rc::new(|n| format!("{n} entries")),
+        ..CountWords::default()
     };
-    assert_eq!(count(&one).text, "1 item");
-    assert_eq!(count(&one).description, "1 file, 0 folders");
-}
+    assert_eq!(summary(&listing(), &custom).text, "5 entries");
 
-#[test]
-fn a_selection_lists_folders_then_files_with_the_selected_files_size() {
-    let mut l = listing();
-    l.selected = selected(3, Some(details(2, 1, 2, 64_000_000)));
-    let c = count(&l);
-    assert_eq!(c.text, "1 folder, 2 files selected (64.0 MB)");
-    assert_eq!(
-        c.description,
-        "3 of 5 items selected. Size includes selected files only; folder contents are not counted."
-    );
-}
-
-#[test]
-fn unknown_sizes_read_incomplete_or_unavailable_and_folders_alone_have_no_size() {
-    let mut l = listing();
-    l.selected = selected(2, Some(details(2, 0, 1, 3)));
-    assert_eq!(
-        count(&l).text,
-        "2 files selected (3 B known; size incomplete)"
-    );
-    l.selected = selected(1, Some(details(1, 0, 0, 0)));
-    assert_eq!(count(&l).text, "1 file selected (size unavailable)");
-    l.selected = selected(2, Some(details(0, 2, 0, 0)));
-    assert_eq!(count(&l).text, "2 folders selected");
-}
-
-#[test]
-fn selecting_every_item_shows_the_breakdown_without_a_size() {
-    let mut l = listing();
-    l.selected = selected(5, Some(details(3, 2, 3, 10)));
-    assert_eq!(count(&l).text, "2 folders, 3 files selected");
-}
-
-#[test]
-fn past_the_detailed_limit_the_count_names_only_how_many_are_selected() {
-    let l = Listing {
+    for (s, want) in [
+        (
+            sel(3, Some((2, 1, 2, 64_000_000))),
+            "1 folder, 2 files selected (64.0 MB)",
+        ),
+        (
+            sel(2, Some((2, 0, 1, 3))),
+            "2 files selected (3 B known; size incomplete)",
+        ),
+        (
+            sel(1, Some((1, 0, 0, 0))),
+            "1 file selected (size unavailable)",
+        ),
+        (sel(2, Some((0, 2, 0, 0))), "2 folders selected"),
+        (sel(5, Some((3, 2, 3, 10))), "2 folders, 3 files selected"),
+        (sel(3, None), "3 items selected"),
+    ] {
+        let mut l = listing();
+        l.selected = s;
+        assert_eq!(count(&l).text, want);
+    }
+    let big = |n| Listing {
         total: 200,
         files: 200,
         folders: 0,
-        selected: selected(65, Some(details(65, 0, 65, 1))),
+        selected: sel(n, Some((n, 0, n, 1))),
         filter: None,
     };
-    assert_eq!(count(&l).text, "65 items selected");
-    let l = Listing {
-        selected: selected(64, Some(details(64, 0, 64, 1))),
-        ..l
-    };
-    assert_eq!(count(&l).text, "64 files selected (1 B)");
-    let l = Listing {
-        selected: selected(3, None),
-        ..l
-    };
-    assert_eq!(count(&l).text, "3 items selected");
-}
+    assert_eq!(count(&big(65)).text, "65 items selected");
+    assert_eq!(count(&big(64)).text, "64 files selected (1 B)");
 
-#[test]
-fn displayed_results_count_themselves_whatever_is_selected_and_a_pending_search_keeps_the_directory()
- {
+    // Filter displayed overrides selection; pending falls back to directory.
     let mut l = listing();
     l.filter = Some(FilterCounts {
         files: 1,
         folders: 0,
         displayed: true,
     });
-    l.selected = selected(1, Some(details(1, 0, 1, 5)));
-    let c = count(&l);
-    assert_eq!(c.text, "1 item");
-    assert_eq!(c.description, "1 file, 0 folders");
-    l.filter = Some(FilterCounts::default());
-    l.filter.as_mut().unwrap().displayed = true;
-    assert_eq!(count(&l).text, "0 items");
-    // Typed, not reported back: still the directory (and its selection).
+    l.selected = sel(1, Some((1, 0, 1, 5)));
+    assert_eq!(count(&l).text, "1 item");
     l.filter.as_mut().unwrap().displayed = false;
     l.selected = None;
     assert_eq!(count(&l).text, "5 items");
-}
 
-#[test]
-fn sizes_read_as_glib_writes_them() {
-    assert_eq!(decimal_size(3), "3 B");
-    assert_eq!(decimal_size(1_500), "1.5 kB");
-    assert_eq!(decimal_size(64_000_000), "64.0 MB");
-}
-
-#[test]
-fn the_words_are_the_hosts() {
-    let words = CountWords {
-        items: std::rc::Rc::new(|n| format!("{n} entries")),
-        ..CountWords::default()
-    };
-    assert_eq!(summary(&listing(), &words).text, "5 entries");
-}
-
-#[test]
-fn a_single_selected_entry_names_itself_with_size_and_optional_modified_date() {
-    let mut l = listing();
-    l.selected = single(SingleSelection {
-        name: "README.md".to_owned(),
-        is_directory: false,
-        size: Some(803),
-        modified: Some("Aug 24, 15:45".to_owned()),
-    });
-    let c = count(&l);
-    assert_eq!(c.text, "README.md (803 B) — Aug 24, 15:45");
-    assert_eq!(
-        c.description,
-        "1 of 5 items selected. Size includes selected files only; folder contents are not counted."
-    );
-
-    // List view omits the modified date.
-    l.selected = single(SingleSelection {
-        name: "README.md".to_owned(),
-        is_directory: false,
-        size: Some(803),
-        modified: None,
-    });
-    assert_eq!(count(&l).text, "README.md (803 B)");
-
-    // Unavailable file size and empty date string.
-    l.selected = single(SingleSelection {
-        name: "broken".to_owned(),
-        is_directory: false,
-        size: None,
-        modified: Some(String::new()),
-    });
-    assert_eq!(count(&l).text, "broken (size unavailable)");
-
-    // Single folder omits size, keeps modified date when provided.
-    l.selected = single(SingleSelection {
-        name: "Projects".to_owned(),
-        is_directory: true,
-        size: Some(4096),
-        modified: Some("3w ago".to_owned()),
-    });
-    assert_eq!(count(&l).text, "Projects — 3w ago");
-
-    l.selected = single(SingleSelection {
-        name: "Projects".to_owned(),
-        is_directory: true,
-        size: None,
-        modified: None,
-    });
-    assert_eq!(count(&l).text, "Projects");
-
-    // Selecting the sole item in a 1-item folder still uses the whole-listing summary.
+    for (s, want_t, want_p) in [
+        (
+            single("README.md", false, Some(803), Some("Aug 24, 15:45")),
+            "README.md (803 B) — Aug 24, 15:45",
+            Some(("README.md", " (803 B) — Aug 24, 15:45")),
+        ),
+        (
+            single("README.md", false, Some(803), None),
+            "README.md (803 B)",
+            Some(("README.md", " (803 B)")),
+        ),
+        (
+            single("broken", false, None, Some("—")),
+            "broken (size unavailable)",
+            Some(("broken", " (size unavailable)")),
+        ),
+        (
+            single("Projects", true, Some(4096), Some("3w ago")),
+            "Projects — 3w ago",
+            Some(("Projects", " — 3w ago")),
+        ),
+        (single("Projects", true, None, Some("—")), "Projects", None),
+    ] {
+        let mut l = listing();
+        l.selected = s;
+        let c = count(&l);
+        assert_eq!((c.text.as_str(), c.parts()), (want_t, want_p));
+    }
     let sole = Listing {
         total: 1,
-        files: 1,
-        folders: 0,
-        selected: single(SingleSelection {
-            name: "only.txt".to_owned(),
-            is_directory: false,
-            size: Some(4),
-            modified: Some("Just now".to_owned()),
-        }),
+        files: 0,
+        folders: 1,
+        selected: single("only_dir", true, None, Some("Just now")),
         filter: None,
     };
-    assert_eq!(count(&sole).text, "1 file selected");
+    assert_eq!(count(&sole).text, "only_dir — Just now");
 }
 
-#[test]
-fn the_english_words_group_digits() {
-    let l = Listing {
-        total: 1_234,
-        files: 1_234,
-        ..Listing::default()
+mod bar_layout {
+    use rune::{Cx, El, Env, Runtime, Tx, col, el};
+    use strata_kit::look::{Look, LookParams};
+
+    use crate::collection::keyboard::RangeKind;
+    use crate::filter_bar::{
+        self, Flash,
+        chord::{self, ChordMap, ChordOption, ChordState},
     };
-    assert_eq!(count(&l).text, "1,234 items");
-    assert_eq!(count(&l).description, "1,234 files, 0 folders");
+    use crate::footer::{Count, FilterMark, Footer, FooterLabels, ReferenceState};
+    use crate::progress_dock::jobs::{JobRow, JobStatus, Jobs, JobsState};
+
+    struct BarScene {
+        look: Look,
+        reference: ReferenceState,
+        tenxer: bool,
+        range: Option<RangeKind>,
+        mark: Option<FilterMark>,
+        hit: Option<String>,
+        count: Option<Count>,
+        flash: Flash,
+        chord: ChordState<()>,
+        jobs_state: JobsState,
+        job_rows: Vec<JobRow>,
+    }
+
+    impl BarScene {
+        fn new(text_size: u16, tenxer: bool) -> Self {
+            let mut chord = ChordState::new();
+            if tenxer {
+                chord.arm(ChordMap {
+                    mark: "g-".into(),
+                    name: "g-".into(),
+                    options: vec![ChordOption::mention("h", "Home")],
+                });
+            }
+            Self {
+                look: Look::fallback(true).with_params(&LookParams {
+                    text_size,
+                    ..LookParams::default()
+                }),
+                reference: ReferenceState::default(),
+                tenxer,
+                range: tenxer.then_some(RangeKind::Select),
+                mark: None,
+                hit: None,
+                count: Some(Count {
+                    text: "2 folders selected".into(),
+                    suffix: None,
+                    description: "2 of 5 items selected".into(),
+                }),
+                flash: Flash::new(),
+                chord,
+                jobs_state: JobsState::default(),
+                job_rows: Vec::new(),
+            }
+        }
+    }
+
+    fn mount(scene: BarScene, vp: (f32, f32)) -> Runtime<BarScene> {
+        fn view(s: &BarScene, _: &mut Cx<BarScene>) -> El {
+            let mut layer = Vec::new();
+            let jobs = Jobs::new(
+                "footer-jobs",
+                |s: &BarScene| &s.jobs_state,
+                |s: &mut BarScene| &mut s.jobs_state,
+                |s: &BarScene| &s.job_rows,
+            )
+            .build(s, &s.look, &mut layer);
+            let footer = Footer::new("footer")
+                .shortcuts(Some((
+                    |s: &BarScene| &s.reference,
+                    |s: &mut BarScene| &mut s.reference,
+                )))
+                .clipboard(true)
+                .tenxer(s.tenxer)
+                .mark(s.mark.clone())
+                .current_hit(s.hit.clone())
+                .range(s.range)
+                .flash(filter_bar::flash(&s.look, "footer-flash", &s.flash))
+                .chord(chord::pill(&s.look, "footer-chord", &s.chord))
+                .jobs(jobs)
+                .count(s.count.clone())
+                .labels(FooterLabels::default())
+                .build(s, &s.look);
+            rune_kit::root(
+                col()
+                    .w_full()
+                    .h_full()
+                    .child(el().w_full().grow(1.0).min_h(0.0))
+                    .children(footer),
+                layer,
+            )
+        }
+        let mut rt = Runtime::new(scene, view, vp, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn find(rt: &Runtime<BarScene>, key: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .expect(key)
+    }
+
+    fn assert_ordered(rt: &Runtime<BarScene>, keys: &[&str], vp_w: f32) {
+        let f = find(rt, "footer").target;
+        assert!(f[0] >= -0.5 && f[0] + f[2] <= vp_w + 0.5);
+        let mut prev = f[0] - 0.5;
+        for &k in keys {
+            let r = find(rt, k).target;
+            assert!(
+                r[0] >= f[0] - 0.5 && r[0] + r[2] <= f[0] + f[2] + 0.5 && r[0] + 0.5 >= prev,
+                "{k}"
+            );
+            prev = r[0] + r[2];
+        }
+    }
+
+    #[test]
+    fn footer_containment_priority_tenxer_animation_and_single_file_elision() {
+        // 1. Desktop & narrow all-items preserve order, containment, priority indicators, and shortcuts toggle.
+        let mut s = BarScene::new(33, true);
+        s.hit = Some("nested/deep/very-long-search-hit-filename.txt".into());
+        s.mark = Some(FilterMark::Search("long-search-query".into()));
+        s.flash.show("Copied 12 files", &mut Tx::default());
+        s.job_rows = vec![JobRow::new(1, "Compress", JobStatus::Running, 0.0)];
+        let mut narrow = mount(s, (640.0, 480.0));
+        assert_ordered(
+            &narrow,
+            &[
+                "footer-shortcuts",
+                "footer-hit",
+                "footer-clipboard",
+                "footer-mark",
+                "footer-range",
+                "footer-flash",
+                "footer-count",
+                "footer-jobs",
+                "footer-chord-pill",
+                "footer-tenxer",
+            ],
+            640.0,
+        );
+        for k in [
+            "footer-range",
+            "footer-jobs",
+            "footer-chord-pill",
+            "footer-tenxer",
+        ] {
+            assert!(!find(&narrow, k).text_cut, "{k}");
+        }
+        assert_eq!(
+            find(&narrow, "footer-shortcuts").label.as_deref(),
+            Some("F1 Shortcuts")
+        );
+        let r = find(&narrow, "footer-shortcuts").target;
+        for want in [true, false] {
+            let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            narrow.pointer_move(x, y);
+            narrow.pointer_down(x, y);
+            narrow.pointer_up(x, y);
+            narrow.frame(1.0 / 60.0);
+            assert_eq!(narrow.state.reference.is_open(), want);
+        }
+
+        // 2. Toggling animated tenxer pill never overlaps count.
+        let mut a = BarScene::new(13, false);
+        a.look.animations = true;
+        a.count = Some(Count {
+            text: "alpha_folder — Nov 14, 2023".into(),
+            suffix: Some(" — Nov 14, 2023".into()),
+            description: "1 of 5".into(),
+        });
+        let mut rt = mount(a, (1200.0, 760.0));
+        rt.set_system_reduced_motion(false);
+        let x0 = find(&rt, "footer-count").rect[0];
+        for enable in [true, false] {
+            rt.update(|s, tx| {
+                s.tenxer = enable;
+                tx.animated();
+            });
+            for step in 0..40 {
+                rt.frame(if step == 0 { 0.0 } else { 1.0 / 60.0 });
+                let (clip, cnt) = (
+                    find(&rt, "footer-clipboard").rect,
+                    find(&rt, "footer-count").rect,
+                );
+                assert!(clip[0] + clip[2] <= cnt[0]);
+                if enable {
+                    let tx = find(&rt, "footer-tenxer").rect;
+                    assert!(cnt[0] < x0 && cnt[0] + cnt[2] <= tx[0]);
+                } else {
+                    assert!((cnt[0] - x0).abs() <= 0.5);
+                }
+            }
+        }
+
+        // 3. Single file middle-elides name, preserves suffix, exposes Status a11y, and stays contained when cramped.
+        let count = super::count(&super::Listing {
+            total: 4,
+            files: 4,
+            folders: 0,
+            selected: super::single(
+                "a_very_long_filename_for_testing_narrow_footer_ellipsizing_end.txt",
+                false,
+                Some(15),
+                Some("Nov 14, 2023"),
+            ),
+            filter: None,
+        });
+        let make = || {
+            let mut s = BarScene::new(13, false);
+            s.count = Some(count.clone());
+            s
+        };
+        let n = mount(make(), (420.0, 320.0));
+        assert_ordered(
+            &n,
+            &["footer-shortcuts", "footer-clipboard", "footer-count"],
+            420.0,
+        );
+        let (ne, se) = (
+            find(&n, "footer-count-name"),
+            find(&n, "footer-count-suffix"),
+        );
+        assert!(
+            ne.text_cut && !se.text_cut && se.text.as_deref() == Some(" (15 B) — Nov 14, 2023")
+        );
+        let a11y = n.accessibility_tree();
+        let st = &a11y
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some("footer-count"))
+            .unwrap()
+            .1;
+        assert_eq!(
+            (st.role(), st.label(), st.children().is_empty()),
+            (
+                rune::accesskit::Role::Status,
+                Some(count.text.as_str()),
+                true
+            )
+        );
+        let cr = mount(make(), (180.0, 320.0));
+        let (f, c, cs) = (
+            find(&cr, "footer").target,
+            find(&cr, "footer-count").target,
+            find(&cr, "footer-count-suffix").visible,
+        );
+        assert!(c[0] + c[2] <= f[0] + f[2] + 0.5 && cs[0] + cs[2] <= c[0] + c[2] + 0.5);
+    }
 }

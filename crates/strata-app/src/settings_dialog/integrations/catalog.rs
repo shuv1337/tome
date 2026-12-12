@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: MIT
 
+use crate::settings_dialog::fonts;
 use std::rc::Rc;
 
 use rune::{Color, Cursor, El, col, el, icon, row, text};
 use strata_core::i18n::{integer, tr};
 use strata_desktop::services::integration_catalog::{Category, RequirementResult, Status};
-use strata_kit::{icons::IconName, look::Look};
+use strata_kit::{icons::IconName, look::Look, typography};
 
 use super::{
-    CatalogRow, IntegrationsState, copy_command, install_entry, run_command, select_category,
-    toggle_requirements,
+    CatalogRow, IntegrationsState, copy_command, install_entry, install_key, run_command,
+    select_category, toggle_requirements,
     view::{IconLabelButton, counted_heading, icon_label_button, logo_tile, note_text},
 };
 use crate::{
     App, buttons,
     settings_dialog::{
-        controls::{card_surface, panel_border},
+        controls::{card_surface, category_chip_colors, category_chip_states, panel_border},
         install_command::{CommandBoxSpec, command_box},
         responsive::ResponsiveLayout,
     },
@@ -23,7 +24,17 @@ use crate::{
 
 const MAX_COLUMNS: usize = 3;
 const MIN_COLUMN_WIDTH: f32 = 320.0;
+const NARROW_CARD_WIDTH: f32 = 360.0;
 const GRID_GAP: f32 = 12.0;
+/// GTK's flow box pads each card by this much on every side.
+const GRID_CHILD_PAD: f32 = 3.0;
+const DESCRIPTION_MAX_LINES: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct CardLayout {
+    compact: bool,
+    stacked: bool,
+}
 
 pub(super) fn section(app: &App, state: &IntegrationsState, layout: ResponsiveLayout) -> Vec<El> {
     let look = &app.look;
@@ -38,24 +49,20 @@ pub(super) fn section(app: &App, state: &IntegrationsState, layout: ResponsiveLa
         .collect();
     if !shown.is_empty() {
         let cols = grid_columns(layout, shown.len());
+        let card = CardLayout {
+            compact: layout.compact_content,
+            stacked: card_stacks_action(layout, cols),
+        };
         let cards: Vec<El> = shown
             .into_iter()
-            .map(|row| catalog_card(look, state, row, layout))
+            .map(|row| catalog_card(look, state, row, card))
             .collect();
-        items.push(
-            el().key("integrations-catalog-grid")
-                .w_full()
-                .min_w(0.0)
-                .equal_columns(cols)
-                .gaps(GRID_GAP, GRID_GAP)
-                .items_start()
-                .children(cards),
-        );
+        items.push(catalog_grid(cols, cards));
     } else if state.loaded {
         items.push(
             text(tr("No integrations are bundled with this build."))
                 .key("integrations-empty")
-                .font(look.kit.ty.small)
+                .font(fonts::description(look))
                 .color(look.kit.c.text_muted)
                 .px(4.0)
                 .wrap(),
@@ -64,16 +71,24 @@ pub(super) fn section(app: &App, state: &IntegrationsState, layout: ResponsiveLa
     items
 }
 
-fn grid_columns(layout: ResponsiveLayout, shown: usize) -> usize {
+pub(super) fn grid_columns(layout: ResponsiveLayout, shown: usize) -> usize {
     let content_w = layout.content_width();
+    let min_col = MIN_COLUMN_WIDTH * layout.scale.max(1.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "positive column count clamped to 1..=3"
     )]
-    let fit = (((content_w + GRID_GAP) / (MIN_COLUMN_WIDTH + GRID_GAP)).floor() as usize)
-        .clamp(1, MAX_COLUMNS);
+    let fit =
+        (((content_w + GRID_GAP) / (min_col + GRID_GAP)).floor() as usize).clamp(1, MAX_COLUMNS);
     fit.min(shown.max(1))
+}
+
+pub(super) fn card_stacks_action(layout: ResponsiveLayout, cols: usize) -> bool {
+    let cols = f32::from(u16::try_from(cols.max(1)).unwrap_or(u16::MAX));
+    let gaps = GRID_GAP * (cols - 1.0);
+    let card_w = ((layout.content_width() - gaps) / cols).max(0.0);
+    card_w < NARROW_CARD_WIDTH * layout.scale.max(1.0)
 }
 
 fn category_filters(look: &Look, state: &IntegrationsState) -> Option<El> {
@@ -107,6 +122,30 @@ fn category_filters(look: &Look, state: &IntegrationsState) -> Option<El> {
     )
 }
 
+/// The cards in equal columns, each padded as GTK's flow box padded its children.
+fn catalog_grid(cols: usize, cards: Vec<El>) -> El {
+    let gap = GRID_GAP + 2.0 * GRID_CHILD_PAD;
+    el().key("integrations-catalog-grid")
+        .w_full()
+        .min_w(0.0)
+        .equal_columns(cols)
+        .padding(GRID_CHILD_PAD)
+        .gaps(gap, gap)
+        .items_start()
+        .children(cards)
+}
+
+/// Whether an integration's requirements are all met, beside the toggle's title.
+fn requirements_glyph(look: &Look, met: bool) -> El {
+    let c = &look.kit.c;
+    let (glyph, tint) = if met {
+        (IconName::Success, c.icon_accent)
+    } else {
+        (IconName::CircleX, c.danger.icon)
+    };
+    fonts::glyph(look, glyph, 14.0).color(tint)
+}
+
 fn filter_chip(look: &Look, category: Option<Category>, count: usize, active: bool) -> El {
     let kit = &look.kit;
     let c = &kit.c;
@@ -114,16 +153,7 @@ fn filter_chip(look: &Look, category: Option<Category>, count: usize, active: bo
     let count_text = integer(count as u64);
     let accessible =
         rust_i18n::t!("%{label}: %{value}", label = label, value = count_text).into_owned();
-    let (fill, border, ink, hover) = if active {
-        (
-            kit.alpha(c.bg_accent, 0.18),
-            c.border_active,
-            c.text_accent,
-            kit.alpha(c.bg_accent, 0.24),
-        )
-    } else {
-        (Color::TRANSPARENT, panel_border(look), c.text_base, c.hover)
-    };
+    let (fill, border, ink) = category_chip_colors(look, active);
     let chip = row()
         .role("button")
         .label(accessible)
@@ -135,16 +165,21 @@ fn filter_chip(look: &Look, category: Option<Category>, count: usize, active: bo
         .items_center()
         .radius(look.round(8.0))
         .fill(fill)
-        .border(1.0, border)
-        .hover(hover)
-        .press(c.pressed)
+        .border(1.0, border);
+    let chip = category_chip_states(look, chip, active)
         .focusable(true)
         .focus_ring(2.0, 1.0, kit.alpha(c.border_focus, 0.50))
         .cursor(Cursor::Pointer)
-        .child(text(label).font(kit.ty.ui).color(ink).a11y_hidden())
+        .child(
+            text(label)
+                .font(kit.ty.ui)
+                .color(ink)
+                .group_color(c.text_base)
+                .a11y_hidden(),
+        )
         .child(
             text(count_text)
-                .font(kit.ty.small)
+                .font(fonts::description(look))
                 .color(c.text_muted)
                 .a11y_hidden(),
         )
@@ -162,25 +197,37 @@ fn catalog_card(
     look: &Look,
     state: &IntegrationsState,
     row_data: &CatalogRow,
-    layout: ResponsiveLayout,
+    card: CardLayout,
 ) -> El {
     let entry = &row_data.entry;
     let kit = &look.kit;
     let c = &kit.c;
-    let compact = layout.compact_content;
+    let compact = card.compact;
     let pad = if compact { 10.0 } else { 18.0 };
     let name = tr(&entry.name);
+    let description_min_h =
+        typography::line_of(fonts::description(look)) * f32::from(DESCRIPTION_MAX_LINES);
+    let description = note_text(look, tr(&entry.description), false)
+        .key(format!("integration-{}-description", entry.id))
+        .wrap_anywhere()
+        .max_lines(usize::from(DESCRIPTION_MAX_LINES));
     let mut copy = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(6.0)
         .child(
             text(name.clone())
-                .font(kit.ty.ui_medium)
+                .font(fonts::title(look))
                 .color(c.text_base)
                 .wrap(),
         )
-        .child(note_text(look, tr(&entry.description), false));
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .min_h(description_min_h)
+                .child(description),
+        );
     if row_data.status == Status::NotInstalled
         && let Some(message) = state.row_messages.get(&entry.id)
     {
@@ -191,7 +238,7 @@ fn catalog_card(
     }
     let trailing = card_trailing(look, state, row_data, &name);
     let logo = logo_tile(look, row_data.logo.as_ref(), entry.category);
-    let body = catalog_card_body(look, (logo, copy, trailing), (pad, layout.narrow_controls));
+    let body = catalog_card_body(look, (logo, copy, trailing), (pad, card.stacked));
     col()
         .key(format!("integration-{}-card", entry.id))
         .w_full()
@@ -199,6 +246,7 @@ fn catalog_card(
         .radius(look.round(10.0))
         .fill(card_surface(look))
         .border(1.0, panel_border(look))
+        .border_layout()
         .child(body)
         .child(requirements_section(
             look,
@@ -248,29 +296,30 @@ fn card_trailing(look: &Look, state: &IntegrationsState, row_data: &CatalogRow, 
         return icon_label_button(
             look,
             IconLabelButton {
-                key: format!("integration-{}-install", entry.id),
+                key: install_key(&entry.id),
                 icon: IconName::Downloads,
                 label: tr("Install"),
                 accessible: rust_i18n::t!("Install %{name}", name = name).into_owned(),
                 disabled: state.busy.contains_key(&entry.id),
-                on_press: Rc::new(move |app, _| install_entry(app, entry_clone.clone())),
+                on_press: Rc::new(move |app, tx| install_entry(app, entry_clone.clone(), tx)),
             },
         );
     }
     let c = &look.kit.c;
+    let action_min_h = 28.0_f32.max(typography::line_of(look.kit.ty.ui) + 8.0);
     row()
         .key(format!("integration-{}-installed", entry.id))
+        .min_h(action_min_h)
         .gap(6.0)
         .items_center()
-        .pt(4.0)
         .child(
-            icon(look.icon(IconName::Check), 14.0)
+            icon(look.icon(IconName::Check), fonts::icon_size(look, 14.0))
                 .color(c.icon_accent)
                 .a11y_hidden(),
         )
         .child(
             text(tr("Installed"))
-                .font(look.kit.ty.small)
+                .font(fonts::caption(look))
                 .color(c.text_accent),
         )
 }
@@ -295,6 +344,8 @@ fn requirements_section(
     section
 }
 
+const TOGGLE_CONTENT_MIN: f32 = 24.0;
+
 fn requirements_toggle(
     look: &Look,
     (id, name): (&str, &str),
@@ -304,51 +355,51 @@ fn requirements_toggle(
     let kit = &look.kit;
     let c = &kit.c;
     let met = results.map(|items| items.iter().all(|item| item.satisfied));
-    let title = tr(if expanded {
-        "Hide requirements"
+    let (title, accessible) = if expanded {
+        (
+            tr("Hide requirements"),
+            rust_i18n::t!("Hide requirements for %{name}", name = name),
+        )
     } else {
-        "Requirements"
-    });
+        (
+            tr("Requirements"),
+            rust_i18n::t!("Requirements for %{name}", name = name),
+        )
+    };
     let chevron = if expanded {
         IconName::ChevronUp
     } else {
         IconName::ChevronDown
     };
+    let pad_y = if compact { 10.0 } else { 12.0 };
     let mut heading = row()
         .w_full()
         .min_w(0.0)
+        // GTK's button keeps a 24 px content box; the top rule is laid out with it.
+        .min_h(TOGGLE_CONTENT_MIN + 2.0 * pad_y + 1.0)
         .px(if compact { 10.0 } else { 18.0 })
-        .py(if compact { 10.0 } else { 12.0 })
+        .py(pad_y)
         .gap(6.0)
         .items_center()
         .child(
             text(title)
-                .font(kit.ty.small)
+                .font(fonts::description(look))
                 .color(c.text_muted)
                 .a11y_hidden(),
         );
-    if let Some(met) = met {
-        let (glyph, tint) = if met {
-            (IconName::Success, c.icon_accent)
-        } else {
-            (IconName::CircleX, c.danger.icon)
-        };
-        heading = heading.child(icon(look.icon(glyph), 14.0).color(tint).a11y_hidden());
-    }
-    heading = heading.child(el().grow(1.0)).child(
-        icon(look.icon(chevron), 14.0)
-            .color(kit.alpha(strata_kit::slots::chrome::action_icon(look), 0.65))
-            .a11y_hidden(),
-    );
+    heading = heading.children(met.map(|met| requirements_glyph(look, met)));
+    let chevron = fonts::glyph(look, chevron, 14.0)
+        .color(kit.alpha(strata_kit::slots::chrome::action_icon(look), 0.65));
+    heading = heading.child(el().grow(1.0)).child(chevron);
     let toggle_id = id.to_owned();
     let mut btn = heading
         .role("button")
-        .label(rust_i18n::t!("Requirements for %{name}", name = name).into_owned())
+        .label(accessible.into_owned())
         .expanded(expanded)
         .border_sides([1.0, 0.0, 0.0, 0.0], panel_border(look))
+        .border_layout()
         .fill(Color::TRANSPARENT)
-        .hover(kit.alpha(c.bg_accent, 0.08))
-        .press(kit.alpha(c.bg_accent, 0.14))
+        .hover_fill(kit.alpha(c.bg_accent, 0.08))
         .focusable(true)
         .focus_ring(2.0, -2.0, kit.alpha(c.border_focus, 0.50))
         .cursor(Cursor::Pointer)
@@ -378,9 +429,17 @@ fn requirements_details(
         .gap(6.0)
         .items_center()
         .flex_wrap()
-        .child(text(tr("Requires:")).font(kit.ty.small).color(c.text_muted));
+        .child(
+            text(tr("Requires:"))
+                .font(fonts::description(look))
+                .color(c.text_muted),
+        );
     let Some(results) = results else {
-        chips = chips.child(text(tr("Checking…")).font(kit.ty.small).color(c.text_muted));
+        chips = chips.child(
+            text(tr("Checking…"))
+                .font(fonts::description(look))
+                .color(c.text_muted),
+        );
         return col()
             .key(format!("integration-{id}-requirements-details"))
             .w_full()
@@ -427,11 +486,15 @@ fn requirement_chip(look: &Look, id: &str, idx: usize, result: &RequirementResul
         .key(format!("integration-{id}-req-{idx}"))
         .gap(4.0)
         .items_center()
-        .child(icon(look.icon(glyph), 14.0).color(icon_color).a11y_hidden())
+        .child(
+            icon(look.icon(glyph), fonts::icon_size(look, 14.0))
+                .color(icon_color)
+                .a11y_hidden(),
+        )
         .child(
             text(name.to_owned())
                 .label(accessible)
-                .font(kit.ty.small)
+                .font(fonts::description(look))
                 .color(text_color),
         )
 }

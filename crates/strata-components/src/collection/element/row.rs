@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{El, Tx, el, memo, row, text};
+use rune::{Beat, Easing, El, Sequence, Tx, el, memo, row, text};
 use strata_kit::look::Look;
 use strata_kit::slots::collection as tokens;
 
@@ -31,6 +31,8 @@ pub struct RowMarks {
     pub active_path: bool,
     /// The open path's folder in the column before the active one.
     pub active_parent: bool,
+    /// Non-zero generation while this active-parent row plays its 420 ms empty-space-click pulse.
+    pub active_path_pulse: u64,
     /// The row a folder peek is open from.
     pub peek_anchor: bool,
     /// The parts of the name that match what the host looks for, painted over the label in the accent (`NameMatches`).
@@ -49,7 +51,7 @@ pub struct RowState {
     pub provisional: bool,
     /// The cursor's entry.
     pub cursor: bool,
-    /// The cursor's entry, with the cursor outline showing (keyboard mode, active column).
+    /// The cursor's entry, with the cursor outline showing (keyboard mode, active column, focused).
     pub cursor_shown: bool,
     /// A drag hovering the collection would drop on this folder.
     pub drop_target: bool,
@@ -195,6 +197,7 @@ type ReportFn<S> = Rc<dyn Fn(&mut S, RestReport, &mut Tx)>;
 type PartFn<S> = Rc<dyn Fn(&S, &RowCx<'_>) -> Option<El>>;
 type ViewFn<S> = Rc<dyn Fn(&mut S, RestView) -> bool>;
 type ViewActiveFn<S> = Rc<dyn Fn(&S) -> bool>;
+type ViewportFn<S> = Rc<dyn Fn(&mut S, Rect, &mut Tx) -> bool>;
 
 /// Rows that report the pointer resting on them, through Rune's `El::hover_delays`: folder peek.
 pub struct Rest<S> {
@@ -203,6 +206,7 @@ pub struct Rest<S> {
     pub(super) part: Option<(VersionFn<S>, PartFn<S>)>,
     pub(super) view: Option<ViewFn<S>>,
     pub(super) view_active: Option<ViewActiveFn<S>>,
+    pub(super) on_viewport: Option<ViewportFn<S>>,
 }
 
 impl<S> Clone for Rest<S> {
@@ -213,6 +217,7 @@ impl<S> Clone for Rest<S> {
             part: self.part.clone(),
             view: self.view.clone(),
             view_active: self.view_active.clone(),
+            on_viewport: self.on_viewport.clone(),
         }
     }
 }
@@ -229,6 +234,7 @@ impl<S: 'static> Rest<S> {
             part: None,
             view: None,
             view_active: None,
+            on_viewport: None,
         }
     }
 
@@ -257,6 +263,12 @@ impl<S: 'static> Rest<S> {
     ) -> Self {
         self.view = Some(Rc::new(f));
         self.view_active = Some(Rc::new(active));
+        self
+    }
+
+    /// Hears the viewport's laid-out rect in window points; return `true` if state changed.
+    pub fn on_viewport(mut self, f: impl Fn(&mut S, Rect, &mut Tx) -> bool + 'static) -> Self {
+        self.on_viewport = Some(Rc::new(f));
         self
     }
 
@@ -299,6 +311,16 @@ pub struct RestReport {
 
 const OUTLINE: f32 = 1.0;
 
+/// 420 ms parent-folder pulse keyframes over `active_parent_fill` (28 %):
+/// 0 % -> 52 % (overlay opacity 1.0), 35 % (147 ms) -> 38 % (5/12), 100 % (420 ms) -> 28 % (0.0).
+const ACTIVE_PATH_PULSE: &[Beat] = &[
+    Beat::new(0.0).opacity(1.0),
+    Beat::new(0.147)
+        .opacity(5.0 / 12.0)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.42).opacity(0.0).easing(Easing::EASE_OUT),
+];
+
 /// What the view decided once for every row it builds.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Frame {
@@ -307,6 +329,7 @@ pub(super) struct Frame {
     pub config_key: u64,
     pub row_height: f32,
     pub row_gap_y: f32,
+    pub row_trailing_inset: f32,
     pub per_line: usize,
     /// The space left and right of a line of several entries (`Lines::inset`).
     pub inset: f32,
@@ -314,9 +337,12 @@ pub(super) struct Frame {
     /// Drawn in groups under header lines: rows state their own place in the set.
     pub grouped: bool,
     pub hover_live: bool,
+    pub focused: bool,
+    pub context_selection: bool,
     pub cursor_shown: bool,
     pub drop: Option<DropOver>,
     pub renaming: Option<EntryId>,
+    pub rest_reload_held: Option<EntryId>,
 }
 
 /// A key for everything in the look that rows read, as a memo version.
@@ -338,6 +364,7 @@ pub(super) fn look_key(look: &Look) -> u64 {
         tokens::row_radius(look),
         tokens::cut_opacity(look),
         tokens::drag_opacity(look),
+        tokens::hidden_opacity(look),
     ] {
         v.to_bits().hash(&mut h);
     }
@@ -367,6 +394,9 @@ pub(super) fn config_key<S>(cfg: &Config<S>) -> u64 {
     }
     if cfg.row_gap_y > 0.0 {
         cfg.row_gap_y.to_bits().hash(&mut h);
+    }
+    if let Some((lead, pad)) = cfg.row_insets {
+        (lead.to_bits(), pad.to_bits()).hash(&mut h);
     }
     if cfg.rest.is_some() {
         "rest".hash(&mut h);
@@ -463,57 +493,97 @@ fn build_item<S: 'static>(cfg: &Rc<Config<S>>, frame: &Frame, s: &S, index: usiz
     ];
     let place = (frame.per_line > 1 || frame.grouped).then_some((index, frame.len));
     // Only rows that draw them read the rest hook and the slot-token mark fill.
-    let rest = cfg.rest.as_ref().map(|r| r.version(s, &rcx));
-    let mark_fill = mark_fill_key(look, state);
+    let rest = cfg
+        .rest
+        .as_ref()
+        .map(|r| (r.version(s, &rcx), frame.rest_reload_held == Some(id)));
+    let unfocused_open_path = is_unfocused_selected_open_path(frame, state);
+    let mark_fill = mark_fill_key(frame, look, state);
     let version = (
         (
             entry.name,
+            entry.display_name,
             entry.kind,
             entry.icon,
             entry.thumbnail,
             entry.glyph,
             entry.color.map(color_key),
+            entry.hidden,
         ),
         state,
         frame.look_key,
         frame.config_key,
         frame.row_height.to_bits(),
+        frame.row_trailing_inset.to_bits(),
         frame.hover_live,
         versions,
         place,
-        (rest, mark_fill),
+        (rest, mark_fill, unfocused_open_path),
     );
     memo(row_key(id), version, || item(cfg, frame, s, &rcx))
 }
 
-fn row_fill(look: &Look, state: RowState) -> Option<rune::Color> {
-    if state.marks.active_path && state.marks.active_parent {
-        Some(tokens::active_parent_fill(look))
-    } else if state.marks.active_path {
-        Some(tokens::active_path_fill(look))
-    } else if state.selected || state.drop_target {
-        Some(tokens::selected_fill(look))
-    } else if state.marks.peek_anchor {
-        Some(tokens::peek_fill(look))
-    } else {
+/// A row being renamed holds the focus, so its view counts as focused.
+fn is_unfocused_selected_open_path(frame: &Frame, state: RowState) -> bool {
+    state.marks.active_path
+        && !state.marks.active_parent
+        && state.selected
+        && !frame.focused
+        && !state.renaming
+        && !frame.context_selection
+}
+
+/// GTK dimmed the selection of a list or column without the focus; icon grids kept it.
+fn is_unfocused_selection(frame: &Frame, state: RowState) -> bool {
+    state.selected
+        && !state.drop_target
+        && frame.per_line == 1
+        && !frame.focused
+        && !state.renaming
+        && !frame.context_selection
+}
+
+fn row_fill(frame: &Frame, look: &Look, state: RowState) -> Option<rune::Color> {
+    open_path_fill(frame, look, state)
+        .or_else(|| selection_fill(frame, look, state))
+        .or_else(|| state.marks.peek_anchor.then(|| tokens::peek_fill(look)))
+}
+
+fn open_path_fill(frame: &Frame, look: &Look, state: RowState) -> Option<rune::Color> {
+    if !state.marks.active_path {
         None
+    } else if state.marks.active_parent {
+        Some(tokens::active_parent_fill(look))
+    } else if is_unfocused_selected_open_path(frame, state) {
+        Some(tokens::active_path_unfocused_fill(look))
+    } else {
+        Some(tokens::active_path_fill(look))
+    }
+}
+
+fn selection_fill(frame: &Frame, look: &Look, state: RowState) -> Option<rune::Color> {
+    if is_unfocused_selection(frame, state) {
+        Some(tokens::selected_unfocused_fill(look))
+    } else {
+        (state.selected || state.drop_target).then(|| tokens::selected_fill(look))
     }
 }
 
 fn row_hover_enabled(frame: &Frame, state: RowState) -> bool {
-    frame.hover_live && !(state.marks.active_path && !state.marks.active_parent)
+    frame.hover_live
+        && (!(state.marks.active_path && !state.marks.active_parent)
+            || is_unfocused_selected_open_path(frame, state))
 }
 
-fn mark_fill_key(look: &Look, state: RowState) -> Option<[u32; 4]> {
-    if state.marks.active_path && state.marks.active_parent {
-        Some(color_key(tokens::active_parent_fill(look)))
-    } else if state.marks.active_path {
-        Some(color_key(tokens::active_path_fill(look)))
-    } else if state.marks.peek_anchor {
-        Some(color_key(tokens::peek_fill(look)))
-    } else {
-        None
-    }
+fn mark_fill_key(
+    frame: &Frame,
+    look: &Look,
+    state: RowState,
+) -> (Option<[u32; 4]>, Option<[u32; 4]>) {
+    let base = row_fill(frame, look, state).map(color_key);
+    let pulse = (state.marks.active_path_pulse != 0)
+        .then(|| color_key(tokens::active_path_pulse_fill(look)));
+    (base, pulse)
 }
 
 fn item<S: 'static>(cfg: &Rc<Config<S>>, frame: &Frame, s: &S, rcx: &RowCx<'_>) -> El {
@@ -575,14 +645,15 @@ fn item<S: 'static>(cfg: &Rc<Config<S>>, frame: &Frame, s: &S, rcx: &RowCx<'_>) 
         }
         return finish_item(cfg, frame, s, rcx, item);
     }
+    let (lead, pad) = cfg.insets(look);
     let mut inner = row()
         .w_full()
         .h_full()
         .radius(tokens::row_radius(look))
-        .px(look.space.xs)
+        .px(pad)
         .center_y()
         .clip_soft(0.0);
-    if let Some(fill) = row_fill(look, state) {
+    if let Some(fill) = row_fill(frame, look, state) {
         inner = inner.fill(fill);
     }
     if state.selected {
@@ -591,9 +662,14 @@ fn item<S: 'static>(cfg: &Rc<Config<S>>, frame: &Frame, s: &S, rcx: &RowCx<'_>) 
             inner = inner.border(OUTLINE, border);
         }
     }
-    // Keep ancestor open-folder fills steady without stacking a hover overlay on top.
+    // Keep ancestor open-folder fills steady without stacking a hover overlay on top;
+    // unfocused-selected older open-path rows drop their 17% fill under pointer hover.
     if row_hover_enabled(frame, state) {
-        inner = inner.hover(tokens::hover_fill(look));
+        if is_unfocused_selected_open_path(frame, state) {
+            inner = inner.hover_fill(tokens::hover_fill(look));
+        } else {
+            inner = inner.hover(tokens::hover_fill(look));
+        }
     }
     if state.cursor_shown {
         inner = inner.outline(OUTLINE, -OUTLINE, kit.c.border_focus);
@@ -603,6 +679,20 @@ fn item<S: 'static>(cfg: &Rc<Config<S>>, frame: &Frame, s: &S, rcx: &RowCx<'_>) 
     if opacity < 1.0 {
         inner = inner.opacity(opacity);
     }
+    if state.marks.active_path_pulse != 0 {
+        inner = inner.child(
+            el().key(format!(
+                "active-path-pulse-{}",
+                state.marks.active_path_pulse
+            ))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(tokens::row_radius(look))
+            .fill(tokens::active_path_pulse_fill(look))
+            .sequence(Sequence::new(ACTIVE_PATH_PULSE))
+            .a11y_hidden()
+            .inert(),
+        );
+    }
     inner = inner.child(content);
 
     let outer = row()
@@ -611,7 +701,8 @@ fn item<S: 'static>(cfg: &Rc<Config<S>>, frame: &Frame, s: &S, rcx: &RowCx<'_>) 
         .label(entry.name)
         .focus_selected(state.selected)
         .h(frame.row_height)
-        .px(tokens::row_inset(look))
+        .pl(lead)
+        .pr(frame.row_trailing_inset)
         .py(frame.row_gap_y)
         .child(inner);
     finish_item(cfg, frame, s, rcx, outer)
@@ -639,7 +730,7 @@ fn finish_item<S: 'static>(
         outer = outer.description(description);
     }
     if let Some(rest) = &cfg.rest {
-        outer = rest_row(cfg, rest, s, rcx, outer);
+        outer = rest_row(cfg, frame, rest, s, rcx, outer);
     }
     if cfg.read_only {
         return outer;
@@ -659,6 +750,7 @@ fn finish_item<S: 'static>(
 /// Row `outer` with the rest hook's delays and report, and its part.
 fn rest_row<S: 'static>(
     cfg: &Rc<Config<S>>,
+    frame: &Frame,
     rest: &Rest<S>,
     s: &S,
     rcx: &RowCx<'_>,
@@ -667,6 +759,13 @@ fn rest_row<S: 'static>(
     if let Some((enter, leave)) = (rest.delays)(s, rcx) {
         let report_cfg = cfg.clone();
         let id = rcx.entry.id;
+        // Re-arm a reload-deferred rest immediately once its row remounts under the pointer,
+        // without requiring callers to special-case `Duration::ZERO` enter delays.
+        let enter = if frame.rest_reload_held == Some(id) {
+            Duration::ZERO
+        } else {
+            enter
+        };
         outer = outer
             .hover_delays(enter, leave)
             .on_hover_change(move |s: &mut S, inside, tx| {
@@ -715,9 +814,22 @@ pub(super) fn header_body(style: &GroupStyle, h: f32, label: El) -> El {
     el
 }
 
+/// Applies `collection.hidden.opacity` to a content element of a hidden entry.
+pub fn dim_hidden(el: El, rcx: &RowCx<'_>) -> El {
+    if !rcx.entry.hidden {
+        return el;
+    }
+    let opacity = tokens::hidden_opacity(rcx.look);
+    if opacity < 1.0 {
+        el.opacity(opacity)
+    } else {
+        el
+    }
+}
+
 fn default_icon(rcx: &RowCx<'_>) -> El {
     let look = rcx.look;
-    match crate::thumbnails::mark_icon(rcx.state.marks) {
+    let icon = match crate::thumbnails::mark_icon(rcx.state.marks) {
         Some(mark) => rune::icon(look.icon(mark), look.icon_size.md)
             .key(ICON)
             .color(look.kit.c.icon_accent)
@@ -729,22 +841,24 @@ fn default_icon(rcx: &RowCx<'_>) -> El {
             tokens::entry_icon(look),
         )
         .key(ICON),
-    }
+    };
+    dim_hidden(icon, rcx)
 }
 
-/// The entry's name, cut short with an ellipsis.
+/// The entry's name, middle-ellipsized so the extension stays visible.
 fn default_label(rcx: &RowCx<'_>) -> El {
     let kit = &rcx.look.kit;
     let spans = rcx.state.marks.name_matches.spans(rcx.look);
-    text(rcx.entry.name.to_owned())
+    let label = text(rcx.entry.shown_name().to_owned())
         .spans(spans)
         .key(LABEL)
         .a11y_hidden()
         .font(kit.ty.ui_compact)
         .color(kit.c.text_base)
-        .truncate()
+        .truncate_middle()
         .shrink()
-        .min_w(0.0)
+        .min_w(0.0);
+    dim_hidden(label, rcx)
 }
 
 pub(super) type DropFn<S> = Rc<dyn Fn(&mut S, Option<EntryId>, crate::contract::Dropped, &mut Tx)>;
@@ -794,7 +908,8 @@ fn row_zone<S: 'static>(cfg: &Rc<Config<S>>, on_drop: DropFn<S>, id: EntryId) ->
         let under_stuck = super::route::under_stuck_header(&edge, s, point);
         let st = (edge.get_mut)(s).1;
         let refused = st.drop_refused == Some(DropOver::Row(id));
-        if refused && !st.drop_refused_files {
+        let drop_files = st.drop_files;
+        if refused && !drop_files {
             tx.live_only();
             return;
         }
@@ -808,9 +923,14 @@ fn row_zone<S: 'static>(cfg: &Rc<Config<S>>, on_drop: DropFn<S>, id: EntryId) ->
         let changed = st.drop != over;
         st.drop = over;
         match &edge.on_drag_over {
-            Some(f) => {
+            Some(f) if drop_files => {
                 let host = f(s, Some(Point::new(point.window_x, point.window_y)), tx);
                 if !changed && !host {
+                    tx.live_only();
+                }
+            }
+            Some(_) => {
+                if !changed {
                     tx.live_only();
                 }
             }

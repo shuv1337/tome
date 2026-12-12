@@ -7,7 +7,13 @@ use bytemuck::{Pod, Zeroable};
 
 use super::{Blend, LayerSpec, layer_blur};
 
+mod bounds;
+mod place;
+
+pub(crate) use bounds::turned_bounds;
+
 /// Constants and ABI parameters parsed directly from `crates/rune/src/shaders/*.wgsl` by `build.rs`.
+#[allow(clippy::excessive_precision, reason = "the generated constants keep the digits the WGSL source wrote")]
 pub(crate) mod shader_consts {
     include!(concat!(env!("OUT_DIR"), "/shader_consts.rs"));
 }
@@ -41,7 +47,7 @@ pub enum Kind {
     LayerEnd = shader_consts::KIND_LAYER_END_U8,
     /// Dashed border ring (`KIND_DASHED`).
     Dashed = shader_consts::KIND_DASHED_U8,
-    /// Radial or angled linear gradient stop segment (`KIND_RADIAL`).
+    /// Radial, conic or angled linear gradient stop segment (`KIND_RADIAL`).
     Radial = shader_consts::KIND_RADIAL_U8,
     /// Compositor effect slot (`KIND_EFFECT`).
     Effect = 12,
@@ -151,54 +157,50 @@ impl Kind {
     /// Matches IEEE-754 bit patterns directly so per-instance loops compile to integer ops with
     /// no float-to-int saturating cast, and non-integer or out-of-range values return `None`.
     /// All non-zero kinds (`1.0..=13.0`) have zero low 20 bits and span `0..=29` after
-    /// `(bits - 1.0_f32.to_bits()).rotate_left(12)`, letting LLVM lower full matches to a dense
-    /// lookup/jump table while still folding single-kind checks to one immediate compare.
+    /// `(bits - 1.0_f32.to_bits()).rotate_left(12)`, indexing directly into `KIND_SLOT_LUT`.
     #[inline(always)]
     pub const fn from_f32(v: f32) -> Option<Kind> {
-        const ONE: u32 = KIND_SHADOW.to_bits();
-        const fn slot(k: Kind) -> u32 {
-            k.as_f32().to_bits().wrapping_sub(ONE).rotate_left(12)
-        }
-        const SHADOW: u32 = slot(Kind::Shadow);
-        const GLYPH: u32 = slot(Kind::Glyph);
-        const INSET: u32 = slot(Kind::Inset);
-        const GRADIENT: u32 = slot(Kind::Gradient);
-        const SEGMENT: u32 = slot(Kind::Segment);
-        const TRIANGLE: u32 = slot(Kind::Triangle);
-        const IMAGE: u32 = slot(Kind::Image);
-        const LAYER: u32 = slot(Kind::Layer);
-        const LAYER_END: u32 = slot(Kind::LayerEnd);
-        const DASHED: u32 = slot(Kind::Dashed);
-        const RADIAL: u32 = slot(Kind::Radial);
-        const EFFECT: u32 = slot(Kind::Effect);
-        const BACKDROP_BLUR: u32 = slot(Kind::BackdropBlur);
         let bits = v.to_bits();
         if (bits << 1) == 0 {
             return Some(Kind::Rect);
         }
-        match bits.wrapping_sub(ONE).rotate_left(12) {
-            SHADOW => Some(Kind::Shadow),
-            GLYPH => Some(Kind::Glyph),
-            INSET => Some(Kind::Inset),
-            GRADIENT => Some(Kind::Gradient),
-            SEGMENT => Some(Kind::Segment),
-            TRIANGLE => Some(Kind::Triangle),
-            IMAGE => Some(Kind::Image),
-            LAYER => Some(Kind::Layer),
-            LAYER_END => Some(Kind::LayerEnd),
-            DASHED => Some(Kind::Dashed),
-            RADIAL => Some(Kind::Radial),
-            EFFECT => Some(Kind::Effect),
-            BACKDROP_BLUR => Some(Kind::BackdropBlur),
-            _ => None,
+        let slot = kind_slot(bits);
+        if slot < KIND_SLOT_LUT.len() as u32 {
+            KIND_SLOT_LUT[slot as usize]
+        } else {
+            None
         }
     }
 }
 
+/// Maps non-zero IEEE-754 `f32` bits for `1.0..=13.0` into dense slot indices `0..30`.
+#[inline(always)]
+const fn kind_slot(bits: u32) -> u32 {
+    bits.wrapping_sub(KIND_SHADOW.to_bits()).rotate_left(12)
+}
+
+/// Maps `kind_slot(bits)` in `0..30` to `Some(Kind)` or `None`. Derived solely from
+/// [`Kind::from_u8`] and [`Kind::as_f32`]; `size_of::<Option<Kind>>() == 1`.
+const KIND_SLOT_LUT: [Option<Kind>; 30] = {
+    let mut table = [None; 30];
+    let mut k = 1u8;
+    while (k as usize) < Kind::COUNT {
+        let Some(kind) = Kind::from_u8(k) else { panic!("dense Kind discriminants") };
+        let slot = kind_slot(kind.as_f32().to_bits()) as usize;
+        assert!(slot < 30);
+        assert!(table[slot].is_none());
+        table[slot] = Some(kind);
+        k += 1;
+    }
+    table
+};
+
 /// Rounded rect in `fill` with a `params.x`-wide `border` ring drawn over it, as CSS paints a
 /// border over its background. `params.w` is the opacity the colours already carry (1 when not
-/// faded), so the ring hides the fill by `border.a / params.w`. Non-zero `uv` (with `uv.z >= 0`)
-/// gives per-side widths `[top, right, bottom, left]`; `params.x` is then the widest.
+/// faded), so the ring hides the fill by `border.a / params.w`. `uv = [tan, 0.0, 0.0, -1.0]`
+/// marks a slanted box (`El::slant`, positive leaning the top edge right); otherwise non-zero `uv`
+/// with `uv.z >= 0` gives per-side widths `[top, right, bottom, left]` (with `params.x` the
+/// widest) and `uv.z < 0` gives a band window (`[x0, y0, -x1, y1]`).
 pub const KIND_RECT: f32 = Kind::Rect.as_f32();
 pub const KIND_SHADOW: f32 = Kind::Shadow.as_f32();
 pub const KIND_GLYPH: f32 = Kind::Glyph.as_f32();
@@ -224,9 +226,11 @@ pub const KIND_LAYER_END: f32 = Kind::LayerEnd.as_f32();
 /// alone (the fill is its own instance, showing through the gaps). Its colour runs from `fill`
 /// at the top to `border` at the bottom; `uv.xyz` = dash, gap, phase in device pixels.
 pub const KIND_DASHED: f32 = Kind::Dashed.as_f32();
-/// A radial (`uv.z > 0`: `uv` = `[cx, cy, rx, ry]` in rect-local device pixels) or angled linear
-/// (`uv.z == 0`: `uv.xy` = gradient vector per device pixel) stop segment from `fill` at `t0`
-/// (`params.x`) to `border` at `t1` (`params.w`), with `+ 2.0` marking an open interior stop edge.
+/// A radial (`uv.z > 0`: `uv` = `[cx, cy, rx, ry]` in rect-local device pixels), conic
+/// (`uv.z < 0`: `uv` = `[cx, cy, -1.0, from_angle]` in rect-local device pixels and radians) or
+/// angled linear (`uv.z == 0`: `uv.xy` = gradient vector per device pixel, `uv.w` = `El::slant` tangent) stop segment from
+/// `fill` at `t0` (`params.x`) to `border` at `t1` (`params.w`), with `+ 2.0` marking an open
+/// interior stop edge.
 pub const KIND_RADIAL: f32 = Kind::Radial.as_f32();
 /// An effect slot (`El::effect`). It rasterizes no pixels but keeps its place in the painter
 /// stream, so `Renderer::draw_range_with` or `Renderer::draw_with` can hand the compositor the pass
@@ -234,10 +238,15 @@ pub const KIND_RADIAL: f32 = Kind::Radial.as_f32();
 /// element, `clip`/`fade` (and the rounded-clip radius in `fade[3]`) its clip, `params.x` `1.0`
 /// when the slot requests a backdrop copy (`El::effect_backdrop(true)`), `params.z` the bleed past
 /// `rect` in device pixels and `params.w` the slot's scale in device pixels per point (`Env::scale`
-/// times any element or ancestor `scale` / `live_scale`). `fill[3]` is always 1: a faded slot is
-/// drawn in an isolated layer that applies its opacity. `border[0]` and `border[1]` hold the low
-/// and high 16 bits of its `El::effect` tag as exact floats (`EffectSite::mark`), and `uv` its
-/// `El::effect_data` payload, bit for bit (`EffectSite::data`).
+/// times any element or ancestor `scale` / `live_scale`). `fill[3]` is `1.0` by default (a faded
+/// slot is drawn in an isolated layer that applies its opacity), or the slot's own paint opacity
+/// (`EffectSite::opacity`) when `El::effect_applies_opacity(true)` is set. `border[0]` and `border[1]` hold the low
+/// and high 16 bits of its `El::effect` tag as exact floats (`EffectSite::mark`), `border[2]` holds
+/// the horizontal box slant tangent (`El::slant(radians).tan()`, `EffectSite::slant`), and `uv` its
+/// `El::effect_data` payload, bit for bit (`EffectSite::data`). When `El::effect_fallback` or
+/// `El::effect_fallback_border` specifies a visible CPU fallback paint, `fill[0..3]` hold tagged
+/// exact 24-bit integer sRGB RGBA8 values and `border[3]` holds the snapped border width in device
+/// pixels (all `0.0` when unset); ignored by the GPU uber shader and compositor hook.
 pub const KIND_EFFECT: f32 = Kind::Effect.as_f32();
 /// A backdrop blur (`El::backdrop_blur`). Like an effect slot it rasterizes nothing itself in
 /// the uber shader; the renderer stops there, copies and blurs what is below, and draws the blur
@@ -319,10 +328,12 @@ pub(crate) mod word {
 
     pub(crate) const RECT: usize = word_of(offset_of!(Instance, rect));
     pub(crate) const RECT_Y: usize = RECT + 1;
+    pub(crate) const RADII: usize = word_of(offset_of!(Instance, radii));
     pub(crate) const FILL: Range<usize> = word_of(offset_of!(Instance, fill))..word_of(offset_of!(Instance, fill)) + 4;
     pub(crate) const BORDER: Range<usize> = word_of(offset_of!(Instance, border))..word_of(offset_of!(Instance, border)) + 4;
     pub(crate) const PARAMS: usize = word_of(offset_of!(Instance, params));
     pub(crate) const PARAMS_W: usize = PARAMS + 3;
+    pub(crate) const UV: usize = word_of(offset_of!(Instance, uv));
     pub(crate) const CLIP: usize = word_of(offset_of!(Instance, clip));
     pub(crate) const CLIP_Y0: usize = CLIP + 1;
     pub(crate) const CLIP_Y1: usize = CLIP + 3;
@@ -333,6 +344,98 @@ pub(crate) mod word {
 /// Strictly above `f16::MAX` (`65504.0`) so any normal smoothstep width passes through untouched.
 pub(crate) const STOP_FADE_BIAS: f32 = 131_072.0;
 
+/// Pure-integer IEEE-754 binary32 → binary16 conversion (round to nearest, ties to even).
+/// Always compiled so cross-platform unit tests verify it bit-for-bit against `half::f16`;
+/// dispatched at runtime on Android `x86_64`, where QEMU (`-cpu qemu64`) falsely advertises
+/// `F16C` via CPUID and traps with `SIGILL` inside `half`'s `vcvtps2ph` path (Ref #4059).
+#[cfg_attr(not(any(all(target_os = "android", target_arch = "x86_64"), test)), allow(dead_code))]
+#[inline]
+fn f32_to_f16_bits_scalar(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return if mant == 0 {
+            sign | 0x7c00
+        } else {
+            // Set quiet bit (0x0200) so signaling NaNs with payload only in dropped low bits stay NaN.
+            sign | 0x7e00 | ((mant >> 13) as u16)
+        };
+    }
+    let h_exp = exp - 112; // rebias from binary32 (127) to binary16 (15)
+    if h_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if h_exp <= 0 {
+        if h_exp < -10 {
+            return sign;
+        }
+        let sig = mant | 0x0080_0000;
+        let shift = (14 - h_exp) as u32; // 14..=24
+        let q = sig >> shift;
+        let rem = sig & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let rounded = q + u32::from(rem > half || (rem == half && (q & 1) != 0));
+        // Carry out of 0x03ff lands directly on 0x0400 (minimum normal).
+        return sign | (rounded as u16);
+    }
+    let q = mant >> 13;
+    let rem = mant & 0x1fff;
+    let mut rounded_mant = q + u32::from(rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0));
+    let mut out_exp = h_exp as u32;
+    if rounded_mant == 0x0400 {
+        rounded_mant = 0;
+        out_exp += 1;
+        if out_exp >= 31 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | ((out_exp << 10) as u16) | (rounded_mant as u16)
+}
+
+/// Pure-integer IEEE-754 binary16 → binary32 conversion avoiding `F16C` (`vcvtph2ps`) on
+/// Android `x86_64` emulators (Ref #4059).
+#[cfg_attr(not(any(all(target_os = "android", target_arch = "x86_64"), test)), allow(dead_code))]
+#[inline]
+fn f16_bits_to_f32_scalar(bits: u16) -> f32 {
+    let h = u32::from(bits);
+    let sign = (h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let mant = h & 0x03ff;
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21; // 1..=10
+            sign | ((113 - shift) << 23) | (((mant << shift) & 0x03ff) << 13)
+        }
+    } else if exp == 31 {
+        if mant == 0 { sign | 0x7f80_0000 } else { sign | 0x7fc0_0000 | (mant << 13) }
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+#[inline]
+fn f32_to_f16_bits(value: f32) -> u16 {
+    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+    { f32_to_f16_bits_scalar(value) }
+    #[cfg(not(all(target_os = "android", target_arch = "x86_64")))]
+    { half::f16::from_f32(value).to_bits() }
+}
+
+/// Decodes IEEE-754 binary16 bits to `f32`, bypassing `half`'s runtime `F16C` dispatch on
+/// Android `x86_64` where emulators falsely advertise `F16C` and trap with `SIGILL`.
+#[inline]
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
+    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+    { f16_bits_to_f32_scalar(bits) }
+    #[cfg(not(all(target_os = "android", target_arch = "x86_64")))]
+    { half::f16::from_bits(bits).to_f32() }
+}
+
 pub fn pack_fade(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] {
     // A negative width is a linear ramp (`El::clip_fade_linear`); `width > STOP_FADE_BIAS` tags
     // an edge using explicit piecewise-linear stops (`ScrollFade::stops`, bit 7 of its offset byte).
@@ -341,7 +444,7 @@ pub fn pack_fade(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] 
     for edge in 0..4 {
         let is_stops = width[edge] > STOP_FADE_BIAS;
         let raw_w = if is_stops { width[edge] - STOP_FADE_BIAS } else { width[edge] };
-        halves[edge] = half::f16::from_f32(raw_w.clamp(-65504.0, 65504.0)).to_bits() as u32;
+        halves[edge] = u32::from(f32_to_f16_bits(raw_w.clamp(-65504.0, 65504.0)));
         let distance = if edge < 2 { clip[edge] - origin[edge] } else { origin[edge] - clip[edge] };
         let w = raw_w.abs();
         let offset = if w > 0.0 { (distance / w).clamp(0.0, 1.0) } else { 0.0 };
@@ -354,7 +457,7 @@ pub fn pack_fade(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] 
 /// Decode widths and normalized origin offsets for tools inspecting the instance stream. A
 /// negative width is a linear ramp.
 pub fn unpack_fade(fade: [u32; 4]) -> ([f32; 4], [f32; 4]) {
-    (std::array::from_fn(|e| half::f16::from_bits((fade[e / 2] >> ((e % 2) * 16)) as u16).to_f32()),
+    (std::array::from_fn(|e| f16_bits_to_f32((fade[e / 2] >> ((e % 2) * 16)) as u16)),
      std::array::from_fn(|e| ((fade[2] >> (e * 8)) & 0x7f) as f32 / 127.0))
 }
 
@@ -415,318 +518,11 @@ pub fn unpack_clip_radii(w: u32) -> [f32; 4] {
     })
 }
 
-/// Sentinel index for `None` (invalid `params[1]` with `<= 11.5` or NaN) in the 15-entry `Kind`
-/// tables. Every `KIND_NONE` entry inside `KIND_SLOT_LUT[0..30]` sits at `slot <= 23` (`<= 7.5`),
-/// so any `None` with `params[1] > 11.5` always falls outside `0..30`.
-const KIND_NONE: usize = Kind::COUNT;
-
-/// Maps `(bits - 1.0_f32.to_bits()).rotate_left(12)` in `0..30` to `Kind as u8` (`0..14`) or
-/// `KIND_NONE` (`14`). Derived solely from [`Kind::from_u8`] and [`Kind::as_f32`].
-const KIND_SLOT_LUT: [u8; 30] = {
-    const ONE: u32 = KIND_SHADOW.to_bits();
-    let mut table = [KIND_NONE as u8; 30];
-    let mut k = 1u8;
-    while (k as usize) < Kind::COUNT {
-        let Some(kind) = Kind::from_u8(k) else { panic!("dense Kind discriminants") };
-        let slot = kind.as_f32().to_bits().wrapping_sub(ONE).rotate_left(12) as usize;
-        assert!(slot < 30);
-        table[slot] = k;
-        k += 1;
-    }
-    table
-};
-
-/// Decodes non-zero `Instance::params[1]` bits to a dense index `0..=Kind::COUNT`
-/// (`Kind::COUNT` = `None`). Caller has already handled `±0.0` (`Kind::Rect`).
-#[inline(always)]
-const fn kind_index_nonzero(bits: u32) -> usize {
-    const ONE: u32 = KIND_SHADOW.to_bits();
-    let slot = bits.wrapping_sub(ONE).rotate_left(12);
-    if slot < 30 {
-        KIND_SLOT_LUT[slot as usize] as usize
-    } else {
-        KIND_NONE
-    }
-}
-
-/// Bit-exact integer predicate for `f32::from_bits(bits) > UBER_MAX_KIND_THRESHOLD` (positive
-/// finite floats above the threshold and `+inf`; false for negatives, `<=` threshold, and `NaN`).
-/// Keeps `bounds_core` purely in integer registers with no XMM-to-GPR transfer.
-#[inline(always)]
-const fn bits_gt_uber_max(bits: u32) -> bool {
-    const LIMIT: u32 = shader_consts::UBER_MAX_KIND_THRESHOLD.to_bits();
-    const INF: u32 = f32::INFINITY.to_bits();
-    bits > LIMIT && bits <= INF
-}
-
-/// Bitmask of `Kind` indices (`0..=Kind::COUNT`) that draw no uber-shader quad (`quad_bounds` is
-/// `None`, except `KIND_NONE` which only skips when `params[1] > UBER_MAX_KIND_THRESHOLD`).
-const NO_UBER_QUAD_MASK: u32 =
-    (1 << Kind::LayerEnd.as_u8()) | (1 << Kind::Effect.as_u8()) | (1 << Kind::BackdropBlur.as_u8());
-
-#[derive(Clone, Copy)]
-enum GrowMode {
-    Quad,
-    Layer,
-    Damage,
-}
-
-const fn grow_spec(kind: Option<Kind>, mode: GrowMode) -> (f32, f32) {
-    match (mode, kind) {
-        (GrowMode::Layer | GrowMode::Damage, Some(Kind::Effect)) => (shader_consts::GROW_FLAT, 1.0),
-        (GrowMode::Layer, Some(Kind::BackdropBlur) | None) => (shader_consts::BACKDROP_COMPOSITE_GROW, 0.0),
-        (GrowMode::Damage, Some(Kind::BackdropBlur)) => (shader_consts::BACKDROP_COMPOSITE_GROW, 0.0),
-        (_, Some(Kind::Shadow)) => (shader_consts::GROW_SHADOW_PAD, shader_consts::GROW_SHADOW_SIGMA),
-        (_, Some(Kind::Glyph)) => (shader_consts::GROW_GLYPH, 0.0),
-        (_, Some(Kind::Inset | Kind::Segment | Kind::Triangle | Kind::Image | Kind::Layer)) => (shader_consts::GROW_FLAT, 0.0),
-        (_, Some(Kind::Rect | Kind::Gradient | Kind::Dashed | Kind::Radial) | None) => {
-            (shader_consts::GROW_RECT_PAD, shader_consts::GROW_RECT_SOFT)
-        }
-        (_, Some(Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur)) => (0.0, 0.0),
-    }
-}
-
-struct GrowTable {
-    base: [f32; Kind::COUNT + 1],
-    scale: [f32; Kind::COUNT + 1],
-    /// Bit `k` is set when `scale[k] != 0.0`, so `params[2]` is masked to `0.0` for other kinds
-    /// (preserving exact IEEE-754 results even if `params[2]` were NaN or infinite).
-    uses_p2: u32,
-}
-
-const fn build_grow_table(mode: GrowMode) -> GrowTable {
-    let mut base = [0.0f32; Kind::COUNT + 1];
-    let mut scale = [0.0f32; Kind::COUNT + 1];
-    let mut uses_p2 = 0u32;
-    let mut k = 0usize;
-    while k <= Kind::COUNT {
-        let (b, s) = grow_spec(Kind::from_u8(k as u8), mode);
-        base[k] = b;
-        scale[k] = s;
-        if s != 0.0 {
-            uses_p2 |= 1u32 << k;
-        }
-        k += 1;
-    }
-    GrowTable { base, scale, uses_p2 }
-}
-
-const QUAD_GROW: GrowTable = build_grow_table(GrowMode::Quad);
-const LAYER_GROW: GrowTable = build_grow_table(GrowMode::Layer);
-const DAMAGE_GROW: GrowTable = build_grow_table(GrowMode::Damage);
-
-/// The upright bounds of edges `r` (`[x0, y0, x1, y1]`) turned `angle` radians clockwise about `p`.
-#[cold]
-#[inline(never)]
-pub(crate) fn turned_bounds(r: [f32; 4], angle: f32, p: [f32; 2]) -> [f32; 4] {
-    let (sn, c) = angle.sin_cos();
-    let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-    for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
-        let (dx, dy) = (x - p[0], y - p[1]);
-        let (qx, qy) = (p[0] + c * dx - sn * dy, p[1] + sn * dx + c * dy);
-        out = [out[0].min(qx), out[1].min(qy), out[2].max(qx), out[3].max(qy)];
-    }
-    out
-}
-
-/// The upright bounds of a glyph rect `[x, y, w, h]` turned `angle` radians about its centre.
-#[cold]
-#[inline(never)]
-fn turned_glyph_bounds(rect: [f32; 4], angle: f32) -> [f32; 4] {
-    let (sin, cos) = angle.sin_cos();
-    let (w, h) = (cos.abs() * rect[2] + sin.abs() * rect[3], sin.abs() * rect[2] + cos.abs() * rect[3]);
-    let lo = [rect[0] + (rect[2] - w) * 0.5, rect[1] + (rect[3] - h) * 0.5];
-    [lo[0], lo[1], lo[0] + w, lo[1] + h]
-}
-
-/// Band window clamp for a big shadow or border ring (`runtime/bands.rs`, `uv[2] < 0`).
-/// Kept inline: it makes no calls (no extra XMM spills) and fires on banded rects/shadows.
-#[inline(always)]
-fn clamp_band(rect: [f32; 4], uv: [f32; 4], lo0: f32, lo1: f32, hi0: f32, hi1: f32) -> (f32, f32, f32, f32) {
-    let lo0 = lo0.max(rect[0] + uv[0]);
-    let lo1 = lo1.max(rect[1] + uv[1]);
-    let hi0 = hi0.min(rect[0] - uv[2]).max(lo0);
-    let hi1 = hi1.min(rect[1] + uv[3]).max(lo1);
-    (lo0, lo1, hi0, hi1)
-}
-
 impl Instance {
     /// Decodes the primitive kind stored in `params[1]`.
     #[inline(always)]
     pub const fn kind(&self) -> Option<Kind> {
         Kind::from_f32(self.params[1])
-    }
-
-    #[inline(always)]
-    fn grow_from(table: &GrowTable, k: usize, p2: f32) -> f32 {
-        let p2 = if ((table.uses_p2 >> k) & 1) != 0 { p2 } else { 0.0 };
-        table.base[k] + p2 * table.scale[k]
-    }
-
-    #[inline(always)]
-    fn bounds_core<const DAMAGE: bool>(&self, glyph_rot_pad: f32) -> Option<(f32, f32, f32, f32)> {
-        let bits = self.params[1].to_bits();
-        // Fast path for the two dominant kinds (`Rect` and `Glyph`): pure integer tests, no LUT
-        // load, no `uv` load for glyphs, and zero extra kind checks.
-        if (bits & 0x7FFF_FFFF) == 0 {
-            let grow = shader_consts::GROW_RECT_PAD + self.params[2] * shader_consts::GROW_RECT_SOFT;
-            let lo0 = self.rect[0] - grow;
-            let lo1 = self.rect[1] - grow;
-            let (hi0, hi1) = if DAMAGE {
-                (self.rect[0] + self.rect[2] + grow, self.rect[1] + self.rect[3] + grow)
-            } else {
-                (lo0 + self.rect[2] + 2.0 * grow, lo1 + self.rect[3] + 2.0 * grow)
-            };
-            return Some(if self.uv[2] < 0.0 {
-                clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
-            } else {
-                (lo0, lo1, hi0, hi1)
-            });
-        }
-        if bits == KIND_GLYPH.to_bits() {
-            if self.params[0] != 0.0 {
-                let [x0, y0, x1, y1] = turned_glyph_bounds(self.rect, self.params[0]);
-                return Some((x0 - glyph_rot_pad, y0 - glyph_rot_pad, x1 + glyph_rot_pad, y1 + glyph_rot_pad));
-            }
-            return Some((self.rect[0], self.rect[1], self.rect[0] + self.rect[2], self.rect[1] + self.rect[3]));
-        }
-
-        // Remaining kinds (`1.0..=13.0` and invalid): branchless 30-entry LUT + affine grow table.
-        const ONE: u32 = KIND_SHADOW.to_bits();
-        let slot = bits.wrapping_sub(ONE).rotate_left(12);
-        let k = if slot < 30 {
-            KIND_SLOT_LUT[slot as usize] as usize
-        } else if bits_gt_uber_max(bits) {
-            return None;
-        } else {
-            KIND_NONE
-        };
-
-        if !DAMAGE && ((NO_UBER_QUAD_MASK >> k) & 1) != 0 {
-            return None;
-        }
-        if DAMAGE && k == Kind::LayerEnd.as_u8() as usize {
-            return None;
-        }
-
-        let p2 = if DAMAGE && k == Kind::Effect.as_u8() as usize {
-            self.params[2].max(0.0)
-        } else {
-            self.params[2]
-        };
-        let table = if DAMAGE { &DAMAGE_GROW } else { &QUAD_GROW };
-        let grow = Self::grow_from(table, k, p2);
-        let lo0 = self.rect[0] - grow;
-        let lo1 = self.rect[1] - grow;
-        let (hi0, hi1) = if DAMAGE {
-            (self.rect[0] + self.rect[2] + grow, self.rect[1] + self.rect[3] + grow)
-        } else {
-            (lo0 + self.rect[2] + 2.0 * grow, lo1 + self.rect[3] + 2.0 * grow)
-        };
-        // A band of a big shadow draws only its window (`runtime/bands.rs`; Rect handled above).
-        if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
-            return Some(clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1));
-        }
-        // A turned layer composite (`Instance::turned`) turns about `border[2..4]`.
-        if k == Kind::Layer.as_u8() as usize && self.border[1] != 0.0 {
-            let [x0, y0, x1, y1] = turned_bounds([lo0, lo1, hi0, hi1], self.border[1], [self.border[2], self.border[3]]);
-            return Some((x0, y0, x1, y1));
-        }
-        Some((lo0, lo1, hi0, hi1))
-    }
-
-    /// Axis-aligned device-pixel bounds `[x0, y0, x1, y1]` of the quad the uber vertex shader
-    /// (`shader.wgsl` `base_vs`) emits for this instance, before clipping.
-    ///
-    /// Returns `None` for records that rasterize no uber-shader quad (`Kind::LayerEnd`,
-    /// `Kind::Effect`, `Kind::BackdropBlur`, and out-of-range values with `params[1] > 11.5`).
-    #[inline]
-    pub fn quad_bounds(&self) -> Option<[f32; 4]> {
-        let (x0, y0, x1, y1) = self.bounds_core::<false>(0.0)?;
-        Some([x0, y0, x1, y1])
-    }
-
-    /// Pre-clip bounds for retained damage planning (`window/surface/damage.rs`): `quad_bounds`
-    /// plus `Kind::Effect` (`params[2].max(0) + 1`) and `Kind::BackdropBlur` (`1`).
-    #[inline(always)]
-    pub(crate) fn damage_quad_bounds(&self) -> Option<(f32, f32, f32, f32)> {
-        self.bounds_core::<true>(0.0)
-    }
-
-    /// [`Self::layer_bounds`] when the caller has already ruled out `Kind::Layer` and
-    /// `Kind::LayerEnd` (`render/layers.rs`, `render/cpu_boot/bin.rs`). Fast-paths the two
-    /// dominant kinds (`Glyph` and `Rect`) without LUT loads or `uv` reads on glyphs.
-    #[inline(always)]
-    pub(crate) fn layer_bounds_non_scope(&self) -> (f32, f32, f32, f32) {
-        let bits = self.params[1].to_bits();
-        if bits == KIND_GLYPH.to_bits() {
-            let (x0, y0, x1, y1) = if self.params[0] != 0.0 {
-                let [a, b, c, d] = turned_glyph_bounds(self.rect, self.params[0]);
-                (a, b, c, d)
-            } else {
-                (self.rect[0], self.rect[1], self.rect[0] + self.rect[2], self.rect[1] + self.rect[3])
-            };
-            return (x0.max(self.clip[0]), y0.max(self.clip[1]), x1.min(self.clip[2]), y1.min(self.clip[3]));
-        }
-        if (bits & 0x7FFF_FFFF) == 0 {
-            let grow = shader_consts::GROW_RECT_PAD + self.params[2] * shader_consts::GROW_RECT_SOFT;
-            let lo0 = self.rect[0] - grow;
-            let lo1 = self.rect[1] - grow;
-            let hi0 = self.rect[0] + self.rect[2] + grow;
-            let hi1 = self.rect[1] + self.rect[3] + grow;
-            let (x0, y0, x1, y1) = if self.uv[2] < 0.0 {
-                clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
-            } else {
-                (lo0, lo1, hi0, hi1)
-            };
-            return (x0.max(self.clip[0]), y0.max(self.clip[1]), x1.min(self.clip[2]), y1.min(self.clip[3]));
-        }
-        let k = kind_index_nonzero(bits);
-        let grow = Self::grow_from(&LAYER_GROW, k, self.params[2]);
-        let lo0 = self.rect[0] - grow;
-        let lo1 = self.rect[1] - grow;
-        let hi0 = self.rect[0] + self.rect[2] + grow;
-        let hi1 = self.rect[1] + self.rect[3] + grow;
-        let (x0, y0, x1, y1) = if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
-            clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
-        } else {
-            (lo0, lo1, hi0, hi1)
-        };
-        (x0.max(self.clip[0]), y0.max(self.clip[1]), x1.min(self.clip[2]), y1.min(self.clip[3]))
-    }
-
-    /// Device-pixel bounds `[x0, y0, x1, y1]` this instance contributes to an enclosing isolated
-    /// layer (`render/layers.rs`), intersected with `self.clip`. Includes non-uber records painted
-    /// in the layer pass (`Kind::Effect` with bleed `params[2] + 1`, `Kind::BackdropBlur` with `1`).
-    #[inline]
-    pub fn layer_bounds(&self) -> [f32; 4] {
-        if matches!(self.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
-            return [0.0; 4];
-        }
-        let (x0, y0, x1, y1) = self.layer_bounds_non_scope();
-        [x0, y0, x1, y1]
-    }
-
-    /// The pixels `[x0, y0, x1, y1)` whose centres lie in the quad `shader.wgsl` (`base_vs`) draws
-    /// for this instance, within the reach of its clip and a `w × h` target. Empty (`[0; 4]`) for
-    /// records that rasterize nothing in the uber shader.
-    pub(crate) fn pixel_bounds(&self, w: i32, h: i32) -> [i32; 4] {
-        // A rotated glyph gets a 1 px margin for trig rounding between CPU and GPU.
-        let Some((x0, y0, x1, y1)) = self.bounds_core::<false>(1.0) else { return [0; 4] };
-        // Centres in [lo, hi): the rasterizer's top-left rule.
-        // `ceil(a).min(ceil(b)) == ceil(a.min(b))` for all floats (including NaN), and when
-        // `x0 >= c[0]` or `c[0] <= 0.5` the clip floor cannot exceed `ceil(x0 - 0.5).max(0.0)`.
-        let c = self.clip;
-        let x0_ceil = (x0 - 0.5).ceil();
-        let y0_ceil = (y0 - 0.5).ceil();
-        let px0 = if x0 >= c[0] || c[0] <= 0.5 { x0_ceil } else { x0_ceil.max((c[0] - 0.5).floor()) }.max(0.0);
-        let py0 = if y0 >= c[1] || c[1] <= 0.5 { y0_ceil } else { y0_ceil.max((c[1] - 0.5).floor()) }.max(0.0);
-        let px1 = (x1 - 0.5).min(c[2] + 0.5).ceil().min(w as f32);
-        let py1 = (y1 - 0.5).min(c[3] + 0.5).ceil().min(h as f32);
-        if !(px1 > px0 && py1 > py0) {
-            return [0; 4];
-        }
-        [px0 as i32, py0 as i32, px1 as i32, py1 as i32]
     }
 
     /// Rounded clipping shares the packed fade ABI across primitives and layer composites.
@@ -771,6 +567,131 @@ impl Instance {
         Some(effect_mark(self))
     }
 
+    /// The horizontal box slant tangent (`El::slant(radians).tan()`) carried by a `Kind::Effect`
+    /// record (`EffectSite::slant`), or `0.0` when upright or for any other primitive kind.
+    #[inline]
+    pub const fn effect_slant(&self) -> f32 {
+        if matches!(self.kind(), Some(Kind::Effect)) { self.border[2] } else { 0.0 }
+    }
+
+    /// Packs an effect slot's CPU fallback paint (`El::effect_fallback` /
+    /// `El::effect_fallback_border`) into the unused `fill[0..3]` and `border[3]` fields of a
+    /// `Kind::Effect` record as exact non-negative 24-bit integer floats (zero NaN/denormal
+    /// hazards). Returns `([0.0; 3], 0.0)` when neither fill nor border is visible so plain
+    /// effect slots stay byte-identical.
+    pub(crate) fn pack_effect_fallback(
+        fill: crate::Color,
+        border_width_px: f32,
+        border_color: crate::Color,
+    ) -> ([f32; 3], f32) {
+        let f = color_to_srgb_u8(fill);
+        let bw = if border_width_px.is_finite() && border_width_px > 0.0 {
+            border_width_px
+        } else {
+            0.0
+        };
+        let b = if bw > 0.0 { color_to_srgb_u8(border_color) } else { [0; 4] };
+        let bw = if b[3] > 0 { bw } else { 0.0 };
+        if f[3] == 0 && bw == 0.0 {
+            return ([0.0; 3], 0.0);
+        }
+        let fill_rgb = u32::from(f[0]) | (u32::from(f[1]) << 8) | (u32::from(f[2]) << 16);
+        let border_rgb = u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16);
+        let alphas = EFFECT_FALLBACK_TAG | u32::from(f[3]) | (u32::from(b[3]) << 8);
+        ([fill_rgb as f32, border_rgb as f32, alphas as f32], bw)
+    }
+
+    /// Reconstructs the `Kind::Rect` fallback instance for a `Kind::Effect` slot carrying a
+    /// packed CPU fallback (`Self::pack_effect_fallback`), or `None` when unset, empty, or
+    /// transparent. Colours are expanded to premultiplied sRGB scaled by the slot's paint opacity
+    /// (`self.fill[3]`), preserving `rect`, signed `radii`, horizontal `slant`, `clip`, and
+    /// `fade`.
+    #[inline]
+    pub(crate) fn effect_fallback_rect(&self) -> Option<Instance> {
+        if !matches!(self.kind(), Some(Kind::Effect)) {
+            return None;
+        }
+        if self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
+            return None;
+        }
+        let tag_f = self.fill[2];
+        if !tag_f.is_finite()
+            || tag_f < EFFECT_FALLBACK_TAG as f32
+            || tag_f > (EFFECT_FALLBACK_TAG | 0xFFFF) as f32
+            || tag_f.fract() != 0.0
+        {
+            return None;
+        }
+        let alphas = tag_f as u32;
+        if (alphas & EFFECT_FALLBACK_MASK) != EFFECT_FALLBACK_TAG {
+            return None;
+        }
+        let opacity = self.fill[3].clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return None;
+        }
+        let fa8 = alphas & 0xFF;
+        let ba8 = (alphas >> 8) & 0xFF;
+        let bw = if self.border[3].is_finite() && self.border[3] > 0.0 && ba8 > 0 {
+            self.border[3]
+        } else {
+            0.0
+        };
+        if fa8 == 0 && bw == 0.0 {
+            return None;
+        }
+        let decode = |rgb_f: f32, a8: u32| -> [f32; 4] {
+            if a8 == 0 || !rgb_f.is_finite() || rgb_f < 0.0 {
+                return [0.0; 4];
+            }
+            let rgb = (rgb_f as u32) & 0x00FF_FFFF;
+            let a = (a8 as f32 / 255.0) * opacity;
+            [
+                ((rgb & 0xFF) as f32 / 255.0) * a,
+                (((rgb >> 8) & 0xFF) as f32 / 255.0) * a,
+                (((rgb >> 16) & 0xFF) as f32 / 255.0) * a,
+                a,
+            ]
+        };
+        let fill = decode(self.fill[0], fa8);
+        let border = if bw > 0.0 { decode(self.fill[1], ba8) } else { [0.0; 4] };
+        let slant = self.border[2];
+        let uv = if slant.is_finite() && slant != 0.0 {
+            let max_t = self.rect[2] / self.rect[3];
+            [slant.clamp(-max_t, max_t), 0.0, 0.0, -1.0]
+        } else {
+            [0.0; 4]
+        };
+        Some(Instance {
+            rect: self.rect,
+            radii: self.radii,
+            fill,
+            border,
+            params: [bw, KIND_RECT, 0.0, opacity],
+            uv,
+            clip: self.clip,
+            fade: self.fade,
+        })
+    }
+
+    /// Whether this instance is a `Kind::Glyph` that writes `lcd_cov` under Windfoil's dual-source
+    /// subpixel shader (`outline.wgsl` `outline_rgb` / `lcd_mask`, `build.rs` `OUTLINE_BRANCH`).
+    ///
+    /// Non-LCD primitives and grayscale/filtered/rotated glyphs leave `lcd_cov.w == 0.0`, so
+    /// `DUAL_ENTRY` emits `DualOut(c, vec4(c.a))`, identical to `Blend::SourceOver`.
+    #[inline]
+    pub(crate) fn is_lcd_glyph(&self) -> bool {
+        if self.kind() != Some(Kind::Glyph) {
+            return false;
+        }
+        if self.radii[3] > 0.0 {
+            (self.border[3] + 0.5) as u32 == shader_consts::OUTLINE_MODE_RGB
+        } else {
+            let filtered = self.uv[2] > 0.0 || self.params[0] != 0.0;
+            self.radii[0] > shader_consts::FLAG_ON_THRESHOLD && !filtered
+        }
+    }
+
     /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
     /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
     /// effect marks, wrap modes, etc.) untouched. Mirrors `crates/rune-gpu/src/springs.wgsl`.
@@ -788,6 +709,24 @@ impl Instance {
         if f.uv { self.uv = self.uv.map(|v| v * opacity); }
         if f.params_w { self.params[3] *= opacity; }
     }
+}
+
+/// Sentinel tag in bits `16..24` of `fill[2]` on `KIND_EFFECT` records carrying a CPU fallback
+/// (`0x00A5_0000..=0x00A5_FFFF < 2^24`, exact in `f32`). Prevents normalized `0.0..=1.0` floats
+/// in synthetic `KIND_EFFECT` test fixtures from being misread as a fallback.
+const EFFECT_FALLBACK_TAG: u32 = 0x00A5_0000;
+const EFFECT_FALLBACK_MASK: u32 = 0x00FF_0000;
+
+#[inline]
+fn color_to_srgb_u8(c: crate::Color) -> [u8; 4] {
+    let enc = |v: f32| {
+        if !v.is_finite() {
+            return 0;
+        }
+        (rune_motion::srgb_encode(v.clamp(0.0, 1.0)) * 255.0).round() as u8
+    };
+    let a = if c.a.is_finite() { (c.a.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+    [enc(c.r), enc(c.g), enc(c.b), a]
 }
 
 /// An effect slot's `El::effect` tag, from the two exact 16-bit floats in `border` (`KIND_EFFECT`).
@@ -851,5 +790,169 @@ pub(crate) fn end_layer(instances: &mut Vec<Instance>, surfaces: &mut [crate::na
     } else {
         instances.push(Instance::end_layer());
         if let Some(&mark) = marks.get(start) { marks.push(mark); }
+    }
+}
+
+#[cfg(test)]
+mod f16_tests {
+    use super::{
+        STOP_FADE_BIAS, f16_bits_to_f32_scalar, f32_to_f16_bits_scalar, pack_fade, unpack_fade,
+    };
+
+    #[test]
+    fn f32_to_f16_scalar_exact_special_and_boundary_values() {
+        let cases: &[(u32, u16, &str)] = &[
+            (0x0000_0000, 0x0000, "+0.0"),
+            (0x8000_0000, 0x8000, "-0.0"),
+            (0x7f80_0000, 0x7c00, "+Inf"),
+            (0xff80_0000, 0xfc00, "-Inf"),
+            // f32 subnormals and deep underflow preserve sign
+            (0x0000_0001, 0x0000, "+min f32 subnormal"),
+            (0x8000_0001, 0x8000, "-min f32 subnormal"),
+            (0x007f_ffff, 0x0000, "+max f32 subnormal"),
+            (0x3280_0000, 0x0000, "2^-26"),
+            // Half of min f16 subnormal (2^-25): ties to even zero
+            (0x3300_0000, 0x0000, "+2^-25 tie to +0"),
+            (0xb300_0000, 0x8000, "-2^-25 tie to -0"),
+            (0x3300_0001, 0x0001, "next above +2^-25 -> min subnormal"),
+            (0xb300_0001, 0x8001, "next below -2^-25 -> -min subnormal"),
+            // Subnormal ties to even
+            (0x3380_0000, 0x0001, "2^-24 min subnormal"),
+            (0x33c0_0000, 0x0002, "1.5 * 2^-24 odd tie up"),
+            (0x3420_0000, 0x0002, "2.5 * 2^-24 even tie down"),
+            // Max subnormal -> min normal carry boundary
+            (0x387f_c000, 0x03ff, "max subnormal"),
+            (0x387f_dfff, 0x03ff, "1 ULP below subnormal->normal tie"),
+            (0x387f_e000, 0x0400, "subnormal->normal odd tie carries to min normal"),
+            (0xb87f_e000, 0x8400, "negative subnormal->normal carry"),
+            (0x3880_0000, 0x0400, "2^-14 min normal"),
+            // Normal ties to even and exponent carry
+            (0x3f80_0000, 0x3c00, "1.0"),
+            (0x3f80_1000, 0x3c00, "1.0 + 2^-11 even tie down"),
+            (0x3f80_1001, 0x3c01, "1.0 + 2^-11 + 1 ULP rounds up"),
+            (0x3f80_3000, 0x3c02, "1.0 + 3*2^-11 odd tie up"),
+            (0x3fff_efff, 0x3fff, "1 ULP below 2.0 tie"),
+            (0x3fff_f000, 0x4000, "2.0 - 2^-11 odd tie carries exponent"),
+            // Max finite (65504.0) and overflow tie (65520.0 -> Inf)
+            (0x477f_e000, 0x7bff, "+65504.0 max finite"),
+            (0xc77f_e000, 0xfbff, "-65504.0 min finite"),
+            (0x477f_efff, 0x7bff, "65519.996 rounds down to 65504.0"),
+            (0x477f_f000, 0x7c00, "+65520.0 odd tie overflows to +Inf"),
+            (0xc77f_f000, 0xfc00, "-65520.0 odd tie overflows to -Inf"),
+            (0x4780_0000, 0x7c00, "+65536.0 overflows to +Inf"),
+            (f32::MAX.to_bits(), 0x7c00, "f32::MAX -> +Inf"),
+            (f32::MIN.to_bits(), 0xfc00, "f32::MIN -> -Inf"),
+        ];
+        for &(in_bits, want, label) in cases {
+            let x = f32::from_bits(in_bits);
+            assert_eq!(f32_to_f16_bits_scalar(x), want, "{label} (f32 0x{in_bits:08x})");
+        }
+
+        // Quiet and signaling NaNs (including payloads strictly in dropped low 13 bits).
+        for nan_bits in [
+            0x7fc0_0000u32, 0xffc0_0000, 0x7fff_ffff, 0xffff_ffff,
+            0x7f80_0001, 0xff80_0001, 0x7f80_1fff, 0xff80_1fff,
+        ] {
+            let got = f32_to_f16_bits_scalar(f32::from_bits(nan_bits));
+            let want_sign = ((nan_bits >> 16) & 0x8000) as u16;
+            assert_eq!(got & 0x8000, want_sign, "NaN sign lost for 0x{nan_bits:08x}: 0x{got:04x}");
+            assert_eq!(got & 0x7c00, 0x7c00, "NaN exponent wrong for 0x{nan_bits:08x}: 0x{got:04x}");
+            assert_ne!(got & 0x03ff, 0, "NaN collapsed to Inf for 0x{nan_bits:08x}: 0x{got:04x}");
+            assert_ne!(got & 0x0200, 0, "NaN not quieted for 0x{nan_bits:08x}: 0x{got:04x}");
+        }
+    }
+
+    #[test]
+    fn f16_scalar_roundtrips_all_65536_patterns() {
+        for h in 0..=u16::MAX {
+            let f = f16_bits_to_f32_scalar(h);
+            let back = f32_to_f16_bits_scalar(f);
+            let is_nan = (h & 0x7c00) == 0x7c00 && (h & 0x03ff) != 0;
+            if is_nan {
+                assert!(f.is_nan(), "f16 NaN 0x{h:04x} produced non-NaN f32");
+                assert_eq!(f.to_bits() & 0x8000_0000, u32::from(h & 0x8000) << 16);
+                assert_eq!(back & 0x7c00, 0x7c00);
+                assert_ne!(back & 0x03ff, 0);
+                assert_eq!(back & 0x8000, h & 0x8000);
+            } else {
+                assert_eq!(back, h, "round-trip mismatch for f16 0x{h:04x} via f32 0x{:08x}", f.to_bits());
+            }
+        }
+    }
+
+    #[cfg(not(all(target_os = "android", target_arch = "x86_64")))]
+    #[test]
+    fn f16_scalar_matches_half_across_dense_sweep() {
+        // Exhaustive f16 -> f32 parity across all 65,536 inputs.
+        for h in 0..=u16::MAX {
+            let got = f16_bits_to_f32_scalar(h);
+            let want = half::f16::from_bits(h).to_f32();
+            if want.is_nan() {
+                assert!(got.is_nan(), "expected NaN for f16 0x{h:04x}");
+                assert_eq!(got.to_bits() & 0x8000_0000, u32::from(h & 0x8000) << 16);
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "f16->f32 mismatch for 0x{h:04x}");
+            }
+        }
+
+        // Dense critical mantissa patterns across every (sign, exponent) pair.
+        let mut mants = vec![
+            0u32, 1, 2, 0x007f_ffff, 0x007f_fffe, 0x007f_f000, 0x007f_efff, 0x007f_e000, 0x007f_dfff,
+        ];
+        for shift in 13u32..=23 {
+            let half = 1i32 << (shift - 1);
+            for base in [0u32, 1, 2, 3, 0x01ff, 0x0200, 0x03fe, 0x03ff] {
+                let b = ((base << shift) & 0x007f_ffff) as i32;
+                for delta in [-1, 0, 1, half - 1, half, half + 1] {
+                    let m = b + delta;
+                    if (0..=0x007f_ffff).contains(&m) {
+                        mants.push(m as u32);
+                    }
+                }
+            }
+        }
+        mants.sort_unstable();
+        mants.dedup();
+
+        let check = |x: f32| {
+            let got = f32_to_f16_bits_scalar(x);
+            let want = half::f16::from_f32(x).to_bits();
+            if x.is_nan() {
+                assert!(half::f16::from_bits(got).is_nan(), "expected NaN for 0x{:08x}", x.to_bits());
+                assert_eq!(got & 0x8000, ((x.to_bits() >> 16) & 0x8000) as u16);
+            } else {
+                assert_eq!(got, want, "f32->f16 mismatch for {x:?} (0x{:08x})", x.to_bits());
+            }
+        };
+
+        for sign in [0u32, 0x8000_0000] {
+            for exp in 0u32..=255 {
+                for &mant in &mants {
+                    check(f32::from_bits(sign | (exp << 23) | mant));
+                }
+            }
+        }
+        // Dense fade range [0.0, 1.0] and representative signed scroll-fade widths.
+        for i in 0..=4096u32 {
+            let t = i as f32 / 4096.0;
+            check(t);
+            check(-t);
+            check(t * 65504.0);
+            check(-t * 65504.0);
+        }
+    }
+
+    #[test]
+    fn pack_and_unpack_fade_roundtrip() {
+        let clip = [10.0, 20.0, 110.0, 220.0];
+        let origin = [6.0, 20.0, 110.0, 223.0];
+        let packed = pack_fade([8.0, -16.0, 100_000.0, STOP_FADE_BIAS + 12.0], origin, clip);
+        let (widths, offsets) = unpack_fade(packed);
+        assert_eq!(widths, [8.0, -16.0, 65504.0, 12.0]);
+        assert!((offsets[0] - 0.5).abs() < 0.01);
+        assert_eq!(offsets[1], 0.0);
+        assert_eq!(offsets[2], 0.0);
+        assert!((offsets[3] - 0.25).abs() < 0.01);
+        assert_ne!(packed[2] & (0x80 << 24), 0);
     }
 }

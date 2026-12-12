@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+use std::{cell::Cell, rc::Rc};
+
 use gio::prelude::*;
 use rune::Tx;
+use strata_components::progress_dock::OpId;
 use strata_core::{
     i18n::tr,
     model::{FileEntry, Location},
@@ -13,7 +16,7 @@ use strata_desktop::keys::{
 use strata_fs::{
     adapters::{TransferTargetCollision, gio_file_for_location, transfer_targets},
     app::{Browser, BrowserEvent},
-    services::ShownName,
+    services::{OperationRequestId, ShownName},
 };
 
 use crate::{
@@ -23,74 +26,177 @@ use crate::{
     conflict_dialog::ConflictFocus,
     error_dialog::{self, Error},
     filter, menus, shell,
-    slots::{Heard, Later, Listener, Part, Place, Scope, Setup},
+    slots::{Heard, Later, Listener, Part, Place, Scope, Setup, TabKey},
 };
 
 mod chosen;
 mod collisions;
 mod dock;
+mod image_paste;
+mod report;
 pub(crate) mod reveal;
+pub(crate) mod send_to;
 mod tenxer;
 #[cfg(test)]
 mod tests;
 mod words;
 
 pub(crate) use chosen::transfer_to_chosen;
+pub(crate) use dock::PreparingRow;
+pub(crate) use report::{outcome_detail, present_report, reported};
+pub(crate) use send_to::{
+    SendToTransferContext, send_to, send_to_display_name, send_to_recent_destination,
+    send_to_removable_device,
+};
 pub(crate) use tenxer::{paste_preferring, start_in_place_transfer};
+pub(crate) use words::translated as progress_words;
 
 #[derive(Clone, PartialEq, Eq)]
 struct PreparingKey {
+    origin_tab: TabKey,
     destination: Location,
     sources: Vec<Location>,
     move_sources: bool,
     reveal: bool,
+    replace_cursor: bool,
     focus: ConflictFocus,
+    navigate_if_unrevealed: bool,
+    send_to: Option<SendToTransferContext>,
+}
+
+#[derive(Clone)]
+struct PreparingTask {
+    key: PreparingKey,
+    op_id: OpId,
+    cancellable: gio::Cancellable,
 }
 
 pub(crate) struct Transfer {
     later: Later<App>,
-    ops: dock::Ops,
-    preparing: Vec<PreparingKey>,
+    preparing: Vec<PreparingTask>,
+    preparing_count: Rc<Cell<usize>>,
     pending_reveal: Option<reveal::PendingReveal>,
     pending_navigate: Option<Location>,
+}
+
+pub(crate) struct ProgressDock {
+    ops: dock::Ops,
+}
+
+impl Transfer {
+    pub(crate) fn has_preparing(&self) -> bool {
+        !self.preparing.is_empty()
+    }
+
+    pub(crate) fn preparing_count(&self) -> &Rc<Cell<usize>> {
+        &self.preparing_count
+    }
+
+    fn is_preparing_key(&self, key: &PreparingKey) -> bool {
+        self.preparing.iter().any(|active| active.key == *key)
+    }
+
+    fn push_preparing(&mut self, task: PreparingTask) {
+        self.preparing.push(task);
+        self.preparing_count.set(self.preparing.len());
+    }
+
+    fn take_preparing(&mut self, op_id: OpId) -> Option<PreparingTask> {
+        let index = self
+            .preparing
+            .iter()
+            .position(|active| active.op_id == op_id)?;
+        let task = self.preparing.remove(index);
+        self.preparing_count.set(self.preparing.len());
+        Some(task)
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        for task in self.preparing.drain(..) {
+            task.cancellable.cancel();
+        }
+        self.preparing_count.set(0);
+    }
+}
+
+fn cancel_preparing(app: &mut App, op_id: OpId) -> bool {
+    let Some(owner) = app.progress_dock.ops.preparing_owner(op_id) else {
+        return false;
+    };
+    if let Some(task) =
+        shell::tabs::with_tab_transfer(app, owner, |_, transfer| transfer.take_preparing(op_id))
+            .flatten()
+    {
+        task.cancellable.cancel();
+    } else {
+        crate::undo::cancel_checking(app, owner, op_id);
+    }
+    app.progress_dock.ops.dismiss_preparing(op_id);
+    true
+}
+
+/// Cleans up preparing tasks and active operation tracking belonging to a closing tab.
+/// Completed and pinned dock cards remain in the window dock.
+pub(crate) fn on_tab_closed(app: &mut App, tab: TabKey) {
+    let mut preparing_ops: Vec<OpId> = shell::tabs::with_tab_transfer(app, tab, |_, transfer| {
+        let ids = transfer
+            .preparing
+            .drain(..)
+            .map(|task| {
+                task.cancellable.cancel();
+                task.op_id
+            })
+            .collect();
+        transfer.preparing_count.set(0);
+        ids
+    })
+    .unwrap_or_default();
+    preparing_ops.extend(crate::undo::on_tab_closed(app, tab));
+    app.progress_dock.ops.clear_tab(tab, &preparing_ops);
+    crate::motion::on_tab_closed(app, tab);
+}
+
+#[cfg(test)]
+pub(crate) fn finish_removal_for_test(
+    app: &mut App,
+    tab: TabKey,
+    bg: Option<strata_fs::services::OperationRequestId>,
+    succeeded: bool,
+    tx: &mut Tx,
+) -> bool {
+    dock::on_removal_finished(app, tab, bg, succeeded, tx)
+}
+
+/// Whether any blocking operation progress dialog is currently open.
+pub(crate) fn dialog_open(app: &App) -> bool {
+    app.progress_dock
+        .ops
+        .dialog_holds_keyboard(shell::tabs::shown_tab(app))
+        || crate::trash::empty::dialog_open(app)
 }
 
 pub(crate) struct TransferDialog;
 
 impl Part for Transfer {
-    const PLACE: Place<App> = Place::Overlays(dock::build_overlay);
+    const PLACE: Place<App> = Place::Overlays(|_, _| None);
     const SCOPE: Scope = Scope::Tab;
 
     fn new(setup: &Setup<'_>) -> Self {
         Self {
             later: setup.later.clone(),
-            ops: dock::Ops::default(),
             preparing: Vec::new(),
+            preparing_count: Rc::new(Cell::new(0)),
             pending_reveal: None,
             pending_navigate: None,
         }
     }
 
     fn listen(_: &Setup<'_>) -> Option<Listener<App>> {
-        Some(Box::new(|event, browser, heard| {
-            if !queue_transfer_event(event, browser, heard) {
-                queue_reveal_event(event, heard);
-            }
+        Some(Box::new(|event, _, heard| {
+            queue_reveal_event(event, heard);
         }))
-    }
-
-    fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
-        app.transfer.ops.just_docked = None;
-        app.transfer.ops.dock.set_animations(app.look.animations);
-        let cancels = std::mem::take(&mut app.transfer.ops.queued_cancels);
-        let cancelled = !cancels.is_empty();
-        for op_id in cancels {
-            dock::cancel_op(app, op_id);
-        }
-        if cancelled {
-            shell::settle(app, tx);
-        }
-        app.transfer.ops.dock.tick(clock, tx) || cancelled
     }
 
     const COMMANDS: &'static [Action<App>] = &[
@@ -117,32 +223,92 @@ impl Part for Transfer {
     ];
 }
 
+impl Part for ProgressDock {
+    const PLACE: Place<App> = Place::Ambient(dock::build_overlay);
+    const SCOPE: Scope = Scope::Window;
+
+    fn new(_: &Setup<'_>) -> Self {
+        Self {
+            ops: dock::Ops::default(),
+        }
+    }
+
+    fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
+        app.progress_dock.ops.just_docked.clear();
+        app.progress_dock
+            .ops
+            .dock
+            .set_animations(app.look.animations);
+        let cancels = std::mem::take(&mut app.progress_dock.ops.queued_cancels);
+        let cancelled = !cancels.is_empty();
+        for op_id in cancels {
+            dock::cancel_op(app, op_id);
+        }
+        if cancelled {
+            shell::settle(app, tx);
+        }
+        let ticked = app.progress_dock.ops.dock.tick(clock, tx);
+        if ticked {
+            dock::discard_revealed_animations(app);
+        }
+        let ops = &mut app.progress_dock.ops;
+        ops.notice_actions
+            .retain(|id, _| ops.dock.op(*id).is_some());
+        ticked || cancelled
+    }
+}
+
 impl Part for TransferDialog {
     const PLACE: Place<App> = Place::Dialogs(dock::build_dialog);
-    const SCOPE: Scope = Scope::Tab;
+    const SCOPE: Scope = Scope::Window;
 
     fn new(_: &Setup<'_>) -> Self {
         Self
     }
 
     fn keyboard(app: &App) -> Option<Holds> {
-        app.transfer
+        app.progress_dock
             .ops
-            .dialog_holds_keyboard()
+            .dialog_holds_keyboard(shell::tabs::shown_tab(app))
             .then_some(Holds::Modal { field: false })
     }
 }
 
+/// Routes operation progress, completions, and errors from any tab's browser (active or parked)
+/// directly to the window-scoped progress dock and dialog host.
+pub(crate) fn observe_tab_operations(browser: &Rc<Browser>, tab: TabKey, later: Later<App>) {
+    let observed = Rc::downgrade(browser);
+    browser.observe(move |event| {
+        if let Some(browser) = observed.upgrade() {
+            queue_transfer_event(tab, event, &browser, &later);
+        }
+    });
+}
+
+fn queue_for_tab(
+    later: &Later<App>,
+    tab: TabKey,
+    update: impl FnOnce(&mut App, &mut Tx) -> bool + 'static,
+) {
+    later.then(move |app, tx| {
+        if shell::tabs::tab_browser(app, tab).is_none() {
+            return false;
+        }
+        update(app, tx)
+    });
+}
+
 fn queue_transfer_event(
+    tab: TabKey,
     event: &BrowserEvent,
     browser: &Browser,
-    heard: &mut Heard<'_, App>,
+    later: &Later<App>,
 ) -> bool {
     match event {
         BrowserEvent::TransferStarted { total, moving } => {
             let started = dock::StartedTransfer::capture(browser, *total, *moving);
-            heard.then(move |app, tx| {
-                dock::on_transfer_started(app, started, tx);
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_transfer_started(app, tab, started, tx);
                 true
             });
             true
@@ -163,72 +329,157 @@ fn queue_transfer_event(
                 transferred_bytes: *transferred_bytes,
                 total_bytes: *total_bytes,
             };
-            heard.then(move |app, tx| dock::on_transfer_progress(app, None, update, tx));
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_transfer_progress(app, tab, None, update, tx)
+            });
             true
         }
         BrowserEvent::FlushingToDevice => {
-            heard.then(|app, tx| dock::on_flushing(app, None, tx));
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_flushing(app, tab, None, tx)
+            });
             true
         }
         BrowserEvent::TransferCancellationPending => {
-            heard.then(|app, _| dock::on_cancel_pending(app));
+            queue_for_tab(later, tab, |app, _| dock::on_cancel_pending(app));
             true
         }
         BrowserEvent::BackgroundOperation { request_id, event } => {
+            if matches!(event.as_ref(), BrowserEvent::TransferReveal { .. }) {
+                return false;
+            }
+            if let BrowserEvent::TransferFinished { moved_locations } = event.as_ref()
+                && !moved_locations.is_empty()
+            {
+                clipboard::broadcast_moved_locations(moved_locations);
+            }
             let request_id = *request_id;
             let inner = (**event).clone();
-            heard.then(move |app, tx| dock::on_background_event(app, request_id, inner, tx));
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_background_event(app, tab, request_id, inner, tx)
+            });
             true
         }
-        _ => queue_archive_event(event, browser, heard) || queue_outcome_event(event, heard),
+        _ => {
+            queue_removal_event(tab, event, browser, later)
+                || queue_archive_event(tab, event, browser, later)
+                || queue_outcome_event(tab, event, later)
+        }
     }
 }
 
-fn queue_archive_event(
+fn queue_removal_event(
+    tab: TabKey,
     event: &BrowserEvent,
     browser: &Browser,
-    heard: &mut Heard<'_, App>,
+    later: &Later<App>,
 ) -> bool {
     match event {
-        BrowserEvent::ArchiveStarted { total } => {
-            let started = dock::StartedArchive::capture(browser, *total);
-            heard.then(move |app, tx| {
-                dock::on_archive_started(app, started, tx);
+        BrowserEvent::DeletionStarted { total } | BrowserEvent::RestorationStarted { total } => {
+            let restoring = matches!(event, BrowserEvent::RestorationStarted { .. });
+            let started = dock::StartedRemoval::capture(browser, *total, restoring);
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_removal_started(app, tab, started, tx);
                 true
             });
             true
         }
-        BrowserEvent::ArchiveProgress { completed, total } => {
+        BrowserEvent::DeletionProgress { completed, total }
+        | BrowserEvent::RestorationProgress { completed, total } => {
             let (completed, total) = (*completed, *total);
-            heard.then(move |app, tx| dock::on_archive_progress(app, None, (completed, total), tx));
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_removal_progress(app, tab, None, (completed, total), tx)
+            });
             true
         }
-        BrowserEvent::ArchiveCompleted { select_name } => {
-            let select_name = select_name.clone();
-            heard.then(move |app, tx| dock::on_archive_completed(app, None, select_name, tx));
+        BrowserEvent::DeletionEntriesRemoved { removed } => {
+            let removed = *removed;
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_deletion_entries_removed(app, tab, None, removed, tx)
+            });
+            true
+        }
+        BrowserEvent::DeletionFinished { succeeded } => {
+            let succeeded = *succeeded;
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_removal_finished(app, tab, None, succeeded, tx)
+            });
+            true
+        }
+        BrowserEvent::RestorationFinished {
+            succeeded,
+            reselect,
+        } => {
+            let (succeeded, reselect) = (*succeeded, reselect.clone());
+            queue_for_tab(later, tab, move |app, tx| {
+                let finished = dock::on_removal_finished(app, tab, None, succeeded, tx);
+                if shell::tabs::shown_tab(app) == tab {
+                    reveal::reselect(app, reselect);
+                }
+                finished
+            });
             true
         }
         _ => false,
     }
 }
 
-fn queue_outcome_event(event: &BrowserEvent, heard: &mut Heard<'_, App>) -> bool {
+fn queue_archive_event(
+    tab: TabKey,
+    event: &BrowserEvent,
+    browser: &Browser,
+    later: &Later<App>,
+) -> bool {
+    match event {
+        BrowserEvent::ArchiveStarted { total } => {
+            let started = dock::StartedArchive::capture(browser, *total);
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_archive_started(app, tab, started, tx);
+                true
+            });
+            true
+        }
+        BrowserEvent::ArchiveProgress { completed, total } => {
+            let (completed, total) = (*completed, *total);
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_archive_progress(app, tab, None, (completed, total), tx)
+            });
+            true
+        }
+        BrowserEvent::ArchiveCompleted { .. } => {
+            let end = dock::ArchiveEnd::of(event);
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_archive_completed(app, tab, None, end, tx)
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+fn queue_outcome_event(tab: TabKey, event: &BrowserEvent, later: &Later<App>) -> bool {
     match event {
         BrowserEvent::TransferFinished { moved_locations } => {
-            let moved = moved_locations.clone();
-            heard.then(move |app, _| {
-                dock::on_transfer_finished(app, None, &moved);
+            if !moved_locations.is_empty() {
+                clipboard::broadcast_moved_locations(moved_locations);
+            }
+            queue_for_tab(later, tab, move |app, _| {
+                dock::on_transfer_finished(app, tab, None);
                 true
             });
             true
         }
         BrowserEvent::TransferCompleted => {
-            heard.then(|app, tx| dock::on_transfer_completed(app, None, tx));
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_transfer_completed(app, tab, None, tx)
+            });
             true
         }
         BrowserEvent::ItemsReported { report } => {
             let report = report.clone();
-            heard.then(move |app, tx| dock::on_items_reported(app, &report, tx));
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_items_reported(app, tab, None, &report, tx)
+            });
             true
         }
         BrowserEvent::OperationFailed {
@@ -241,7 +492,15 @@ fn queue_outcome_event(event: &BrowserEvent, heard: &mut Heard<'_, App>) -> bool
                 password_failure: *password_failure,
                 report: report.clone(),
             };
-            heard.then(move |app, tx| dock::on_operation_failed(app, None, outcome, tx));
+            queue_for_tab(later, tab, move |app, tx| {
+                dock::on_operation_failed(app, tab, None, outcome, tx)
+            });
+            true
+        }
+        BrowserEvent::OperationCompletedWithErrors { .. } => {
+            queue_for_tab(later, tab, move |app, _| {
+                dock::on_operation_completed_with_errors(app, tab)
+            });
             true
         }
         BrowserEvent::OperationCancelled {
@@ -258,13 +517,17 @@ fn queue_outcome_event(event: &BrowserEvent, heard: &mut Heard<'_, App>) -> bool
                 affected_locations: affected_locations.clone(),
                 report: report.clone(),
             };
-            heard.then(move |app, _| dock::on_operation_cancelled(app, None, outcome));
+            queue_for_tab(later, tab, move |app, _| {
+                dock::on_operation_cancelled(app, tab, None, outcome)
+            });
             true
         }
         BrowserEvent::OperationRefreshRequired { depths } => {
             let depths = depths.clone();
-            heard.then(move |app, _| {
-                app.browser.refresh_operation_columns(&depths);
+            queue_for_tab(later, tab, move |app, _| {
+                if let Some(browser) = shell::tabs::tab_browser(app, tab).cloned() {
+                    browser.refresh_operation_columns(&depths);
+                }
                 false
             });
             true
@@ -285,6 +548,20 @@ fn queue_reveal_event(event: &BrowserEvent, heard: &mut Heard<'_, App>) {
                 reveal::apply(app, destination, locations, tx);
                 true
             });
+        }
+        BrowserEvent::BackgroundOperation { event, .. } => {
+            if let BrowserEvent::TransferReveal {
+                destination,
+                locations,
+            } = event.as_ref()
+            {
+                let destination = destination.clone();
+                let locations = locations.clone();
+                heard.then(move |app, tx| {
+                    reveal::apply(app, destination, locations, tx);
+                    true
+                });
+            }
         }
         BrowserEvent::EntriesInserted { depth, .. }
         | BrowserEvent::EntriesReplaced { depth, .. }
@@ -388,23 +665,27 @@ fn paste_into(app: &mut App, into: PasteInto, tx: &mut Tx) {
         focus,
         on_empty,
     } = into;
-    let later = app.transfer.later.clone();
+    let origin_tab = shell::tabs::shown_tab(app);
     clipboard::read_files(
         app,
         move |app, decoded, tx| {
-            let Some((sources, foreign_cut)) = decoded else {
-                if let Some(on_empty) = on_empty {
-                    on_empty(app, tx);
-                }
-                return;
-            };
-            later.then(move |app, _| {
+            if let Some((sources, foreign_cut)) = decoded {
                 let move_sources = foreign_cut || clipboard::is_cut_match(app, &sources);
-                let request = TransferRequest::new(destination, sources, move_sources);
-                begin_transfer_request(app, request.focusing(focus));
-                false
-            });
-            shell::settle(app, tx);
+                let request =
+                    TransferRequest::new(destination, sources, move_sources).focusing(focus);
+                begin_transfer_request_for(app, origin_tab, request);
+                shell::settle(app, tx);
+                return;
+            }
+            image_paste::paste_image_into(
+                app,
+                image_paste::ImagePasteRequest {
+                    origin_tab,
+                    destination,
+                    on_empty,
+                },
+                tx,
+            );
         },
         tx,
     );
@@ -497,7 +778,11 @@ struct TransferRequest {
     sources: Vec<Location>,
     move_sources: bool,
     reveal: bool,
+    replace_cursor: bool,
     focus: ConflictFocus,
+    navigate_if_unrevealed: bool,
+    send_to: Option<SendToTransferContext>,
+    send_to_root: Option<send_to::SendToRoot>,
 }
 
 impl TransferRequest {
@@ -508,7 +793,11 @@ impl TransferRequest {
             sources,
             move_sources,
             reveal: true,
+            replace_cursor: false,
             focus: ConflictFocus::Replace,
+            navigate_if_unrevealed: false,
+            send_to: None,
+            send_to_root: None,
         }
     }
 
@@ -517,10 +806,41 @@ impl TransferRequest {
         self
     }
 
+    fn replacing_cursor(mut self, replace: bool) -> Self {
+        self.replace_cursor = replace;
+        self
+    }
+
     fn focusing(mut self, focus: ConflictFocus) -> Self {
         self.focus = focus;
         self
     }
+
+    fn navigating_if_unrevealed(mut self) -> Self {
+        self.navigate_if_unrevealed = true;
+        self
+    }
+
+    fn sending_to(mut self, send_to: SendToTransferContext) -> Self {
+        self.send_to = Some(send_to);
+        self
+    }
+
+    fn validating_send_to(mut self, root: send_to::SendToRoot) -> Self {
+        self.send_to_root = Some(root);
+        self
+    }
+}
+
+enum PreparedTransfer {
+    Ready {
+        destination: Location,
+        remembered: Option<send_to::RememberedRecent>,
+        targets: Vec<TargetTuple>,
+    },
+    Cancelled,
+    DestinationUnavailable(String),
+    Failed(String),
 }
 
 pub(crate) fn start_drop_transfer(
@@ -544,7 +864,7 @@ pub(crate) fn is_preparing_to(app: &App, destination: &Location) -> bool {
     app.transfer
         .preparing
         .iter()
-        .any(|key| &key.destination == destination)
+        .any(|task| &task.key.destination == destination)
 }
 
 fn begin_transfer(
@@ -560,12 +880,21 @@ fn begin_transfer(
 }
 
 fn begin_transfer_request(app: &mut App, req: TransferRequest) {
+    let origin_tab = shell::tabs::shown_tab(app);
+    begin_transfer_request_for(app, origin_tab, req);
+}
+
+fn begin_transfer_request_for(app: &mut App, origin_tab: TabKey, req: TransferRequest) {
     let TransferRequest {
         destination,
         sources,
         move_sources,
         reveal,
+        replace_cursor,
         focus,
+        navigate_if_unrevealed,
+        send_to,
+        send_to_root,
     } = req;
     if transfer_refused(&destination, &sources, move_sources) {
         return;
@@ -577,66 +906,236 @@ fn begin_transfer_request(app: &mut App, req: TransferRequest) {
     if sources.is_empty() {
         return;
     }
+    let info = sources
+        .first()
+        .map(Location::display_name)
+        .unwrap_or_default();
     let key = PreparingKey {
+        origin_tab,
         destination: destination.clone(),
         sources: sources.clone(),
         move_sources,
         reveal,
+        replace_cursor,
         focus,
+        navigate_if_unrevealed,
+        send_to,
     };
-    if app.transfer.preparing.contains(&key) {
+    let already_preparing = shell::tabs::with_tab_transfer(app, origin_tab, |_, transfer| {
+        transfer.is_preparing_key(&key)
+    });
+    let Some(false) = already_preparing else {
         return;
-    }
-    app.transfer.preparing.push(key.clone());
-    let later = app.transfer.later.clone();
+    };
+    let op_id = dock::start_preparing(
+        &mut app.progress_dock.ops,
+        origin_tab,
+        key.move_sources,
+        PreparingRow::for_folder(info, &key.destination),
+    );
+    let task = PreparingTask {
+        key,
+        op_id,
+        cancellable: gio::Cancellable::new(),
+    };
+    shell::tabs::with_tab_transfer(app, origin_tab, |_, transfer| {
+        transfer.push_preparing(task.clone());
+    });
+    let later = shell::window_later(app);
+    later.then(|_, tx| {
+        tx.wake_after(std::time::Duration::ZERO);
+        false
+    });
+    crate::host::queues::wake_pending();
     glib::MainContext::default().spawn_local(async move {
-        let cancellable = gio::Cancellable::new();
-        let result = transfer_targets(&destination, &sources, move_sources, &cancellable)
-            .await
-            .map(|targets| {
-                sources
-                    .into_iter()
-                    .zip(targets)
-                    .map(|(source, target)| {
-                        (source, target.name, target.collision, target.fixes_inside)
-                    })
-                    .collect::<Vec<TargetTuple>>()
-            })
-            .map_err(|error| error.message().to_owned());
+        let prepared = prepare_transfer_targets(&task, send_to_root).await;
         later.then(move |app, tx| {
-            finish_preparing(app, &key, result, tx);
+            finish_preparing(app, &task, prepared, tx);
             true
         });
+        crate::host::queues::wake_pending();
     });
 }
 
-fn finish_preparing(
-    app: &mut App,
-    key: &PreparingKey,
-    result: Result<Vec<TargetTuple>, String>,
-    tx: &mut Tx,
-) {
-    app.transfer.preparing.retain(|active| active != key);
-    let targets = match result {
-        Ok(targets) => targets,
-        Err(message) => {
-            error_dialog::show(app, Error::new(tr("Unable to transfer"), message));
-            return;
-        }
+async fn prepare_transfer_targets(
+    task: &PreparingTask,
+    send_to_root: Option<send_to::SendToRoot>,
+) -> PreparedTransfer {
+    let move_sources = task.key.move_sources;
+    let (destination, remembered) = match send_to_root {
+        Some(device) => match device.destination().await {
+            Ok((resolved, remembered)) => (resolved, remembered),
+            Err(message) => return PreparedTransfer::DestinationUnavailable(message),
+        },
+        None => (task.key.destination.clone(), None),
     };
+    if task.cancellable.is_cancelled() {
+        return PreparedTransfer::Cancelled;
+    }
+    let sources: Vec<Location> = task
+        .key
+        .sources
+        .iter()
+        .filter(|source| !transfer_is_noop(source, &destination, move_sources))
+        .cloned()
+        .collect();
+    if sources.is_empty() {
+        return PreparedTransfer::Ready {
+            destination,
+            remembered,
+            targets: Vec::new(),
+        };
+    }
+    match transfer_targets(&destination, &sources, move_sources, &task.cancellable).await {
+        Ok(targets) => PreparedTransfer::Ready {
+            destination,
+            remembered,
+            targets: sources
+                .into_iter()
+                .zip(targets)
+                .map(|(source, target)| {
+                    (source, target.name, target.collision, target.fixes_inside)
+                })
+                .collect(),
+        },
+        Err(_) if task.cancellable.is_cancelled() => PreparedTransfer::Cancelled,
+        Err(error) => PreparedTransfer::Failed(error.message().to_owned()),
+    }
+}
+
+/// Starts a modal `"Preparing items…"` dialog entry for a tab and schedules a poll so
+/// its reveal delay timer arms immediately.
+pub(crate) fn start_preparing_dialog(app: &mut App, tab: TabKey, row: PreparingRow) -> OpId {
+    let op_id = dock::start_preparing(&mut app.progress_dock.ops, tab, true, row);
+    let later = shell::window_later(app);
+    later.then(|_, tx| {
+        tx.wake_after(std::time::Duration::ZERO);
+        false
+    });
+    crate::host::queues::wake_pending();
+    op_id
+}
+
+/// Hands off a preparing dialog entry to a newly started browser transfer operation.
+pub(crate) fn handoff_preparing(
+    app: &mut App,
+    tab: TabKey,
+    request_id: OperationRequestId,
+    op_id: OpId,
+) {
+    app.progress_dock
+        .ops
+        .set_preparing_handoff(tab, request_id, op_id);
+}
+
+pub(crate) fn dismiss_preparing(app: &mut App, op_id: OpId) {
+    app.progress_dock.ops.dismiss_preparing(op_id);
+}
+
+/// Docks `tab`'s foreground operation if it can run in the background, freeing the foreground slot.
+pub(crate) fn dock_foreground_if_backgroundable(app: &mut App, tab: TabKey) -> bool {
+    let Some(browser) = shell::tabs::tab_browser(app, tab).cloned() else {
+        return false;
+    };
+    let Some(request_id) = browser.backgroundable_operation() else {
+        return false;
+    };
+    let early = dock::EarlyDock::capture(&browser);
+    if !browser.background_file_operation(request_id) {
+        return false;
+    }
+    crate::trash::dock_trashing(app, tab, request_id);
+    app.progress_dock
+        .ops
+        .promote_foreground_to_background(tab, request_id, early);
+    true
+}
+
+fn ready_targets(
+    app: &mut App,
+    op_id: OpId,
+    prepared: PreparedTransfer,
+) -> Option<(
+    Location,
+    Option<send_to::RememberedRecent>,
+    Vec<TargetTuple>,
+)> {
+    match prepared {
+        PreparedTransfer::Ready {
+            destination,
+            remembered,
+            targets,
+        } => Some((destination, remembered, targets)),
+        PreparedTransfer::Cancelled => {
+            dismiss_preparing(app, op_id);
+            None
+        }
+        PreparedTransfer::DestinationUnavailable(message) => {
+            dismiss_preparing(app, op_id);
+            error_dialog::show(app, Error::new(tr("Destination unavailable"), message));
+            None
+        }
+        PreparedTransfer::Failed(message) => {
+            dismiss_preparing(app, op_id);
+            error_dialog::show(app, Error::new(tr("Unable to transfer"), message));
+            None
+        }
+    }
+}
+
+fn finish_preparing(app: &mut App, task: &PreparingTask, prepared: PreparedTransfer, tx: &mut Tx) {
+    let key = &task.key;
+    let origin_tab = key.origin_tab;
+    let taken = shell::tabs::with_tab_transfer(app, origin_tab, |_, transfer| {
+        transfer.take_preparing(task.op_id)
+    });
+    let Some(active) = taken else {
+        return;
+    };
+    if active.is_none() || task.cancellable.is_cancelled() {
+        dismiss_preparing(app, task.op_id);
+        return;
+    }
+    let Some((destination, remembered, targets)) = ready_targets(app, task.op_id, prepared) else {
+        return;
+    };
+    if let Some(remembered) = remembered {
+        shell::saved(app).change(|preferences| {
+            preferences.remember_send_to_destination(
+                &remembered.device_id,
+                &remembered.inside,
+                Some(&remembered.remove),
+            );
+        });
+    }
+    if targets.is_empty() {
+        dismiss_preparing(app, task.op_id);
+        return;
+    }
     let (sources, facts): (Vec<_>, Vec<_>) = targets
         .into_iter()
         .map(|(source, name, collision, fixes_inside)| (source, (name, collision, fixes_inside)))
         .unzip();
     let (accepted, collisions) = collisions::sort_transfer_targets(sources, facts);
     let plan = collisions::TransferPlan {
-        destination: key.destination.clone(),
+        origin_tab,
+        destination,
         move_sources: key.move_sources,
         reveal: key.reveal,
+        replace_cursor: key.replace_cursor,
         focus: key.focus,
+        navigate_if_unrevealed: key.navigate_if_unrevealed,
+        send_to: key.send_to.clone(),
     };
-    shell::publish(app);
-    collisions::resolve(app, plan, collisions, accepted);
+    if origin_tab == shell::tabs::shown_tab(app) {
+        shell::publish(app);
+    }
+    if collisions.is_empty() {
+        collisions::start_resolved_transfer(app, plan, accepted, Some(task.op_id));
+    } else {
+        dismiss_preparing(app, task.op_id);
+        collisions::resolve(app, plan, collisions, accepted);
+    }
     shell::settle(app, tx);
 }
 
@@ -646,5 +1145,72 @@ pub(crate) fn show_notice(
     notice: strata_components::progress_dock::Notice,
     tx: &mut Tx,
 ) {
-    app.transfer.ops.dock.notice(notice, tx);
+    app.progress_dock.ops.dock.notice(notice, tx);
+}
+
+#[cfg(test)]
+pub(crate) fn dock_notices(app: &App) -> Vec<strata_components::progress_dock::Notice> {
+    app.progress_dock
+        .ops
+        .dock
+        .notices()
+        .map(|entry| entry.notice.clone())
+        .collect()
+}
+
+/// Shows a dock countdown card with an action button (such as Leftovers' "Review").
+pub(crate) fn show_notice_card(
+    app: &mut App,
+    card: strata_components::progress_dock::NoticeCard,
+    on_action: impl FnOnce(&mut App, &mut Tx) + 'static,
+    tx: &mut Tx,
+) -> OpId {
+    let ops = &mut app.progress_dock.ops;
+    let op_id = ops.allocate_id();
+    ops.notice_actions.insert(op_id, Box::new(on_action));
+    ops.dock.notice_card(op_id, card, tx);
+    op_id
+}
+
+/// Starts a non-cancellable docked progress card for a drive formatting operation.
+pub(crate) fn start_drive_format(app: &mut App, display_name: &str, tx: &mut Tx) -> OpId {
+    use strata_components::progress_dock::{OpSpec, Placement, Progress, Sample};
+    use strata_kit::icons::IconName;
+
+    let ops = &mut app.progress_dock.ops;
+    let op_id = ops.allocate_id();
+    let mut spec = OpSpec::new(
+        IconName::Shredder,
+        tr("Formatting drive"),
+        tr("Do not unplug until formatting finishes."),
+    );
+    spec.destination =
+        Some(rust_i18n::t!("Drive: %{display_name}", display_name = display_name).into_owned());
+    spec.cancellable = false;
+    spec.placement = Placement::Dock;
+    spec.reveal_after = 0.0;
+    let now = tx.clock();
+    ops.dock.start(op_id, spec, tx);
+    ops.dock.progress(
+        op_id,
+        Sample::new(Progress::Unknown).status(tr("Formatting…")),
+        now,
+        tx,
+    );
+    op_id
+}
+
+/// Transitions an active drive formatting dock card to `"Format complete"`.
+pub(crate) fn complete_drive_format(app: &mut App, op_id: OpId, tx: &mut Tx) -> bool {
+    app.progress_dock.ops.dock.complete_with_info(
+        op_id,
+        tr("Format complete"),
+        tr("The drive was formatted successfully."),
+        tx,
+    )
+}
+
+/// Removes an active drive formatting dock card (on error or cancellation).
+pub(crate) fn remove_drive_format(app: &mut App, op_id: OpId) {
+    app.progress_dock.ops.dock.remove(op_id);
 }

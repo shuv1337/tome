@@ -48,15 +48,15 @@ Layout constants live in `crates/strata-components/src/preview_drawer/` and
 
 | Rule | Value |
 | --- | --- |
-| Standard column width | 300 px (`COLUMN_WIDTH`, user-resizable per column) |
-| Column maximum | the visible browser area: the preview split minus its divider and the sidebar at full width (even while railed), never below the standard width; bounds drags, autofit, new columns, text-size changes, and widths restored from settings, but a window resize does not narrow open columns |
-| Columns preview minimum | one standard column, 300 px (`COLUMN_WIDTH`) |
-| Icons and List preview minimum | 240 px (`MIN_WIDTH`) |
-| Narrow-window hide threshold | 240 px (`MIN_SPLIT_PREVIEW_WIDTH`) |
-| Manual width minimum | one standard column, 300 px |
-| Icons and List automatic maximum | 3000 px (`MAX_WIDTH`) |
-| Image, 3D model, video, PDF, and rendered document content maximum | 1280 px (`media_layout::MAX_CONTENT_WIDTH`), centered in wider previews; PDF zoom scales from it |
-| Sidebar rail hysteresis | 24 px (`RAIL_RELEASE_MARGIN`) |
+| Standard column width | 300 px (`DrawerRules::STRATA.standard_column`, user-resizable per column) |
+| Column maximum | the visible browser area: the preview split minus the open or reserved preview drawer's minimum width (and divider) and the sidebar at full width (even while railed), never below the standard width; bounds drags, autofit, new columns, text-size changes, and widths restored from settings; opening or reserving the preview narrows open columns to the cap, while a window resize does not narrow open columns |
+| Columns preview minimum | one standard column, 300 px (`DrawerRules::STRATA.standard_column`) |
+| Icons and List preview minimum | 240 px (`DrawerRules::STRATA.auto_min`) |
+| Narrow-window hide threshold | 240 px (`DrawerRules::STRATA.hide_below`) |
+| Manual width minimum | one standard column, 300 px (`DrawerRules::STRATA.manual_min`) |
+| Icons and List automatic maximum | 3000 px (`DrawerRules::STRATA.auto_max`) |
+| Image, 3D model, video, PDF, and rendered document content maximum | 1280 px (`preview_drawer::CONTENT_MAX_WIDTH` and `viewers::layout::MAX_CONTENT_WIDTH`), centered in wider previews; PDF zoom scales from it |
+| Sidebar rail hysteresis | 24 px (`RAIL_RELEASE_MARGIN` in `crates/strata-app/src/preview/layout.rs`) |
 | Peek sliver of earlier columns | never reserved; whatever the focused column and preview leave |
 
 - **Automatic width in Columns** fills the free space right of the navigated
@@ -71,12 +71,16 @@ Layout constants live in `crates/strata-components/src/preview_drawer/` and
   the scrollbar and the line is never dead. This holds while that column is
   partly scrolled out of view: its peek strip gives way to the edge.
 - **Column width** follows the pointer while a column edge is dragged. When
-  the drag ends, the window's other open columns ease to the same width.
+  the drag ends, the window's other open columns ease to the same width. The
+  strip keeps its scroll position through the drag and its release, so the
+  edge stays under the pointer and where it was let go: the strip does not
+  scroll to the focused column, and narrowing columns at the end of the strip
+  leaves spare space after the last one until the strip is scrolled back.
   Double-clicking an edge fits that column alone to its widest entry, never
-  narrower than the standard width. Neither makes a column wider than the
-  visible browser area, so its edge and header actions stay on screen and the
-  preview yields instead. Either way the width is saved for new columns; see
-  [Preferences](preferences.md).
+  narrower than the standard width, and reveals the focused column. Neither
+  makes a column wider than the visible browser area, so its edge and header
+  actions stay on screen and the preview yields instead. Either way the width
+  is saved for new columns; see [Preferences](preferences.md).
 - **The column–preview boundary** splits by side. The last 6 px inside the
   column that meets the preview resize that column, except its last pixel,
   where the divider's 1 px line is drawn. That line and the first 6 px inside
@@ -106,7 +110,9 @@ Layout constants live in `crates/strata-components/src/preview_drawer/` and
   minimum, then its content hides when less than 240 px would remain beside
   the focused column. In Columns the reserved slot itself never disappears: it
   keeps whatever remains beside the focused column, down to zero, so the
-  columns keep their offset at every width. A hidden preview pauses media and
+  columns keep their offset at every width. When width is what hides a selected
+  file’s preview, the reserved slot asks the user to widen the window. Dismissing
+  the preview clears the hint. A hidden preview pauses media and
   defers loading; widening the window restores it with the same selection and
   manual width. The sidebar
   collapses to a rail while a preview is present and space is short, with 24 px
@@ -158,7 +164,8 @@ Layout constants live in `crates/strata-components/src/preview_drawer/` and
    user scrolls or resizes. Those
    scrolls reveal only as much as needed.
 6. **Priority: focused column, then preview, then peek.** The focused column
-   is always fully visible. The preview takes what remains beside it, down to
+   is always fully visible, except after a column edge drag, which leaves the
+   strip where it was. The preview takes what remains beside it, down to
    its hide threshold. A sliver of earlier columns is whatever space is left
    after those two; nothing is ever reserved for it, so it is the same for
    every selection until the window, the sidebar, or the focused column's
@@ -181,7 +188,7 @@ motion enabled, every change below is immediate.
 | A sibling folder replaces the open one | The new column only fades in, where the old one stood. The old column goes at once, and deeper columns of the old branch shrink away. |
 | A column closes with nothing replacing it | It narrows and fades out together, slowly at first, so the columns beside it reflow instead of snapping. While it leaves it takes no clicks, hovers, or drops. |
 | Another location opens, or the strip is rebuilt | The columns are replaced at once, with no exit animation. |
-| A column edge is dragged | That column follows the pointer every frame. The other open columns ease to its width when the drag ends. |
+| A column edge is dragged | That column follows the pointer every frame. The other open columns ease to its width when the drag ends. The strip does not scroll. |
 | A column edge is double-clicked | The column eases to its autofit width, up to the visible browser area. |
 | The unreserved drawer opens or closes | The divider slides. Closing takes effect at once, so input returns to the files and only the slide waits. Reopening during the slide turns the drawer back from where it is. A Columns reservation never slides. |
 
@@ -189,7 +196,7 @@ motion enabled, every change below is immediate.
 
 | Input | Effect on the drawer |
 | --- | --- |
-| **Space** / **i** / close button / **Esc** | Closes and marks it dismissed. Columns keeps the slot. |
+| **Space** / **i** / close button / **Esc**, or a plain press on blank file-list space while previewing a file | Closes and marks it dismissed. Columns keeps the slot. |
 | **Appearance → Preview panel** off | Closes, marks it dismissed, releases the Columns reservation. |
 | **Space** / **i** / **l** / **Right** on a previewable file, context menu Preview | Explicit open: clears dismissal, follows the selection again. |
 | Pointer single click with **Single-click file previews** on | Explicit open, same as above. |
@@ -213,7 +220,9 @@ disabled control (such as **Next audio file** on the last track) in a preview
 that is showing something, including its placeholder, never changes the
 selection, so the preview keeps showing it. The empty reserved slot in Columns
 shows nothing, so a click there clears the selection like the space beside the
-columns. A drag from blank preview chrome into the listing still starts a
+columns. Right-clicking another file or folder targets its context menu without
+replacing the preview. Selecting a file normally or choosing **Quick preview**
+switches to it. A drag from blank preview chrome into the listing still starts a
 marquee. A drag from the preview
 header's file icon and name, including the gaps around them, drags the file
 instead.
@@ -234,10 +243,11 @@ instead.
 | A column boundary resizes the left column from either side, even when it is clipped | Manual check |
 | The column–preview boundary resizes the side it is grabbed from | `tests/qa/scenarios/quick_preview/preview-boundary-resizes-grabbed-side.jsonl` |
 | Dragged widths spread to the open columns when the drag ends; autofit is saved | `crates/strata-components/src/columns/` and `crates/strata-app/src/columns/` unit tests |
+| A dragged column edge keeps the strip's scroll position through the drag and its release | `crates/strata-components/src/columns/` unit tests |
 | Drags, autofit, and restored widths stay within the visible browser area | `tests/qa/scenarios/view_switching/column-autofit-stays-inside.jsonl` |
 | Columns open, swap, and close as described in Column motion | `crates/strata-components/src/columns/` unit tests |
 | Reservation survives closing; Appearance releases it | `tests/qa/scenarios/quick_preview/columns-preview-reopens-after-closing.jsonl` |
-| Narrow windows shrink then hide the preview | `tests/qa/scenarios/quick_preview/narrow-window-keeps-last-column.jsonl` |
+| Narrow windows shrink then hide the preview; the reserved slot asks for a wider window | `tests/qa/scenarios/quick_preview/narrow-window-keeps-last-column.jsonl`, `crates/strata-components/src/preview_drawer/` unit tests |
 | Peek strips reveal clipped columns | `tests/qa/scenarios/preview_session/peek-click-reveals-column.jsonl` |
 | Blank clicks and disabled controls in a showing preview keep the selection; the empty reserved slot clears; preview drags still marquee | `tests/qa/scenarios/background_selection/preview-blank-click-keeps-selection.jsonl`, `disabled-transport-click.jsonl`, `beside-last-column-clears.jsonl` |
 

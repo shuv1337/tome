@@ -17,7 +17,13 @@ pub(super) enum Surface<L = Live, B = Backing> {
     /// The native window without a GPU surface.
     Parked { backing: B, announced: bool },
     /// The native window and its GPU surface.
-    Live { live: L, announced: bool },
+    Live {
+        live: L,
+        announced: bool,
+        /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC).
+        #[cfg(target_os = "macos")]
+        copy_src: crate::window::MetalCopySrc,
+    },
 }
 
 impl<L, B> Default for Surface<L, B> {
@@ -55,7 +61,12 @@ impl<L, B> Surface<L, B> {
         match event {
             SurfaceEvent::Made(live) => {
                 debug_assert!(matches!(self, Surface::None { .. }), "an overlay makes a window only while it holds none");
-                *self = Surface::Live { live, announced };
+                *self = Surface::Live {
+                    live,
+                    announced,
+                    #[cfg(target_os = "macos")]
+                    copy_src: crate::window::MetalCopySrc::FramebufferOnly,
+                };
             }
             SurfaceEvent::Park(backing) => {
                 debug_assert!(matches!(self, Surface::None { .. }), "an overlay parks a window only while it holds none");
@@ -92,6 +103,22 @@ impl<L, B> Surface<L, B> {
     pub(super) fn live_mut(&mut self) -> Option<&mut L> {
         match self {
             Surface::Live { live, .. } => Some(live),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn copy_src(&self) -> Option<crate::window::MetalCopySrc> {
+        match self {
+            Surface::Live { copy_src, .. } => Some(*copy_src),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn live_and_copy_src_mut(&mut self) -> Option<(&mut L, &mut crate::window::MetalCopySrc)> {
+        match self {
+            Surface::Live { live, copy_src, .. } => Some((live, copy_src)),
             _ => None,
         }
     }
@@ -151,11 +178,15 @@ impl OverlayCore {
     #[allow(unsafe_code)]
     pub(super) fn attach(&mut self, app: &mut dyn OverlayApp, backing: Backing, scale: f32) -> Option<Live> {
         if self.poll_terminal_gpu_loss(app) { return None; }
+        app.rt_mut().a11y_deactivate();
         // First, before the surface binds the view (macOS may observe it).
-        let a11y = self.shared.wake.lock().unwrap().clone().and_then(|wake| match &backing {
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
+        let a11y = wake.and_then(|wake| match &backing {
             Backing::Window(window) => crate::a11y::Adapter::new(window, wake),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) | Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
+            Backing::Layer(_) => crate::a11y::Adapter::windowless(wake),
+            #[cfg(x11)]
+            Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
         });
         #[cfg(target_os = "macos")]
         let moved = self.panel.as_ref().map(|p| p.raw_handles());
@@ -207,7 +238,7 @@ impl OverlayCore {
                     }
                     .ok()
                 }
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                #[cfg(x11)]
                 Backing::Xwayland(surface) => {
                     let (display, window) = surface.raw_handles()?;
                     // SAFETY: the X window and its connection outlive this wgpu surface (`Live`
@@ -241,49 +272,76 @@ impl OverlayCore {
         }
         // The overlay's own device was already the best for its surface, translucent or not; a
         // device shared from another overlay must composite this one's translucent pixels.
-        let pooled = self.gpu.clone().map(|gpu| (gpu, false)).or_else(|| self.gpu_pool.borrow().upgrade().filter(|gpu| {
-            !gpu.is_lost() && gpu.device.features().contains(features & gpu.adapter.features())
-        }).map(|gpu| (gpu, true)));
+        let pooled = self.gpu.clone().map(|gpu| (gpu, false)).or_else(|| {
+            self.gpu_pool.borrow().upgrade()
+                .filter(|gpu| !gpu.is_lost())
+                .or_else(crate::render::live_surface_gpu)
+                .filter(|gpu| gpu.device.features().contains(crate::gpu::experimental::filter(features) & gpu.adapter.features()))
+                .map(|gpu| (gpu, true))
+        });
         let reused = pooled.and_then(|(gpu, translucent)| make(&gpu.instance).filter(|s| crate::render::translucency::serves(&gpu, s, features, translucent)).map(|s| (gpu, s)));
-        let (w, h) = ((self.at.size.0 * scale).round() as u32, (self.at.size.1 * scale).round() as u32);
+        let logical = self.at.size;
         let srgb_blend = app.rt().srgb_blend();
-        let prewarm_effects = self.prewarm_effects;
-        let frame_latency = crate::window::frame_latency(self.frame_latency);
+        // Layer-shell overlays gate every present on `wl_surface.frame` (`layer.request_frame()`
+        // + `Turn::AwaitingFrame`). Window-backed overlays (including Wayland toplevel fallbacks)
+        // and XWayland surfaces draw through `about_to_wait` and rely on `AutoVsync`.
+        let frame_callback_paced = {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            { matches!(backing, Backing::Layer(_)) }
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            { false }
+        };
+        let params = crate::window::SurfaceParams {
+            srgb_blend,
+            frame_callback_paced,
+            wide_color: self.wide_color,
+            vsync: self.vsync,
+            frame_latency: crate::window::frame_latency(self.frame_latency),
+            prewarm_effects: self.prewarm_effects,
+        };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let layer_scale = match &backing {
+            Backing::Layer(layer) => Some(layer.current_scale()),
+            _ => None,
+        };
         let make_surface = |instance: &wgpu::Instance| make(instance).ok_or_else(|| "could not create its GPU surface".to_owned());
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, existing: Option<Renderer>| -> Result<_, crate::render::SurfaceSetupError> {
-            let (mut config, translucent) = crate::window::surface_config(surface, &gpu.adapter, (w, h), srgb_blend)
-                .ok_or_else(|| crate::render::SurfaceSetupError::unsupported("the GPU adapter can't present to this overlay"))?;
-            config.desired_maximum_frame_latency = frame_latency;
-            let info = gpu.adapter.get_info();
-            match translucent {
-                Some(mode) => config.alpha_mode = mode,
-                // Windows composites an overlay's pixels only through DirectComposition; drawn
-                // opaque on its window they never show.
-                None if cfg!(target_os = "windows") => {
-                    return Err(crate::render::SurfaceSetupError::unsupported(format!(
-                        "{:?} on {} can't composite transparent pixels; Windows overlays need DX12 with DirectComposition",
-                        info.backend, info.name
-                    )));
-                }
-                None => {}
-            }
-            // A surface the driver refuses costs this overlay alone, never the app's other windows
-            // (hex#979). On a live device with an automatic pick, the fallback chain tries the next
-            // adapter before giving up.
-            let prefix = format!("could not configure its GPU surface on {:?} {}", info.backend, info.name);
-            crate::window::configure_checked(surface, gpu, &config)
-                .map_err(|error| crate::render::SurfaceSetupError::from_configure(&prefix, error))?;
-            let target_format = if srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
-            let mut renderer = match existing {
-                Some(mut renderer) => {
-                    renderer.try_set_format(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)?;
-                    renderer
-                }
-                None => Renderer::try_new_classified(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)?,
+            let max_dim = crate::window::max_surface_dim(Some(gpu));
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            let size = match layer_scale {
+                Some(s) => s.buffer_size(logical, max_dim),
+                None => overlay_surface_size(logical, scale, max_dim),
             };
-            renderer.attach_gpu(gpu);
-            renderer.set_prewarm_effects(prewarm_effects);
-            Ok((config, translucent.is_none(), renderer))
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            let size = overlay_surface_size(logical, scale, max_dim);
+            let (config, opaque_fallback) = crate::window::configure_surface(
+                gpu, surface, size, &params, "the GPU adapter can't present to this overlay",
+                |config, translucent| {
+                    match translucent {
+                        Some(mode) => config.alpha_mode = mode,
+                        // Windows composites an overlay's pixels only through DirectComposition;
+                        // drawn opaque on its window they never show.
+                        None if cfg!(target_os = "windows") => {
+                            let info = gpu.adapter.get_info();
+                            return Err(crate::render::SurfaceSetupError::unsupported(format!(
+                                "{:?} on {} can't composite transparent pixels; Windows overlays need DX12 with DirectComposition",
+                                info.backend, info.name
+                            )));
+                        }
+                        None => {}
+                    }
+                    Ok(translucent.is_none())
+                },
+                // A surface the driver refuses costs this overlay alone, never the app's other
+                // windows. On a live device with an automatic pick, the fallback chain
+                // tries the next adapter before giving up.
+                || {
+                    let info = gpu.adapter.get_info();
+                    format!("could not configure its GPU surface on {:?} {}", info.backend, info.name)
+                },
+            )?;
+            let renderer = crate::window::build_renderer(gpu, &config, existing, &params, false)?;
+            Ok((config, opaque_fallback, renderer))
         };
         let (surface, (config, opaque_fallback, mut renderer), reused_renderer) = match reused {
             Some((gpu, surface)) => {
@@ -299,20 +357,20 @@ impl OverlayCore {
                     Ok(configured) => {
                         if self.poll_device_for_terminal_loss(app) {
                             drop((surface, configured));
-                            if !already_own && let Some(latch) = &self.gpu_loss_latch {
-                                gpu.detach_terminal_latch(latch);
+                            if !already_own {
+                                self.terminal_loss.detach_gpu(&gpu);
                             }
                             return None;
                         }
+                        *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
+                        crate::render::surface_gpu(&gpu);
                         self.gpu = Some(gpu);
                         (surface, configured, had_own)
                     }
                     Err(err) => {
                         if self.is_terminal_gpu_policy() {
                             let lost = err.kind == crate::gpu::fallback::Failure::DeviceLost || gpu.is_lost();
-                            if let Some(latch) = &self.gpu_loss_latch {
-                                gpu.detach_terminal_latch(latch);
-                            }
+                            self.terminal_loss.detach_gpu(&gpu);
                             if lost && self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu)) {
                                 *self.gpu_pool.borrow_mut() = Weak::default();
                             }
@@ -329,22 +387,29 @@ impl OverlayCore {
                             != crate::gpu::fallback::Decision::MoveOn
                         {
                             if err.kind == crate::gpu::fallback::Failure::DeviceLost {
+                                // Only evict the shared pool's entry when it is this failed GPU;
+                                // another overlay may have published a healthy one since.
+                                if self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu)) {
+                                    *self.gpu_pool.borrow_mut() = Weak::default();
+                                }
                                 self.gpu = None;
                                 self.renderer = None;
                                 app.release_compositor_gpu();
-                                *self.gpu_pool.borrow_mut() = Weak::default();
                             }
                             self.fail(app, err.message);
                             return None;
                         }
-                        let instance = gpu.instance.clone();
+                        let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
                         let first_info = gpu.adapter.get_info();
                         let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
+                        let pool_holds = self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu));
                         drop((surface, gpu));
                         self.gpu = None;
                         self.renderer = None;
                         app.release_compositor_gpu();
-                        *self.gpu_pool.borrow_mut() = Weak::default();
+                        if pool_holds {
+                            *self.gpu_pool.borrow_mut() = Weak::default();
+                        }
                         let (gpu, surface, configured) = match Gpu::for_surface_setup_excluding(
                             instance, excluded, first_info, err.kind, err.message, features, true, make_surface,
                             |gpu, surface| setup_surface(gpu, surface, None),
@@ -379,7 +444,7 @@ impl OverlayCore {
                     app.release_compositor_gpu();
                 }
                 let made = Gpu::for_surface_setup_with_latch(
-                    self.gpu_loss_latch.as_ref(),
+                    self.terminal_loss.latch(),
                     features,
                     true,
                     make_surface,
@@ -410,16 +475,21 @@ impl OverlayCore {
                 (surface, configured, false)
             }
         };
+        self.meter.configured();
         let gpu = self.gpu.clone()?;
         let rt = app.rt_mut();
         if opaque_fallback {
             eprintln!("transparency unavailable for overlay {}; drawing it opaque", self.name);
         }
         let info = gpu.adapter.get_info();
-        *self.shared.surface.lock().unwrap() = Some(format!("{:?} on {} ({:?}), {:?}, {:?}", info.backend, info.name, info.device_type, config.alpha_mode, config.format));
+        *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format!("{:?} on {} ({:?}), {:?}, {:?}", info.backend, info.name, info.device_type, config.alpha_mode, config.format));
+        let wide_active = crate::window::is_wide_color_config(&config);
+        if wide_active {
+            rt.set_srgb_blend(false);
+        }
         #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space);
-        let target_format = if rt.srgb_blend() { config.format.remove_srgb_suffix() } else { config.format };
+        crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space, wide_active);
+        let target_format = crate::window::blend_target(config.format, rt.srgb_blend());
         crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
         self.renderer = Some(renderer);
         if !reused_renderer {
@@ -428,11 +498,24 @@ impl OverlayCore {
         }
         // Core Animation composites premultiplied pixels even in wgpu's PostMultiplied mode;
         // other straight-alpha surfaces get the conversion pass.
-        let alpha = (config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied && gpu.adapter.get_info().backend != wgpu::Backend::Metal)
-            .then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (config.width, config.height)));
+        let alpha = crate::window::alpha_pass(&gpu, true, &config, target_format);
         rt.transparent = true;
         rt.set_renderer_kind(crate::RendererKind::Gpu);
         rt.set_viewport(self.at.size, scale);
+        let os_drag = match &backing {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            Backing::Layer(_) => crate::drag_out::supported_overlay_backing(true, false, false),
+            #[cfg(x11)]
+            Backing::Xwayland(_) => crate::drag_out::supported_overlay_backing(false, true, false),
+            Backing::Window(window) => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                let is_wayland_toplevel = super::toplevel::is_toplevel(window);
+                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                let is_wayland_toplevel = { let _ = window; false };
+                crate::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
+            }
+        };
+        rt.set_os_drag(os_drag);
         #[cfg(target_os = "macos")]
         let pacing = self.frame_wake.clone().and_then(|wake| {
             let Backing::Window(window) = &backing;
@@ -455,6 +538,11 @@ impl OverlayCore {
         if let Some(h) = &handover && let Err(error) = h.commit() {
             eprintln!("rune: overlay {} DirectComposition commit failed: {error}", self.name);
         }
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        let present_damage = crate::window::damage::overlay_present_damage(
+            matches!(backing, Backing::Layer(_)),
+            crate::window::damage::vulkan_present::presents_rects(&surface),
+        );
         Some(Live {
             #[cfg(target_os = "macos")]
             pacing,
@@ -466,6 +554,8 @@ impl OverlayCore {
             media_keys,
             #[cfg(target_os = "macos")]
             present: None,
+            #[cfg(target_os = "macos")]
+            hidden_drawable: crate::window::HiddenDrawable::Full,
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             materials: crate::system_material::windows::Materials::new(),
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -473,11 +563,17 @@ impl OverlayCore {
             // A new swap chain holds none of ours, and its waitable object is its own.
             #[cfg(target_os = "windows")]
             slot: Slot::default(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             poll_pace: crate::window::poll_pace::PollPace::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_backdrop: None,
-            a11y, alpha, surface, config, backing, scale,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            wayland_present: None,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            wayland_present_probed: false,
+            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+            present_damage,
+            a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,
         })
     }
 
@@ -488,8 +584,24 @@ impl OverlayCore {
             return;
         }
         live.scale = scale;
-        let max_dim = gpu.device.limits().max_texture_dimension_2d;
-        (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        for effect in crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Release) {
+            match effect {
+                crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
+            }
+        }
+        let max_dim = crate::window::max_surface_dim(Some(gpu));
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Backing::Layer(layer) = &mut live.backing {
+            let layer_scale = layer.current_scale();
+            layer.apply_scale_and_size(self.at.size, layer_scale);
+            (live.config.width, live.config.height) = layer_scale.buffer_size(self.at.size, max_dim);
+        } else {
+            (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        }
         live.settle();
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; on failure `surface_refused` -> `release` resets the slot.
@@ -502,8 +614,13 @@ impl OverlayCore {
             }
             return;
         }
+        self.meter.configured();
         #[cfg(target_os = "macos")]
-        crate::platform::macos::sync_contents_scale(&live.surface, scale);
+        {
+            let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+            crate::platform::macos::sync_contents_scale(&live.surface, scale);
+        }
+        live.reset_damage();
         if let Some(alpha) = &mut live.alpha {
             alpha.resize(&gpu.device, (live.config.width, live.config.height));
         }
@@ -515,6 +632,12 @@ impl OverlayCore {
     }
 }
 
+/// Physical drawable size for a new overlay surface, each edge clamped to `1..=max_dim` (the
+/// device's 2D texture limit, `window::max_surface_dim`) as a window's first surface is.
+pub(crate) fn overlay_surface_size(size: (f32, f32), scale: f32, max_dim: u32) -> (u32, u32) {
+    crate::window::drawable_size(None, ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32), max_dim)
+}
+
 /// Physical drawable size for an overlay rescale, clamped to `1..=max_dim`.
 pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -> (u32, u32) {
     let max_dim = max_dim.max(1);
@@ -524,11 +647,16 @@ pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -
 
 impl Drop for OverlayCore {
     fn drop(&mut self) {
-        self.prepare_clean_gpu_drop();
+        self.terminal_loss.disconnect_wake();
+        // Only an overlay's own device detaches it: the latch is the app's, shared with a window
+        // that may still be drawing, so an overlay with no device leaves it armed.
+        if let Some(gpu) = self.gpu.as_ref() {
+            self.terminal_loss.prepare_clean_gpu_drop(Some(gpu));
+        }
         self.close_tokens();
         self.clear_screen_transform();
         self.drop_injected_pointers();
-        *self.shared.native.lock().unwrap() = Default::default();
+        *crate::sync::lock_unpoisoned(&self.shared.native) = Default::default();
         self.set_availability(Availability::Unavailable);
         self.release();
         // Drop the renderer before polling a shared device so finished work retires its
@@ -543,12 +671,35 @@ impl Drop for OverlayCore {
 }
 
 impl OverlayCore {
+    #[cfg(target_os = "macos")]
+    pub(super) fn shrink_hidden_drawable(&mut self) {
+        let Some(live) = self.surface.live_mut() else { return };
+        for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Hide) {
+            if effect == crate::window::HiddenDrawableEffect::Shrink {
+                crate::platform::macos::set_drawable_size(&live.surface, 1, 1);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn restore_hidden_drawable(&mut self) {
+        let Some(live) = self.surface.live_mut() else { return };
+        for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Wake) {
+            if effect == crate::window::HiddenDrawableEffect::Restore {
+                crate::platform::macos::set_drawable_size(&live.surface, live.config.width, live.config.height);
+            }
+        }
+    }
+
     /// Its surface refused a new configuration: the overlay hides and drops it, so wgpu never
     /// panics on its next drawable. The next show tries a new one.
     pub(super) fn surface_refused(&mut self, app: &mut dyn OverlayApp, reason: String) {
         self.drain_tokens_none();
         self.hide(app);
+        self.discard_after_presented_on_hide(app);
         self.release();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        app.rt_mut().clear_wayland_backdrop();
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.fail(app, reason);
@@ -574,6 +725,8 @@ impl OverlayCore {
                 let Live {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     wayland_backdrop,
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    wayland_present,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                     materials,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -582,9 +735,9 @@ impl OverlayCore {
                 } = live;
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 drop(materials);
-                // Destroy per-surface Wayland blur proxy strictly before `backing`'s `wl_surface`.
+                // Destroy per-surface Wayland proxies strictly before `backing`'s `wl_surface`.
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                drop(wayland_backdrop);
+                drop((wayland_present, wayland_backdrop));
                 drop(alpha);
                 drop(surface);
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -602,12 +755,16 @@ impl OverlayCore {
             self.native.take();
             self.backdrop_tracker = Default::default();
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.x11.take();
+        self.files = Default::default();
+        #[cfg(x11)]
+        {
+            self.x11.take();
+            self.x11_drag_window.take();
+        }
         drop(backing);
         self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
         self.position_owner.step(input::PositionEvent::WindowReleased);
         self.clear_screen_transform();
-        self.shared.native.lock().unwrap().0 = None;
+        crate::sync::lock_unpoisoned(&self.shared.native).0 = None;
     }
 }

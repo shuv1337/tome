@@ -88,26 +88,12 @@ pub(super) fn shell<S: 'static>(sh: &Rc<Shared<S>>, s: &S, depth: usize) -> El {
     }
     let resizing = st.resize.as_ref().is_some_and(|r| r.depth == depth);
     if st.edge_hover == Some(depth) || resizing {
-        let caption = look.resize_caption();
-        shell = shell.child(
-            text(sh.labels.width.clone())
-                .key(keys::caption(&key))
-                .role("tooltip")
-                .font(look.kit.ty.small)
-                .color(caption.ink)
-                .px(look.space.sm)
-                .py(look.space.xxs)
-                .radius(look.round(look.kit.radius.sm))
-                .fill(caption.fill)
-                .border(tokens::caption_border(look), look.kit.c.border_base)
-                .pin(
-                    None,
-                    Some(tokens::header_height(look) + look.space.sm),
-                    Some(EDGE_REACH + look.space.xs),
-                    None,
-                )
-                .paint_order(2),
-        );
+        shell = shell.child(width_caption(
+            sh.labels.width.clone(),
+            &key,
+            (w - EDGE_REACH - 2.0 * look.space.xs).max(0.0),
+            look,
+        ));
     }
     if st.drop_column() == Some(depth) {
         shell = shell.child(
@@ -128,6 +114,29 @@ pub(super) fn shell<S: 'static>(sh: &Rc<Shared<S>>, s: &S, depth: usize) -> El {
         );
     }
     shell
+}
+
+fn width_caption(label: String, key: &str, max_w: f32, look: &Look) -> El {
+    let caption = look.resize_caption();
+    row()
+        .pin(None, Some(0.0), Some(EDGE_REACH + look.space.xs), None)
+        .h(tokens::header_height(look))
+        .max_w(max_w)
+        .items_center()
+        .paint_order(2)
+        .child(
+            text(label)
+                .key(keys::caption(key))
+                .role("tooltip")
+                .font(look.kit.ty.small)
+                .color(caption.ink)
+                .truncate()
+                .px(look.space.sm)
+                .py(look.space.xxs)
+                .radius(look.round(look.kit.radius.sm))
+                .fill(caption.fill)
+                .border(tokens::caption_border(look), look.kit.c.border_base),
+        )
 }
 
 fn shell_motions(animated: bool, entrance: Entrance) -> (Transition, Transition) {
@@ -210,26 +219,17 @@ fn edge<S: 'static>(sh: &Rc<Shared<S>>, st: &ColumnsState, spec: EdgeSpec<'_>, l
         .cursor(Cursor::ResizeColumn)
         .a11y_hidden()
         .paint_order(1);
-    if overlaps_window_edge
-        && (st.edge_lit == Some(depth) || st.edge_hover == Some(depth) || resizing)
-    {
+    if overlaps_window_edge {
+        // The east window resize band sits above the frame; the trailing column edge must stay
+        // raised while overlapping it, otherwise the band blocks hover/press from ever reaching it.
         handle = handle.raise();
     }
     handle = handle
         .hover_group()
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
-            let Some(depth) = depth_of(&lit, s, serial) else {
-                return;
-            };
-            let st = (lit.parts_mut)(s).state;
-            if inside {
-                st.edge_lit = Some(depth);
-            } else if st.edge_lit == Some(depth) {
-                st.edge_lit = None;
-            }
-            if depth + 1 != st.columns.len() {
-                tx.live_only();
+            if let Some(depth) = depth_of(&lit, s, serial) {
+                set_edge_lit((lit.parts_mut)(s).state, depth, inside, tx);
             }
         })
         .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
@@ -250,6 +250,19 @@ fn edge<S: 'static>(sh: &Rc<Shared<S>>, st: &ColumnsState, spec: EdgeSpec<'_>, l
         );
     }
     handle
+}
+
+fn set_edge_lit(st: &mut ColumnsState, depth: usize, inside: bool, tx: &mut Tx) {
+    if inside {
+        st.edge_lit = Some(depth);
+    } else if st.edge_lit == Some(depth) {
+        st.edge_lit = None;
+    }
+    if depth + 1 == st.columns.len() {
+        // The last column's edge lights the adjacent preview divider in the host's poll.
+        tx.wake_after(std::time::Duration::ZERO);
+    }
+    tx.live_only();
 }
 
 fn resize<S: 'static>(
@@ -287,32 +300,49 @@ fn resize<S: 'static>(
                 depth,
                 start,
                 live: start,
+                scroll: st.strip_offset(),
             });
         }
         Phase::Move => {
-            let st = (sh.parts_mut)(s).state;
+            let p = (sh.parts_mut)(s);
+            let st = p.state;
             let cap = st.cap();
             if let Some(r) = st.resize.as_mut().filter(|r| r.depth == depth) {
                 tx.instant();
                 r.live = width::dragged(r.start, d.dx, scale, cap);
+                let scroll = r.scroll;
+                st.keep_resize_offset(p.look, scroll);
             }
         }
-        Phase::Up => {
-            let st = (sh.parts_mut)(s).state;
-            let Some(r) = st.resize.take().filter(|r| r.depth == depth) else {
-                return;
-            };
-            if d.cancelled() {
-                tx.instant();
-                return;
-            }
-            // A click that moved nothing still settles the width under the area, and spreads.
-            let w = width::dragged(r.start, d.dx, scale, st.cap());
-            st.spread(w);
-            tx.motion(MOTION);
-            sh.emit(s, ColumnsIntent::Width(w), tx);
-        }
+        Phase::Up => release_resize(sh, s, depth, d, scale, tx),
     }
+}
+
+fn release_resize<S: 'static>(
+    sh: &Rc<Shared<S>>,
+    s: &mut S,
+    depth: usize,
+    d: &Drag,
+    scale: f32,
+    tx: &mut Tx,
+) {
+    let p = (sh.parts_mut)(s);
+    let st = p.state;
+    let Some(r) = st.resize.take().filter(|r| r.depth == depth) else {
+        return;
+    };
+    st.resize_released = Some(st.now);
+    if d.cancelled() {
+        st.keep_resize_offset(p.look, r.scroll);
+        tx.instant();
+        return;
+    }
+    // A click that moved nothing still settles the width under the area, and spreads.
+    let w = width::dragged(r.start, d.dx, scale, st.cap());
+    st.spread(w);
+    st.keep_resize_offset(p.look, r.scroll);
+    tx.motion(MOTION);
+    sh.emit(s, ColumnsIntent::Width(w), tx);
 }
 
 fn autofit<S: 'static>(sh: &Rc<Shared<S>>, s: &mut S, depth: usize, scale: f32, tx: &mut Tx) {
@@ -321,8 +351,9 @@ fn autofit<S: 'static>(sh: &Rc<Shared<S>>, s: &mut S, depth: usize, scale: f32, 
         let drawn = fit::content_width(p.sources, p.state, p.look, depth);
         width::fitted(drawn, scale, p.state.cap())
     };
-    let st = (sh.parts_mut)(s).state;
-    st.set_column_width(depth, w);
+    let p = (sh.parts_mut)(s);
+    p.state.set_column_width(depth, w);
+    p.state.reveal_active(p.look, tx);
     tx.motion(MOTION);
     sh.emit(s, ColumnsIntent::Width(w), tx);
 }
@@ -340,12 +371,29 @@ fn title_label(
         .color(color)
         .truncate_middle()
         .shrink()
-        .grow(1.0)
         .min_w(0.0);
     match described {
         Some(described) => label.role("label").label(title).description(described),
         None => label.a11y_hidden(),
     }
+}
+
+fn header_heading(label: El, truncated: Option<&str>, key: &str, look: &Look) -> El {
+    let mut heading = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(look.space.xs)
+        .items_center()
+        .child(label);
+    if let Some(message) = truncated {
+        heading = heading.child(crate::header::warning_icon(
+            look,
+            keys::truncated(key),
+            message,
+        ));
+    }
+    heading
 }
 
 pub(super) fn header<S: 'static>(sh: &Rc<Shared<S>>, s: &S, depth: usize, serial: u64) -> El {
@@ -359,6 +407,8 @@ pub(super) fn header<S: 'static>(sh: &Rc<Shared<S>>, s: &S, depth: usize, serial
     let targeted = depth == st.targeted();
     let loading = depth < p.sources.len() && p.sources.loading(depth);
     let spinner = depth < p.sources.len() && p.sources.spinner(depth);
+    let truncated = (depth < p.sources.len() && p.sources.truncated(depth))
+        .then_some(sh.labels.truncated.as_str());
     let title = if depth < p.sources.len() {
         p.sources.title(depth).to_owned()
     } else {
@@ -373,6 +423,7 @@ pub(super) fn header<S: 'static>(sh: &Rc<Shared<S>>, s: &S, depth: usize, serial
     } else {
         tokens::header_inactive_title_color(look)
     };
+    let label = title_label(title, described, &key, look, color);
     let mut bar = row()
         .key(keys::header(&key))
         .w_full()
@@ -385,7 +436,7 @@ pub(super) fn header<S: 'static>(sh: &Rc<Shared<S>>, s: &S, depth: usize, serial
             [0.0, 0.0, tokens::edge_width(look), 0.0],
             tokens::fade(look, k.c.std_border, tokens::edge_opacity(look)),
         )
-        .child(title_label(title, described, &key, look, color));
+        .child(header_heading(label, truncated, &key, look));
     if header_active {
         bar = bar.fill(tokens::header_fill(look)).child(
             el().key(keys::indicator(&key))
@@ -448,8 +499,8 @@ fn header_controls<S: 'static>(sh: &Rc<Shared<S>>, s: &S, cx: HeaderCx, serial: 
                     }
                 })
                 .build(&look.accent_icon_kit())
-                .focusable(false)
-                .no_focus_ring()
+                .press_on_return()
+                .tab_index(-1)
                 .key(keys::close(&key)),
         );
         any = true;

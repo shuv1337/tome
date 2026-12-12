@@ -51,7 +51,7 @@ pub enum Kind {
     TypeToSearchShadowed,
     TextFieldLimit(FieldLimit),
     ContextOverlap(Command),
-    ReservedByGtk,
+    ReservedByFileList,
     /// A key an input method needs while a text field has focus.
     InputMethodKey,
     ChooserMnemonic,
@@ -87,7 +87,7 @@ impl Kind {
             Self::Duplicate(_)
             | Self::ShadowsChordGroup(_)
             | Self::ShiftedSortStep
-            | Self::ReservedByGtk
+            | Self::ReservedByFileList
             | Self::InputMethodKey
             | Self::FixedKey(_)
             | Self::NeverMatches
@@ -193,8 +193,8 @@ fn top_level_findings(mine: Side, scope: Scope, policy: Policy, findings: &mut F
     if type_to_search_shadows(mine, scope, policy, shipped) {
         findings.add(Kind::TypeToSearchShadowed);
     }
-    if in_list_views && GTK_OWNED.iter().any(|key| overlaps(*key, candidate)) {
-        findings.add(Kind::ReservedByGtk);
+    if in_list_views && SELECTION_KEYS.iter().any(|key| overlaps(*key, candidate)) {
+        findings.add(Kind::ReservedByFileList);
     }
     if in_text_fields && needs_input_method(candidate, shipped) {
         findings.add(Kind::InputMethodKey);
@@ -479,7 +479,6 @@ const TENXER_PASSES: &[Command] = &[
     REFRESH,
     SEARCH,
     SETTINGS,
-    TERMINAL,
     UNDO,
     REDO,
     FOCUS_NEXT,
@@ -528,10 +527,6 @@ const TOLERATED: &[(Command, Modifiers, Tables)] = &[
     (PROPERTIES, SUPER, Tables::Both),
     (CHOOSE_FOLDER, SUPER, Tables::Both),
     (PREVIEW, SHIFT_SUPER, Tables::Default),
-    (HISTORY_BACK, SHIFT_SUPER, Tables::Default),
-    (HISTORY_FORWARD, SHIFT_SUPER, Tables::Default),
-    (PARENT_FOLDER, SHIFT_SUPER, Tables::Both),
-    (HOME_FOLDER, SHIFT_SUPER, Tables::Both),
     (OPEN_IN_NEW_TAB, SHIFT, Tables::Both),
     (PAGE_UP, SUPER, Tables::Default),
     (PAGE_DOWN, SUPER, Tables::Default),
@@ -539,6 +534,14 @@ const TOLERATED: &[(Command, Modifiers, Tables)] = &[
     (MOVE_TO_TRASH, DELETE_HELD, Tables::Default),
     (DELETE_PERMANENTLY, DELETE_HELD, Tables::Default),
     (COMPLETE, SHIFT, Tables::Both),
+];
+
+/// Modifiers tolerated only when matching one of the command's shipped defaults.
+const TOLERATED_ON_DEFAULTS: &[(Command, Modifiers, Tables)] = &[
+    (HISTORY_BACK, SHIFT, Tables::Default),
+    (HISTORY_FORWARD, SHIFT, Tables::Default),
+    (PARENT_FOLDER, SHIFT, Tables::Both),
+    (HOME_FOLDER, SHIFT, Tables::Both),
 ];
 
 /// Commands a stage matches while a text field has focus.
@@ -599,7 +602,7 @@ const IN_DEFAULT_TEXT_FIELDS: &[Command] = &[
 
 const READ_UNBOUND: &[(Command, Map)] = &[(COPY_PATH, Map::Tenxer)];
 
-const GTK_OWNED: [Binding; 9] = [
+const SELECTION_KEYS: [Binding; 9] = [
     SELECTION_TOGGLE,
     EXTEND_UP,
     EXTEND_DOWN,
@@ -668,12 +671,20 @@ impl Side {
     }
 
     fn tolerated_by_surfaces(self) -> Modifiers {
-        TOLERATED
-            .iter()
-            .filter(|(command, _, tables)| *command == self.command && tables.include(self.map))
-            .fold(Modifiers::empty(), |held, (_, modifiers, _)| {
-                held.union(*modifiers)
-            })
+        let from = |entries: &[(Command, Modifiers, Tables)]| {
+            entries
+                .iter()
+                .filter(|(command, _, tables)| *command == self.command && tables.include(self.map))
+                .fold(Modifiers::empty(), |held, (_, modifiers, _)| {
+                    held.union(*modifiers)
+                })
+        };
+        let on_all = from(TOLERATED);
+        if self.command.defaults(self.map).contains(&self.binding) {
+            on_all.union(from(TOLERATED_ON_DEFAULTS))
+        } else {
+            on_all
+        }
     }
 }
 
@@ -1064,3 +1075,6 @@ fn overlaps(first: Binding, second: Binding) -> bool {
         .difference(second.ignored);
     same_key && first.modifiers & compared == second.modifiers & compared
 }
+
+#[cfg(test)]
+mod tests;

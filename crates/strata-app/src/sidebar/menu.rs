@@ -6,7 +6,7 @@ use rune::{El, PointerPress, Tx};
 use strata_components::{
     context_menu::{ContextMenu, Item, MenuIntent, MenuModel, MenuTarget, Section},
     contract::Point,
-    sidebar::{ItemId, LockState},
+    sidebar::{ItemId, LockState, Step},
 };
 use strata_core::{i18n::tr, model::Location};
 use strata_desktop::settings::Preferences;
@@ -23,9 +23,13 @@ use crate::{
     App,
     commands::{self, On},
     shell,
+    slots::Later,
 };
 
-/// The menu's key: its surface is `sidebar-menu-menu`, its rows `sidebar-menu-item<n>`.
+#[cfg(test)]
+mod tests;
+
+/// The menu's key: its surface is `sidebar-menu-menu`, its rows `sidebar-menu-item-<action>`.
 const KEY: &str = "sidebar-menu";
 
 const MIN_WIDTH: f32 = 230.0;
@@ -76,6 +80,12 @@ pub(super) const EMPTY_TRASH: MenuRow = MenuRow {
 pub(super) const UNLOCK: MenuRow = MenuRow::new("device-unlock", "Unlock", IconName::Lock);
 pub(super) const LOCK: MenuRow = MenuRow::new("device-lock", "Lock", IconName::Unlock);
 pub(super) const MOUNT: MenuRow = MenuRow::new("device-mount", "Mount", IconName::Drive);
+pub(super) const FORMAT: MenuRow = MenuRow {
+    danger: true,
+    ..MenuRow::new("device-format", "Format…", IconName::Shredder)
+};
+pub(super) const SET_LABEL: MenuRow =
+    MenuRow::new("device-set-label", "Set label…", IconName::Rename);
 pub(super) const EJECT: MenuRow = MenuRow::new("device-eject", "Eject", IconName::Eject);
 pub(super) const UNMOUNT: MenuRow = MenuRow::new("device-unmount", "Unmount", IconName::Eject);
 pub(super) const DISCONNECT: MenuRow = MenuRow {
@@ -87,9 +97,13 @@ fn is_trash(item: &ItemId) -> bool {
     matches!(item, ItemId::Place(id) if id == "trash")
 }
 
-pub(super) fn rows(row: &Row, trash: Contents) -> Vec<Vec<MenuRow>> {
+pub(super) fn rows(row: &Row, trash: Contents, chooser: bool) -> Vec<Vec<MenuRow>> {
+    let mut sections = Vec::new();
+    if !chooser {
+        sections.push(vec![OPEN_IN_TAB]);
+    }
     if is_trash(&row.item) {
-        let mut sections = vec![vec![OPEN_IN_TAB], vec![UNPIN, PROPERTIES]];
+        sections.push(vec![UNPIN, PROPERTIES]);
         if trash == Contents::NonEmpty {
             sections.push(vec![EMPTY_TRASH]);
         }
@@ -104,7 +118,8 @@ pub(super) fn rows(row: &Row, trash: Contents) -> Vec<Vec<MenuRow>> {
         actions.push(CUSTOMIZE);
     }
     actions.push(PROPERTIES);
-    vec![vec![OPEN_IN_TAB], actions]
+    sections.push(actions);
+    sections
 }
 
 pub(super) fn device_rows(info: &DeviceMenuInfo, chooser: bool) -> Vec<Vec<MenuRow>> {
@@ -119,7 +134,9 @@ pub(super) fn device_rows(info: &DeviceMenuInfo, chooser: bool) -> Vec<Vec<MenuR
         if info.root.is_some() {
             sections.push(vec![PROPERTIES]);
         }
-        sections.push(vec![DISCONNECT]);
+        if info.can_disconnect {
+            sections.push(vec![DISCONNECT]);
+        }
         return sections;
     }
     let mut sections = Vec::new();
@@ -142,7 +159,13 @@ pub(super) fn device_rows(info: &DeviceMenuInfo, chooser: bool) -> Vec<Vec<MenuR
     if info.can_mount && info.root.is_none() && info.lock != Some(LockState::Locked) {
         actions.push(MOUNT);
     }
-    if info.root.is_some() {
+    if info.can_format {
+        actions.push(FORMAT);
+    }
+    if info.can_label {
+        actions.push(SET_LABEL);
+    }
+    if info.has_properties {
         actions.push(PROPERTIES);
     }
     if !actions.is_empty() {
@@ -159,41 +182,52 @@ fn sections_to_model(sections: Vec<Vec<MenuRow>>) -> MenuModel {
         })
 }
 
-pub(super) fn model(row: &Row, trash: Contents) -> MenuModel {
-    sections_to_model(rows(row, trash))
+pub(super) fn model(row: &Row, trash: Contents, chooser: bool) -> MenuModel {
+    sections_to_model(rows(row, trash, chooser))
 }
 
 /// What a menu was opened on: a place/pin row, or a device row.
 enum Target {
     Place { item: ItemId, location: Location },
-    Device { id: String, root: Option<Location> },
+    Device { id: String },
 }
 
-pub(super) fn open(app: &mut App, item: &ItemId, point: PointerPress, tx: &mut Tx) {
+impl Target {
+    fn anchor_key(&self) -> String {
+        match self {
+            Self::Place { item, .. } => item.key(super::KEY),
+            Self::Device { id } => ItemId::Device(id.clone()).key(super::KEY),
+        }
+    }
+}
+
+pub(super) fn open(app: &mut App, item: &ItemId, point: Option<PointerPress>, tx: &mut Tx) -> bool {
+    let chooser = app.browser.is_chooser_mode();
     let (model, target, opens_trash) = match item {
         ItemId::Device(id) => {
             let Some(info) = app.sidebar.devices.menu_info(id) else {
-                return;
+                return false;
             };
-            let sections = device_rows(&info, app.browser.is_chooser_mode());
+            let sections = device_rows(&info, chooser);
             if sections.is_empty() {
-                return;
+                return false;
             }
             (
                 sections_to_model(sections),
-                Target::Device {
-                    id: info.id,
-                    root: info.root,
-                },
+                Target::Device { id: info.id },
                 false,
             )
         }
         ItemId::Place(_) | ItemId::Pin(_) => {
             let Some(row) = app.sidebar.location_of(item) else {
-                return;
+                return false;
             };
+            let sections = rows(row, app.sidebar.trash.contents, chooser);
+            if sections.is_empty() {
+                return false;
+            }
             (
-                model(row, app.sidebar.trash.contents),
+                sections_to_model(sections),
                 Target::Place {
                     item: item.clone(),
                     location: row.location.clone(),
@@ -204,11 +238,9 @@ pub(super) fn open(app: &mut App, item: &ItemId, point: PointerPress, tx: &mut T
     };
     let by_keys = tx.by_keys();
     let keyboard = by_keys.then(|| app.sidebar.state.row_box(item)).flatten();
-    let pointed = keyboard.unwrap_or([point.x, point.y, 0.0, 0.0]);
-    let at = under(
-        pointed,
-        model.width_with_min(&app.look, min_width(&app.look)),
-    );
+    let pointed = keyboard.unwrap_or_else(|| point.map_or([0.0; 4], |p| [p.x, p.y, 0.0, 0.0]));
+    let at = under(pointed);
+    app.sidebar.menu_focus_fallback = None;
     tx.focus(item.key(super::KEY), by_keys);
     app.sidebar
         .menu
@@ -216,10 +248,37 @@ pub(super) fn open(app: &mut App, item: &ItemId, point: PointerPress, tx: &mut T
     if opens_trash {
         trash::refresh(app);
     }
+    true
 }
 
-fn under([x, y, w, h]: [f32; 4], width: f32) -> Point {
-    Point::new(x + (w - width) / 2.0, y + h)
+fn focused_item(focused: &str) -> Option<ItemId> {
+    let rest = focused.strip_prefix(super::KEY)?.strip_prefix('-')?;
+    rest.strip_prefix("place-")
+        .map(|id| ItemId::Place(id.to_owned()))
+        .or_else(|| {
+            rest.strip_prefix("pin-")
+                .map(|id| ItemId::Pin(id.to_owned()))
+        })
+        .or_else(|| {
+            rest.strip_prefix("device-")
+                .map(|id| ItemId::Device(id.to_owned()))
+        })
+}
+
+/// Opens the context menu of the focused sidebar row, if that row has one.
+pub(crate) fn open_focused(app: &mut App, tx: &mut Tx) -> bool {
+    let Some(item) = tx.focused().and_then(focused_item) else {
+        return false;
+    };
+    if tx.key_repeat() {
+        return true;
+    }
+    open(app, &item, None, tx)
+}
+
+/// The point the menu centres under: the pointer, or the middle of a row's bottom edge.
+fn under([x, y, w, h]: [f32; 4]) -> Point {
+    Point::new(x + w / 2.0, y + h)
 }
 
 /// The probe found the Trash's contents changed: an open Trash menu takes them at once.
@@ -236,8 +295,189 @@ pub(super) fn contents_changed(app: &mut App) {
     let Some(row) = app.sidebar.location_of(item) else {
         return;
     };
-    let model = model(row, app.sidebar.trash.contents);
+    let model = model(
+        row,
+        app.sidebar.trash.contents,
+        app.browser.is_chooser_mode(),
+    );
     app.sidebar.menu.update_model(model);
+}
+
+/// Keeps an open device context menu aligned with `app.sidebar.devices`:
+/// closes it and moves focus to a live target when the device disappears or
+/// loses all actions (such as entering pending release), or updates its model
+/// in place when the device's state changes.
+pub(super) fn devices_changed(app: &mut App, tx: Option<&mut Tx>) {
+    let Some(id) = open_device_id(app) else {
+        return;
+    };
+    let chooser = app.browser.is_chooser_mode();
+    let sections = app
+        .sidebar
+        .devices
+        .menu_info(&id)
+        .filter(|_| sidebar_is_visible(app) && !app.sidebar.state.devices_collapsed)
+        .map(|info| device_rows(&info, chooser))
+        .unwrap_or_default();
+    if sections.is_empty() {
+        close_with_fallback(app, true, tx);
+        return;
+    }
+    let updated = sections_to_model(sections);
+    if app.sidebar.menu.model() != Some(&updated) {
+        app.sidebar.menu.update_model(updated);
+    }
+}
+
+/// Closes an open place or pin context menu if its row is no longer shown,
+/// moving focus to a live target.
+pub(super) fn places_changed(app: &mut App, tx: Option<&mut Tx>) {
+    let Some((item, location)) = open_place_target(app) else {
+        return;
+    };
+    let target = Target::Place { item, location };
+    if live_anchor_key(app, &target).is_none() {
+        close_with_fallback(app, false, tx);
+    }
+}
+
+fn focus_in_menu(tx: &Tx) -> bool {
+    tx.focused().is_some_and(|key| key.starts_with(KEY))
+}
+
+/// Ensures a closing sidebar menu never leaves keyboard focus at `None`,
+/// including when closed outside a `Tx` or after its anchor row unmounted.
+pub(super) fn sync_closed_focus(app: &mut App, tx: &mut Tx) -> bool {
+    if app.sidebar.menu.is_open() {
+        app.sidebar.menu_was_open = true;
+        app.sidebar.menu_focus_fallback = None;
+        return false;
+    }
+    if let Some(prefer_device) = app.sidebar.menu_focus_fallback.take() {
+        app.sidebar.menu_was_open = false;
+        if tx.focused().is_none() || focus_in_menu(tx) {
+            return focus_fallback(app, prefer_device, tx);
+        }
+        return false;
+    }
+    if !app.sidebar.menu_was_open || focus_in_menu(tx) {
+        return false;
+    }
+    app.sidebar.menu_was_open = false;
+    if tx.focused().is_none() {
+        return focus_fallback(app, false, tx);
+    }
+    false
+}
+
+fn open_device_id(app: &App) -> Option<String> {
+    let MenuTarget::Other(target) = app.sidebar.menu.target()? else {
+        return None;
+    };
+    let Target::Device { id } = target.downcast_ref::<Target>()? else {
+        return None;
+    };
+    Some(id.clone())
+}
+
+fn open_place_target(app: &App) -> Option<(ItemId, Location)> {
+    let MenuTarget::Other(target) = app.sidebar.menu.target()? else {
+        return None;
+    };
+    let Target::Place { item, location } = target.downcast_ref::<Target>()? else {
+        return None;
+    };
+    Some((item.clone(), location.clone()))
+}
+
+fn sidebar_is_visible(app: &App) -> bool {
+    app.sidebar.started
+        && !app.chooser.is_confined()
+        && app.sidebar.state.width.shown() != Step::Hidden
+}
+
+fn live_pin_key(app: &App, location: &Location) -> Option<String> {
+    let row = app
+        .sidebar
+        .listed
+        .rows
+        .iter()
+        .find(|row| matches!(row.item, ItemId::Pin(_)) && row.location == *location)?;
+    let visible =
+        !app.sidebar.state.pinned_collapsed || app.sidebar.current.as_ref() == Some(&row.item);
+    visible.then(|| row.item.key(super::KEY))
+}
+
+fn live_anchor_key(app: &App, target: &Target) -> Option<String> {
+    if !sidebar_is_visible(app) {
+        return None;
+    }
+    match target {
+        Target::Device { id } => {
+            if app.sidebar.state.devices_collapsed {
+                return None;
+            }
+            app.sidebar
+                .devices
+                .shown()
+                .iter()
+                .find(|device| device.id == *id && !device.pending)
+                .map(|device| ItemId::Device(device.id.clone()).key(super::KEY))
+        }
+        Target::Place { item, location } => match item {
+            ItemId::Place(_) => app.sidebar.location_of(item).map(|_| item.key(super::KEY)),
+            ItemId::Pin(_) => live_pin_key(app, location),
+            ItemId::Device(_) => None,
+        },
+    }
+}
+
+fn fallback_focus(app: &App, prefer_device: bool) -> Option<String> {
+    if sidebar_is_visible(app) {
+        if prefer_device {
+            if !app.sidebar.state.devices_collapsed
+                && let Some(device) = app.sidebar.devices.shown().iter().find(|d| !d.pending)
+            {
+                return Some(ItemId::Device(device.id.clone()).key(super::KEY));
+            }
+            if !app.sidebar.devices.shown().is_empty() {
+                return Some(super::keys::DEVICES_HEADING.to_owned());
+            }
+        }
+        if let Some(key) = app.sidebar.first_key() {
+            return Some(key);
+        }
+    }
+    shell::view_focus(app).map(str::to_owned)
+}
+
+fn focus_fallback(app: &App, prefer_device: bool, tx: &mut Tx) -> bool {
+    let Some(key) = fallback_focus(app, prefer_device) else {
+        return false;
+    };
+    tx.focus(key, tx.focus_visible() || tx.by_keys());
+    true
+}
+
+fn return_fallback_focus(app: &App, prefer_device: bool, tx: &mut Tx) {
+    if let Some(key) = fallback_focus(app, prefer_device) {
+        tx.return_focus(key, tx.focus_visible() || tx.by_keys());
+    }
+}
+
+fn close_with_fallback(app: &mut App, prefer_device: bool, tx: Option<&mut Tx>) {
+    if app.sidebar.menu.close().is_none() {
+        return;
+    }
+    match tx {
+        Some(tx) => {
+            app.sidebar.menu_focus_fallback = None;
+            focus_fallback(app, prefer_device, tx);
+        }
+        None => {
+            app.sidebar.menu_focus_fallback = Some(prefer_device);
+        }
+    }
 }
 
 /// The menu's anchor, with its surfaces in `layer` while it is open.
@@ -247,10 +487,37 @@ pub(super) fn element(app: &App, layer: &mut Vec<El>) -> El {
         |app: &App| &app.sidebar.menu,
         |app: &mut App| &mut app.sidebar.menu,
     )
-    .name(String::new())
+    .name(tr("Context menu"))
     .min_width(min_width(&app.look))
     .on_intent(chosen)
+    .on_dismiss_tx(dismissed)
     .build(app, &app.look, layer)
+}
+
+fn dismissed(app: &mut App, target: MenuTarget, tx: &mut Tx) {
+    let MenuTarget::Other(target) = target else {
+        return;
+    };
+    let Some(target) = target.downcast_ref::<Target>() else {
+        return;
+    };
+    let original = target.anchor_key();
+    match live_anchor_key(app, target) {
+        Some(live) if live == original => {}
+        Some(live) => tx.focus(live, tx.focus_visible() || tx.by_keys()),
+        None => {
+            focus_fallback(app, matches!(target, Target::Device { .. }), tx);
+        }
+    }
+}
+
+fn ensure_focus_after_action(app: &App, target: &Target, tx: &mut Tx) {
+    let original = target.anchor_key();
+    match live_anchor_key(app, target) {
+        Some(live) if live == original => {}
+        Some(live) => tx.return_focus(live, tx.focus_visible() || tx.by_keys()),
+        None => return_fallback_focus(app, matches!(target, Target::Device { .. }), tx),
+    }
 }
 
 /// A row of the menu was chosen; the menu has closed.
@@ -270,27 +537,44 @@ fn chosen(app: &mut App, intent: MenuIntent, tx: &mut Tx) {
                 commands::run(app, &action, On::Place(location.clone()), tx);
             }
         }
-        Target::Device { id, root } => chosen_device(app, (id, root.as_ref()), &action, tx),
+        Target::Device { id } => {
+            chosen_device(app, id, &action, tx);
+        }
     }
+    ensure_focus_after_action(app, target, tx);
 }
 
-fn chosen_device(app: &mut App, (id, root): (&str, Option<&Location>), action: &str, tx: &mut Tx) {
+fn chosen_device(app: &mut App, id: &str, action: &str, tx: &mut Tx) {
+    let Some(info) = app.sidebar.devices.menu_info(id) else {
+        return;
+    };
+    if info.pending {
+        return;
+    }
     match action {
         action if action == OPEN_IN_TAB.id => {
-            if let Some(root) = root {
-                commands::run(app, OPEN_IN_TAB.id, On::Place(root.clone()), tx);
+            if let Some(root) = info.root {
+                commands::run(app, OPEN_IN_TAB.id, On::Place(root), tx);
             }
         }
         action if action == PROPERTIES.id => {
-            if let Some(root) = root {
-                commands::run(app, PROPERTIES.id, On::Place(root.clone()), tx);
+            if info.network {
+                if let Some(root) = info.root {
+                    commands::run(app, PROPERTIES.id, On::Place(root), tx);
+                }
+            } else {
+                devices::open_properties(app, id, tx);
             }
         }
+        action if action == SET_LABEL.id => devices::open_set_label(app, id, tx),
+        action if action == FORMAT.id => devices::open_format(app, id, tx),
         action if action == UNLOCK.id => devices::unlock(app, id),
         action if action == LOCK.id => devices::lock(app, id),
         action if action == MOUNT.id => devices::mount(app, id),
         action if action == EJECT.id || action == UNMOUNT.id => devices::release(app, id, tx),
-        action if action == DISCONNECT.id => devices::disconnect(app, id, tx),
+        action if action == DISCONNECT.id && info.can_disconnect => {
+            devices::disconnect(app, id, tx);
+        }
         _ => {}
     }
 }
@@ -300,12 +584,10 @@ fn unpin(app: &mut App, item: &ItemId, location: &Location, tx: &mut Tx) {
         ItemId::Place(id) => {
             let id = id.clone();
             shell::saved(app).change(|settings| hide_place(settings, &id));
-            relist(app);
-            if let Some(key) = app.sidebar.first_key() {
-                tx.focus(&key, tx.by_keys());
-            }
+            relist(app, Some(tx));
+            focus_fallback(app, false, tx);
         }
-        ItemId::Pin(_) => unpin_location(location.clone()),
+        ItemId::Pin(_) => unpin_location(app.sidebar.later.clone(), location.clone()),
         ItemId::Device(_) => {}
     }
 }
@@ -328,16 +610,12 @@ fn hide_place(settings: &mut Preferences, id: &str) {
     *shown = false;
 }
 
-fn unpin_location(location: Location) {
+fn unpin_location(later: Later<App>, location: Location) {
     let edit = move |contents: &[u8]| {
         let mut places = bookmarks::parse_pinned_places(contents);
         let before = places.len();
         places.retain(|(pinned, _)| *pinned != location);
         (places.len() != before).then(|| bookmarks::serialize_pinned_places(&places).into_bytes())
     };
-    glib::MainContext::default().spawn_local(async move {
-        if let Err(error) = bookmarks::update(edit).await {
-            tracing::warn!(%error, "the pinned folders could not be saved");
-        }
-    });
+    super::update_bookmarks_or_report(later, edit);
 }

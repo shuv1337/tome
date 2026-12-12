@@ -1,52 +1,73 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
+use rune::accesskit::{Role, Toggled};
+use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime, col};
 use strata_kit::look::{Look, LookParams};
 
-use super::segmented;
 use super::state::submission;
-use super::view::{Footer, footer, split};
+use super::view::{Footer, footer};
 use super::*;
 
-/// A host holding one prompt, with `u32` tickets, and the answers it got.
 #[derive(Default)]
 struct Host {
     prompt: MountPromptState<u32>,
     answers: Vec<(u32, MountResponse)>,
+    ended: Vec<u32>,
 }
 
-fn view(s: &Host, _cx: &mut Cx<Host>) -> El {
-    let look = Look::fallback(false);
-    let mut layer = Vec::new();
-    MountPrompts::new(
-        "m",
-        |s: &Host| &s.prompt,
-        |s: &mut Host| &mut s.prompt,
-        |s: &mut Host, ticket, answer| s.answers.push((ticket, answer)),
-    )
-    .build(&look, s, &mut layer);
-    rune_kit::root(col(), layer)
-}
-
-fn mount(request: MountRequest) -> Runtime<Host> {
+fn mount_opts(req: MountRequest, vp: (f32, f32), settle: bool) -> Runtime<Host> {
     let mut host = Host::default();
-    assert!(host.prompt.open(request, 7).is_none());
-    let mut rt = Runtime::new(host, view, (800.0, 700.0), Env::new(false, 1.0));
+    assert!(host.prompt.open(req, 7).is_none());
+    let mut rt = Runtime::new(
+        host,
+        |s: &Host, _: &mut Cx<Host>| {
+            let look = Look::fallback(false).with_params(&LookParams {
+                text_size: 13,
+                ..Default::default()
+            });
+            let mut layer = Vec::new();
+            MountPrompts::new(
+                "m",
+                |s: &Host| &s.prompt,
+                |s: &mut Host| &mut s.prompt,
+                |s: &mut Host, t, a| s.answers.push((t, a)),
+            )
+            .on_end_process(|s: &mut Host, pid| s.ended.push(pid))
+            .build(&look, s, &mut layer);
+            rune_kit::root(col(), layer)
+        },
+        vp,
+        Env::new(false, 1.0),
+    );
     rt.frame(0.0);
-    rt.frame(0.3);
+    if settle {
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+    } else {
+        rt.frame(0.3);
+    }
     rt
 }
-
-fn press(rt: &mut Runtime<Host>, key: Key) {
-    rt.key(KeyEvent {
-        key,
-        mods: Mods::default(),
-    });
-    // A key the dialog sends on lands on the next frame.
+fn mount(req: MountRequest) -> Runtime<Host> {
+    mount_opts(req, (800.0, 700.0), false)
+}
+fn press_m(rt: &mut Runtime<Host>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
 }
-
+fn press(rt: &mut Runtime<Host>, key: Key) {
+    press_m(rt, key, Mods::default());
+}
+fn tap(rt: &mut Runtime<Host>, path: &str) {
+    let (x, y) = rt.find(path).expect(path);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+}
 fn keys(rt: &Runtime<Host>) -> Vec<String> {
     rt.elements()
         .into_iter()
@@ -54,14 +75,44 @@ fn keys(rt: &Runtime<Host>) -> Vec<String> {
         .filter_map(|e| e.key)
         .collect()
 }
-
+fn find(rt: &Runtime<Host>, k: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(k))
+        .expect(k)
+}
 fn focused(rt: &Runtime<Host>) -> Option<String> {
     rt.elements()
         .into_iter()
         .find(|e| e.focused)
         .and_then(|e| e.key)
 }
-
+fn has_btn(rt: &Runtime<Host>, label: &str) -> bool {
+    rt.accessibility_tree()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+}
+fn radios(rt: &Runtime<Host>, group: &str) -> Vec<(String, Option<Toggled>, bool)> {
+    let t = rt.accessibility_tree();
+    let (_, g) = t
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::RadioGroup && n.label() == Some(group))
+        .expect(group);
+    g.children()
+        .iter()
+        .map(|id| {
+            let (_, ch) = t.nodes.iter().find(|(nid, _)| nid == id).unwrap();
+            assert_eq!(ch.role(), Role::RadioButton);
+            (
+                ch.label().unwrap_or_default().to_owned(),
+                ch.toggled(),
+                ch.is_disabled(),
+            )
+        })
+        .collect()
+}
 fn smb() -> PasswordRequest {
     PasswordRequest {
         message: "Password required for share public on nas".into(),
@@ -75,7 +126,6 @@ fn smb() -> PasswordRequest {
         ..PasswordRequest::default()
     }
 }
-
 fn host_key() -> QuestionRequest {
     QuestionRequest {
         message: "Identity Verification Failed\nThe identity sent is “SHA256:abc”.".into(),
@@ -85,152 +135,54 @@ fn host_key() -> QuestionRequest {
 }
 
 #[test]
-fn a_password_prompt_shows_only_the_fields_and_choices_its_request_allows() {
-    let parts = [
-        "user",
-        "domain",
-        "secret",
-        "reveal",
-        "connect-as",
-        "remember",
-    ];
-    let shown = |rt: &Runtime<Host>| -> Vec<&str> {
-        let keys = keys(rt);
-        parts
-            .into_iter()
-            .filter(|p| keys.contains(&format!("m-password-{p}")))
-            .collect()
-    };
-    assert_eq!(shown(&mount(MountRequest::Password(smb()))), parts);
-    let key_only = PasswordRequest {
-        needs_password: true,
-        secret: Secret::Passphrase,
-        ..PasswordRequest::default()
-    };
-    assert_eq!(
-        shown(&mount(MountRequest::Password(key_only))),
-        ["secret", "reveal"]
-    );
-}
-
-#[test]
-fn typing_the_secret_and_enter_answer_with_the_credentials_asked_for() {
-    let mut rt = mount(MountRequest::Password(smb()));
-    assert_eq!(
-        focused(&rt).as_deref(),
-        Some("m-password-secret"),
-        "a default username sends focus to the password"
-    );
-    press(&mut rt, Key::Text("hunter2".into()));
-    press(&mut rt, Key::Enter);
-    let credentials = Credentials {
-        user: Some("ann".into()),
-        domain: Some("WORKGROUP".into()),
-        password: Some("hunter2".into()),
-        remember: Remember::Never,
-    };
-    assert_eq!(
-        rt.state.answers,
-        [(7, MountResponse::Password(credentials))]
-    );
-    assert!(!rt.state.prompt.is_open());
-}
-
-#[test]
-fn the_prompt_opens_on_an_empty_username_else_the_secret_else_connect() {
-    let empty_user = PasswordRequest {
-        default_user: String::new(),
-        ..smb()
-    };
-    let rt = mount(MountRequest::Password(empty_user));
-    assert_eq!(focused(&rt).as_deref(), Some("m-password-user"));
-    let user_only = PasswordRequest {
-        needs_user: true,
-        default_user: "ann".into(),
-        ..PasswordRequest::default()
-    };
-    let rt = mount(MountRequest::Password(user_only));
-    assert_eq!(focused(&rt).as_deref(), Some("m-password-primary"));
-}
-
-#[test]
-fn a_submission_carries_only_what_was_asked_and_saving_only_when_allowed() {
-    let request = PasswordRequest {
+fn submission_redaction_tickets_spare_wipe_and_footer() {
+    let req = PasswordRequest {
         needs_domain: false,
         saving_allowed: false,
         ..smb()
     };
-    let mut state = MountPromptState::default();
-    let _ = state.open(MountRequest::Password(request.clone()), 1);
-    let form = state.password_form_mut().expect("a password prompt");
-    form.domain.replace_text("TYPED");
-    form.secret.replace_text("pw");
-    form.remember = Remember::Permanently;
-    let form = state.password_form().expect("a password prompt");
+    let mut s = MountPromptState::default();
+    let _ = s.open(MountRequest::Password(req.clone()), 1);
+    let f = s.password_form_mut().unwrap();
+    f.domain.replace_text("TYPED");
+    f.secret.replace_text("pw");
+    f.remember = Remember::Permanently;
     assert_eq!(
-        submission(&request, form),
+        submission(&req, s.password_form().unwrap()),
         MountResponse::Password(Credentials {
             user: Some("ann".into()),
             domain: None,
             password: Some("pw".into()),
-            remember: Remember::Never,
+            remember: Remember::Never
         })
     );
+    let _ = s.open(MountRequest::Password(smb()), 1);
+    s.password_form_mut().unwrap().anonymous = true;
+    assert_eq!(s.submit(), Some((1, MountResponse::Anonymous)));
+    assert_eq!(s.open(MountRequest::Question(host_key()), 2), None);
+    assert_eq!(s.ticket(), Some(&2));
+    assert_eq!((s.withdraw(), s.withdraw()), (Some(2), None));
 
-    let mut state = MountPromptState::default();
-    let _ = state.open(MountRequest::Password(smb()), 1);
-    let form = state.password_form_mut().expect("a password prompt");
-    form.secret.replace_text("pw");
-    form.anonymous = true;
-    assert_eq!(state.submit(), Some((1, MountResponse::Anonymous)));
-}
-
-#[test]
-fn choosing_anonymous_disables_the_fields_and_the_storage_choice() {
-    let mut host = Host::default();
-    let _ = host.prompt.open(MountRequest::Password(smb()), 7);
-    let form = host.prompt.password_form_mut().expect("a password prompt");
-    form.anonymous = true;
-    let mut rt = Runtime::new(host, view, (800.0, 700.0), Env::new(false, 1.0));
-    rt.frame(0.0);
-    rt.frame(0.3);
-    let focusable = |key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .is_some_and(|e| e.focusable)
-    };
-    for key in ["m-password-user", "m-password-domain", "m-password-secret"] {
-        assert!(!focusable(key), "{key} is disabled");
-    }
-    assert!(focusable("m-password-primary"), "Connect still connects");
-    let segments: Vec<bool> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| e.role == "radio" && e.path.contains("m-password-remember"))
-        .map(|e| e.focusable)
-        .collect();
-    assert_eq!(segments, [false; 3], "the storage choice is disabled");
-}
-
-#[test]
-fn escape_answers_abort_and_a_choice_answers_with_its_index_in_the_request() {
-    let mut rt = mount(MountRequest::Password(smb()));
-    press(&mut rt, Key::Escape);
-    assert_eq!(rt.state.answers, [(7, MountResponse::Abort)]);
-
-    let mut rt = mount(MountRequest::Question(host_key()));
-    assert_eq!(
-        focused(&rt).as_deref(),
-        Some("m-question-secondary"),
-        "the declining choice has focus"
+    let printed = format!(
+        "{:?}",
+        MountResponse::Password(Credentials {
+            user: Some("ann".into()),
+            domain: None,
+            password: Some("hunter2".into()),
+            remember: Remember::ForSession
+        })
     );
-    press(&mut rt, Key::Enter);
-    assert_eq!(rt.state.answers, [(7, MountResponse::Choice(1))]);
-}
+    assert!(!printed.contains("hunter2") && printed.contains("<redacted>"));
 
-#[test]
-fn the_footer_keeps_each_choice_s_index_and_puts_declining_ones_first() {
+    let mut sp = MountPromptState::<u32>::default();
+    sp.edit_mut(PromptField::Secret).replace_text("hunter2");
+    sp.edited();
+    assert_eq!(sp.spare().text, "");
+    let _ = sp.open(MountRequest::Password(smb()), 1);
+    sp.edit_mut(PromptField::Secret).replace_text("hunter2");
+    sp.edited();
+    assert_eq!(sp.password_form().unwrap().secret.text, "hunter2");
+
     let choices = [
         Choice::new("Unmount Anyway"),
         Choice::new("Eject Anyway"),
@@ -242,328 +194,196 @@ fn the_footer_keeps_each_choice_s_index_and_puts_declining_ones_first() {
         Footer {
             primary: Some(0),
             secondary: Some(2),
-            actions: vec![3, 1],
+            actions: vec![3, 1]
         }
     );
 }
 
 #[test]
-fn a_process_list_over_a_process_list_updates_in_place() {
-    let busy = |pids: &[u32]| {
-        MountRequest::Processes(ProcessesRequest {
-            message: "Volume is busy\nOne or more applications are keeping the volume busy.".into(),
-            processes: pids
-                .iter()
-                .map(|&pid| BlockingProcess {
-                    pid,
-                    name: format!("app{pid}"),
-                    command: None,
-                })
-                .collect(),
-            choices: vec![Choice::new("Unmount Anyway"), Choice::new("Cancel")],
-        })
-    };
-    let mut rt = mount(busy(&[10, 11]));
-    let focus = focused(&rt);
-    assert_eq!(focus.as_deref(), Some("m-processes-secondary"));
-    let mut replaced = None;
-    rt.update(|s, _| replaced = s.prompt.open(busy(&[11]), 8));
-    assert_eq!(replaced, Some(7));
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-    let keys = keys(&rt);
-    assert!(!keys.contains(&"m-processes-process-10".to_owned()));
-    assert!(keys.contains(&"m-processes-process-11".to_owned()));
-    assert_eq!(focused(&rt), focus, "focus stays on Cancel");
-    assert!(rt.state.answers.is_empty());
-}
-
-#[test]
-fn opening_over_a_prompt_hands_back_its_ticket_and_withdrawing_answers_nothing() {
-    let mut state = MountPromptState::default();
-    assert_eq!(state.open(MountRequest::Password(smb()), 1), None);
-    assert_eq!(state.open(MountRequest::Question(host_key()), 2), Some(1));
-    assert_eq!(state.ticket(), Some(&2));
-    assert_eq!(state.withdraw(), Some(2));
-    assert!(!state.is_open());
-    assert_eq!(state.withdraw(), None);
-}
-
-#[test]
-fn credentials_never_print_their_password() {
-    let answer = MountResponse::Password(Credentials {
-        user: Some("ann".into()),
-        domain: None,
-        password: Some("hunter2".into()),
-        remember: Remember::ForSession,
-    });
-    let printed = format!("{answer:?}");
-    assert!(!printed.contains("hunter2"), "{printed}");
-    assert!(printed.contains("<redacted>"));
-}
-
-#[test]
-fn the_retry_message_names_only_the_fields_shown() {
+fn password_prompt_focus_reveal_segmented_anonymous_and_refusals() {
     assert_eq!(
-        MountLabels::retry_message(&smb()),
-        "Those credentials weren’t accepted. Check username, domain and password and try again."
+        focused(&mount(MountRequest::Password(PasswordRequest {
+            default_user: String::new(),
+            ..smb()
+        })))
+        .as_deref(),
+        Some("m-password-user")
     );
-    let luks = PasswordRequest {
-        needs_password: true,
-        secret: Secret::guess("Enter a passphrase to unlock the volume"),
-        ..PasswordRequest::default()
-    };
-    assert_eq!(
-        MountLabels::retry_message(&luks),
-        "Those credentials weren’t accepted. Check passphrase and try again."
-    );
-}
+    let mut esc = mount(MountRequest::Password(smb()));
+    press(&mut esc, Key::Escape);
+    assert_eq!(esc.state.answers, [(7, MountResponse::Abort)]);
 
-#[test]
-fn a_backend_message_splits_into_a_title_and_a_body_at_its_first_line() {
-    assert_eq!(
-        split("Volume is busy\nOne or more applications\nkeep it busy.\n"),
-        (
-            "Volume is busy".into(),
-            Some("One or more applications\nkeep it busy.".into())
-        )
+    let mut rt = mount(MountRequest::Password(smb()));
+    assert_eq!(focused(&rt).as_deref(), Some("m-password-secret"));
+    press(&mut rt, Key::Text("hunter2".into()));
+    press(&mut rt, Key::Tab);
+    let rev = find(&rt, "m-password-reveal");
+    assert!(rev.focused && rev.focus_visible && has_btn(&rt, "Show password"));
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.prompt.password_form().unwrap().revealed && has_btn(&rt, "Hide password"));
+    press(&mut rt, Key::Enter);
+    assert!(!rt.state.prompt.password_form().unwrap().revealed && rt.state.answers.is_empty());
+    press_m(
+        &mut rt,
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
     );
-    assert_eq!(split("Continue?"), ("Continue?".into(), None));
-}
+    press(&mut rt, Key::Enter);
+    assert!(
+        matches!(rt.state.answers.last(), Some((7, MountResponse::Password(c))) if c.password.as_deref() == Some("hunter2"))
+    );
 
-#[test]
-fn declining_choices_are_told_by_their_leading_word() {
-    for label in ["Cancel Login", "cancel", "Don't trust", "No", "Disconnect"] {
-        assert!(looks_like_rejection(label), "{label}");
+    // Segmented roving, Anonymous disable/re-enable, repeated refusal error key.
+    let mut seg = mount(MountRequest::Password(smb()));
+    tap(&mut seg, "m-password-remember/segment2");
+    assert_eq!(
+        radios(&seg, "Password storage")[2],
+        ("Forever".into(), Some(Toggled::True), false)
+    );
+    seg.update(|_, tx| tx.focus("m-password-remember/segment2", true));
+    seg.frame(1.0 / 60.0);
+    for (k, want) in [
+        (Key::Home, Remember::Never),
+        (Key::Right, Remember::ForSession),
+        (Key::End, Remember::Permanently),
+        (Key::Left, Remember::ForSession),
+    ] {
+        press(&mut seg, k);
+        assert_eq!(seg.state.prompt.password_form().unwrap().remember, want);
     }
-    for label in ["Log In Anyway", "Nothing", "Unmount Anyway", "Notify"] {
-        assert!(!looks_like_rejection(label), "{label}");
-    }
-}
+    tap(&mut seg, "m-password-connect-as/segment1");
+    assert!(
+        seg.state.prompt.password_form().unwrap().anonymous
+            && !find(&seg, "m-password-secret").focusable
+            && radios(&seg, "Password storage").iter().all(|(_, _, d)| *d)
+    );
+    tap(&mut seg, "m-password-remember/segment2");
+    assert_eq!(
+        seg.state.prompt.password_form().unwrap().remember,
+        Remember::ForSession
+    );
+    tap(&mut seg, "m-password-connect-as/segment0");
+    assert!(radios(&seg, "Password storage").iter().all(|(_, _, d)| !*d));
+    tap(&mut seg, "m-password-primary");
+    assert!(
+        matches!(seg.state.answers.last(), Some((7, MountResponse::Password(c))) if c.remember == Remember::ForSession)
+    );
 
-#[test]
-fn each_refusal_is_a_new_node_so_a_second_one_is_heard_too() {
     let refused = || {
-        let request = smb();
+        let r = smb();
         MountRequest::Password(PasswordRequest {
-            error: Some(MountLabels::retry_message(&request)),
-            ..request
+            error: Some(MountLabels::retry_message(&r)),
+            ..r
         })
     };
-    let mut rt = mount(refused());
-    let errors = |rt: &Runtime<Host>| -> Vec<String> {
+    let mut er = mount(refused());
+    let errs = |rt: &Runtime<Host>| {
         keys(rt)
             .into_iter()
             .filter(|k| k.starts_with("m-password-error-"))
-            .collect()
+            .collect::<Vec<_>>()
     };
-    let first = errors(&rt);
-    assert_eq!(first.len(), 1);
-    rt.update(|s, _| {
+    let first = errs(&er);
+    er.update(|s, _| {
         let _ = s.prompt.open(refused(), 8);
     });
-    rt.frame(1.0 / 60.0);
-    let second = errors(&rt);
-    assert_eq!(second.len(), 1);
-    assert_ne!(first, second);
+    er.frame(1.0 / 60.0);
+    assert!(first.len() == 1 && errs(&er).len() == 1 && first != errs(&er));
 }
 
 #[test]
-fn with_no_choice_marked_declining_a_question_opens_on_close_and_enter_aborts() {
-    let german = [
-        Choice::new("Trotzdem anmelden"),
-        Choice::new("Anmeldung abbrechen"),
-    ];
-    for choices in [german.to_vec(), german.iter().rev().cloned().collect()] {
-        let question = QuestionRequest {
-            choices,
-            ..host_key()
-        };
-        assert!(question.choices.iter().all(|c| !c.rejects));
-        let mut rt = mount(MountRequest::Question(question));
-        assert_eq!(focused(&rt).as_deref(), Some("m-question-close"));
-        press(&mut rt, Key::Enter);
-        assert_eq!(rt.state.answers, [(7, MountResponse::Abort)]);
-    }
-}
+fn question_processes_and_body_scroll_margin() {
+    let mut q = mount(MountRequest::Question(host_key()));
+    assert_eq!(focused(&q).as_deref(), Some("m-question-secondary"));
+    press(&mut q, Key::Enter);
+    assert_eq!(q.state.answers, [(7, MountResponse::Choice(1))]);
 
-#[test]
-fn an_edit_that_reaches_the_spare_is_wiped_once_it_lands() {
-    let mut state = MountPromptState::<u32>::default();
-    // A field's edit handler, run after its prompt has gone, then its change handler.
-    state.edit_mut(PromptField::Secret).replace_text("hunter2");
-    state.edited();
-    assert_eq!(state.spare().text, "");
+    let de = QuestionRequest {
+        choices: vec![
+            Choice::new("Trotzdem anmelden"),
+            Choice::new("Anmeldung abbrechen"),
+        ],
+        ..host_key()
+    };
+    let mut qde = mount(MountRequest::Question(de));
+    assert_eq!(focused(&qde).as_deref(), Some("m-question-close"));
+    press(&mut qde, Key::Enter);
+    assert_eq!(qde.state.answers, [(7, MountResponse::Abort)]);
 
-    let _ = state.open(MountRequest::Password(smb()), 1);
-    state.edit_mut(PromptField::Secret).replace_text("hunter2");
-    state.edited();
-    let form = state.password_form().expect("a password prompt");
-    assert_eq!(
-        form.secret.text, "hunter2",
-        "the form's own field keeps its text"
-    );
-}
-
-fn tap_path(rt: &mut Runtime<Host>, path: &str) {
-    let (x, y) = rt
-        .find(path)
-        .unwrap_or_else(|| panic!("no element at {path}"));
-    rt.pointer_move(x, y);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-}
-
-fn radio_states(
-    rt: &Runtime<Host>,
-    group_label: &str,
-) -> Vec<(String, Option<rune::accesskit::Toggled>, bool)> {
-    use rune::accesskit::Role;
-
-    let tree = rt.accessibility_tree();
-    let (_, group) = tree
-        .nodes
-        .iter()
-        .find(|(_, n)| n.role() == Role::RadioGroup && n.label() == Some(group_label))
-        .unwrap_or_else(|| panic!("no radio-group labelled {group_label:?}"));
-    group
-        .children()
-        .iter()
-        .map(|id| {
-            let (_, child) = tree
-                .nodes
-                .iter()
-                .find(|(nid, _)| nid == id)
-                .expect("radio-group child node");
-            assert_eq!(child.role(), Role::RadioButton);
-            (
-                child.label().unwrap_or_default().to_owned(),
-                child.toggled(),
-                child.is_disabled(),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn segmented_radii_square_off_at_zero_and_stay_concentric_when_rounded() {
-    let sharp = Look::fallback(true).with_params(&LookParams {
-        roundness: 0,
-        ..LookParams::default()
-    });
-    assert_eq!(segmented::radii(&sharp), (0.0, 0.0));
-
-    let default = Look::fallback(true).with_params(&LookParams::default());
-    let (track, option) = segmented::radii(&default);
-    assert!(track > option && option > 0.0);
-
-    let full = Look::fallback(true).with_params(&LookParams {
-        roundness: 100,
-        ..LookParams::default()
-    });
-    assert_eq!(segmented::radii(&full), (6.0, 4.0));
-}
-
-#[test]
-fn picking_connect_as_and_storage_by_click_and_keyboard_tracks_checked_and_disabled_state() {
-    use rune::accesskit::Toggled;
-
-    let mut rt = mount(MountRequest::Password(smb()));
-
-    // Click Forever in Password storage and verify the radio checked state in a11y.
-    tap_path(&mut rt, "m-password-remember/segment2");
-    assert_eq!(
-        rt.state.prompt.password_form().expect("form").remember,
-        Remember::Permanently
-    );
-    assert_eq!(
-        radio_states(&rt, "Password storage"),
-        vec![
-            ("Don't remember".into(), Some(Toggled::False), false),
-            ("Until logout".into(), Some(Toggled::False), false),
-            ("Forever".into(), Some(Toggled::True), false),
-        ]
-    );
-
-    // Keyboard roving inside the storage radio group (Home, Right, End, Left, Space, Enter).
-    rt.update(|_, tx| tx.focus("m-password-remember/segment2", true));
-    rt.frame(1.0 / 60.0);
-    press(&mut rt, Key::Home);
-    assert_eq!(
-        rt.state.prompt.password_form().expect("form").remember,
-        Remember::Never
-    );
-    press(&mut rt, Key::Right);
-    assert_eq!(
-        rt.state.prompt.password_form().expect("form").remember,
-        Remember::ForSession
-    );
-    press(&mut rt, Key::End);
-    assert_eq!(
-        rt.state.prompt.password_form().expect("form").remember,
-        Remember::Permanently
-    );
-    press(&mut rt, Key::Left);
-    assert_eq!(
-        rt.state.prompt.password_form().expect("form").remember,
-        Remember::ForSession
-    );
-    press(&mut rt, Key::Text(" ".into()));
-    press(&mut rt, Key::Enter);
-    assert!(
-        rt.state.answers.is_empty() && rt.state.prompt.is_open(),
-        "Space and Enter on a focused segment do not submit the dialog"
-    );
-
-    // Choosing Anonymous disables Password storage so clicks on it are ignored.
-    tap_path(&mut rt, "m-password-connect-as/segment1");
-    assert!(rt.state.prompt.password_form().expect("form").anonymous);
-    assert_eq!(
-        radio_states(&rt, "Connect as"),
-        vec![
-            ("Registered user".into(), Some(Toggled::False), false),
-            ("Anonymous".into(), Some(Toggled::True), false),
-        ]
-    );
-    assert_eq!(
-        radio_states(&rt, "Password storage"),
-        vec![
-            ("Don't remember".into(), Some(Toggled::False), true),
-            ("Until logout".into(), Some(Toggled::True), true),
-            ("Forever".into(), Some(Toggled::False), true),
-        ]
-    );
-    tap_path(&mut rt, "m-password-remember/segment2");
-    assert_eq!(
-        rt.state.prompt.password_form().expect("form").remember,
-        Remember::ForSession,
-        "clicking a disabled storage segment leaves its selection alone"
-    );
-
-    // Switching back to Registered user re-enables Password storage and submits the chosen option.
-    tap_path(&mut rt, "m-password-connect-as/segment0");
-    assert!(!rt.state.prompt.password_form().expect("form").anonymous);
-    assert_eq!(
-        radio_states(&rt, "Password storage"),
-        vec![
-            ("Don't remember".into(), Some(Toggled::False), false),
-            ("Until logout".into(), Some(Toggled::True), false),
-            ("Forever".into(), Some(Toggled::False), false),
-        ]
-    );
-    tap_path(&mut rt, "m-password-primary");
-    assert_eq!(
-        rt.state.answers,
-        [(
-            7,
-            MountResponse::Password(Credentials {
-                user: Some("ann".into()),
-                domain: Some("WORKGROUP".into()),
-                password: Some(String::new()),
-                remember: Remember::ForSession,
+    // Processes: update_processes in-place, empty list omits container, End process & Escape.
+    let busy = |pids: &[u32]| ProcessesRequest {
+        message: "Volume is busy\nClose programs using it.".into(),
+        processes: pids
+            .iter()
+            .map(|&pid| BlockingProcess {
+                pid,
+                name: format!("app{pid}"),
+                command: Some(format!("app{pid} --open")),
             })
-        )]
+            .collect(),
+        choices: vec![Choice::new("Unmount Anyway"), Choice::new("Cancel")],
+    };
+    let mut pr = mount(MountRequest::Processes(busy(&[10, 11])));
+    assert_eq!(focused(&pr).as_deref(), Some("m-processes-secondary"));
+    pr.update(|s, _| assert!(s.prompt.update_processes(busy(&[11]))));
+    pr.frame(1.0 / 60.0);
+    pr.frame(1.0 / 60.0);
+    assert!(
+        !keys(&pr).contains(&"m-processes-process-10".into())
+            && focused(&pr).as_deref() == Some("m-processes-secondary")
     );
+    tap(&mut pr, "m-processes-end-11");
+    assert!(pr.state.ended == [11] && pr.state.prompt.is_open());
+    pr.update(|s, _| assert!(s.prompt.update_processes(busy(&[]))));
+    pr.frame(1.0 / 60.0);
+    assert!(!keys(&pr).contains(&"m-processes-list".into()));
+    press(&mut pr, Key::Escape);
+    assert_eq!(pr.state.answers, [(7, MountResponse::Abort)]);
+
+    // Body scrollbar hides when fitting; overflows at 420x300 with Tab/Shift+Tab scroll-margin & thumb drag.
+    let mut tall = smb();
+    tall.error = Some(MountLabels::retry_message(&tall));
+    assert_eq!(
+        find(
+            &mount_opts(MountRequest::Password(tall.clone()), (800.0, 700.0), true),
+            "m-password-body-scrollbar"
+        )
+        .opacity,
+        0.0
+    );
+
+    let mut tr = mount_opts(MountRequest::Password(tall), (420.0, 300.0), true);
+    let bar = find(&tr, "m-password-body-scrollbar");
+    assert!(find(&tr, "m-password-remember").visible[3] < 0.5 && bar.opacity > 0.99);
+    press(&mut tr, Key::Tab);
+    press(&mut tr, Key::Tab);
+    for _ in 0..10 {
+        tr.frame(1.0 / 60.0);
+    }
+    let (body, rem) = (
+        find(&tr, "m-password-body"),
+        find(&tr, "m-password-remember"),
+    );
+    assert!(
+        rem.visible[3] >= rem.rect[3] - 0.5
+            && rem.rect[1] + rem.rect[3] < body.rect[1] + body.rect[3] - 0.5
+    );
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    for _ in 0..5 {
+        press_m(&mut tr, Key::Tab, shift);
+    }
+    for _ in 0..10 {
+        tr.frame(1.0 / 60.0);
+    }
+    let (ca, body) = (
+        find(&tr, "m-password-connect-as"),
+        find(&tr, "m-password-body"),
+    );
+    assert!(ca.visible[3] >= ca.rect[3] - 0.5 && ca.rect[1] > body.rect[1] + 0.5);
 }

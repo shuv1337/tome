@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Cursor, El, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Cursor, El, TextStyle, Tx, col, el, icon, row, spacer, text};
 use strata_core::i18n::tr;
 use strata_desktop::keys::{
     self, Keys,
     bindings::{HIDDEN_FILES, PREVIEW, TEXT_LARGER, TEXT_RESET, TEXT_SMALLER},
 };
-use strata_kit::{icons::IconName, look::Look};
+use strata_kit::{icons::IconName, look::Look, typography};
 
 use super::{
     density::{self, CONTENT, FRAME},
@@ -93,8 +93,7 @@ fn toggle(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
     let state = &mut app.appearance.popover;
     state.open = !state.open;
     if state.open {
-        FRAME.follow_saved(app);
-        CONTENT.follow_saved(app);
+        density::follow_saved(app);
         tx.focus(SHOW_COLUMNS, tx.by_keys());
     }
     Outcome::Ran
@@ -127,11 +126,14 @@ pub(crate) fn face(app: &App) -> Face {
 }
 
 pub(super) fn follow(app: &mut App, tx: &Tx) -> bool {
-    if !app.appearance.popover.open || !focus_left(tx, BUTTON, &stops(app), &[]) {
+    if !app.appearance.popover.open {
         return false;
     }
-    close(app);
-    true
+    if focus_left(tx, BUTTON, &stops(app), &[]) {
+        close(app);
+        return true;
+    }
+    density::follow_saved(app)
 }
 
 /// Whether the List view is shown: "Customize columns…" is there only.
@@ -176,7 +178,8 @@ pub(super) fn build(app: &App, frame: &mut Frame<'_, App>) {
     }
     let look = &app.look;
     let body = col()
-        .w(260.0)
+        .min_w(0.0)
+        .items_stretch()
         .px(look.space.md)
         .py(look.space.md)
         .gap(look.space.xxs)
@@ -199,6 +202,7 @@ pub(super) fn build(app: &App, frame: &mut Frame<'_, App>) {
         anchor: BUTTON.into(),
         kind: Kind::Dialog,
         label: state.labels.appearance.clone(),
+        min_width: 260.0,
         stops: stops(app),
         own_arrows: &[FRAME.keys[0], CONTENT.keys[0]],
         listing: shell::view_focus(app),
@@ -217,6 +221,9 @@ fn heading(look: &Look, words: &str) -> El {
     text(words.to_owned())
         .font(font)
         .color(look.kit.c.text_muted)
+        .shrink()
+        .min_w(0.0)
+        .truncate()
         .px(look.space.md)
         .py(look.space.xs)
 }
@@ -257,8 +264,10 @@ fn option(look: &Look, row_of: Row<'_>) -> El {
             .color(kit.c.icon_accent)
             .a11y_hidden()
     });
+    let has_trailing = keys_el.is_some() || check_el.is_some();
     let mut built = row()
         .w_full()
+        .min_w(0.0)
         .min_h(look.row.columns)
         .px(look.space.md)
         .py(look.space.xs)
@@ -277,9 +286,12 @@ fn option(look: &Look, row_of: Row<'_>) -> El {
             text(name)
                 .font(kit.ty.ui)
                 .color(kit.c.text_base)
-                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
                 .a11y_hidden(),
         )
+        .children(has_trailing.then(|| spacer().a11y_hidden()))
         .children(keys_el)
         .children(check_el);
     if let Some(shown) = &row_of.shown_keys {
@@ -407,7 +419,11 @@ fn stepper(app: &App) -> El {
     let look = &app.look;
     let kit = &look.kit;
     let size = shell::preferences(app).text_size.root_font_px();
-    let step_h = look.row.columns.max(26.0);
+    let step_h = look
+        .row
+        .columns
+        .max(typography::line_of(kit.ty.ui) + 2.0 * look.space.xs)
+        .max(26.0);
     let inner_r = kit.radius.sm;
     let sample_font = TextStyle {
         weight: 700.0,
@@ -436,7 +452,7 @@ fn stepper(app: &App) -> El {
                 key: SMALLER,
                 icon: IconName::Minus,
                 name: smaller,
-                command: "text-smaller",
+                steps: -1,
                 height: step_h,
                 corners: [inner_r, 0.0, 0.0, inner_r],
             },
@@ -448,13 +464,14 @@ fn stepper(app: &App) -> El {
                 key: LARGER,
                 icon: IconName::Plus,
                 name: larger,
-                command: "text-larger",
+                steps: 1,
                 height: step_h,
                 corners: [0.0, inner_r, inner_r, 0.0],
             },
         ));
     row()
         .w_full()
+        .min_w(0.0)
         .gap(look.space.md)
         .px(look.space.md)
         .py(look.space.xxs)
@@ -463,9 +480,9 @@ fn stepper(app: &App) -> El {
             text("Aa")
                 .font(sample_font)
                 .color(kit.c.text_accent)
-                .grow(1.0)
                 .a11y_hidden(),
         )
+        .child(spacer().a11y_hidden())
         .child(segment)
 }
 
@@ -490,8 +507,8 @@ fn reset_button(look: &Look, size: u32, height: f32) -> El {
         .hover(kit.c.hover)
         .press(kit.c.pressed)
         .focus_ring(2.0, -2.0, kit.c.border_focus)
-        .on_press_tx(|app: &mut App, tx: &mut Tx| {
-            commands::run(app, "text-reset", On::Focus, tx);
+        .on_press(|app: &mut App| {
+            super::text_size::reset_silent(app);
         })
         .child(
             text(value_label)
@@ -506,14 +523,14 @@ struct StepSpec {
     key: &'static str,
     icon: IconName,
     name: String,
-    command: &'static str,
+    steps: i32,
     height: f32,
     corners: [f32; 4],
 }
 
 fn step_button(look: &Look, spec: StepSpec) -> El {
     let kit = &look.kit;
-    let command = spec.command;
+    let steps = spec.steps;
     let button = row()
         .min_w(spec.height)
         .h(spec.height)
@@ -527,8 +544,8 @@ fn step_button(look: &Look, spec: StepSpec) -> El {
         .hover(kit.c.hover)
         .press(kit.c.pressed)
         .focus_ring(2.0, -2.0, kit.c.border_focus)
-        .on_press_tx(move |app: &mut App, tx: &mut Tx| {
-            commands::run(app, command, On::Focus, tx);
+        .on_press(move |app: &mut App| {
+            super::text_size::step_silent(app, steps);
         })
         .child(
             icon(look.icon(spec.icon), look.icon_size.md)
@@ -557,7 +574,7 @@ fn group_row(app: &App) -> El {
                 crate::filter::close_for_regroup(app, tx);
                 shell::regroup(app, tx);
                 close(app);
-                tx.focus(BUTTON, true);
+                tx.focus(BUTTON, tx.focus_visible() || tx.by_keys());
             },
         },
     );

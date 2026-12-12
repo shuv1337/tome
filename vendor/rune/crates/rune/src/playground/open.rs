@@ -47,6 +47,19 @@ impl LiveCore {
         ids.iter().find(exact).or_else(|| ids.iter().find(loose)).or_else(|| ids.iter().find(slugged)).copied()
     }
 
+    /// Resolves `story` and optional `variant` (defaulting to variant `0`) without mutating state.
+    pub(super) fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(usize, usize), String> {
+        let Some(idx) = self.find(story) else {
+            let names: Vec<_> = self.order.iter().map(|&i| self.path(i)).collect();
+            return Err(format!("no story {story:?} in the playground; it has: {}", names.join(", ")));
+        };
+        let variant_idx = match variant {
+            Some(v) => self.resolve_variant(idx, v)?,
+            None => 0,
+        };
+        Ok((idx, variant_idx))
+    }
+
     /// Checks that story `name` (else the one selected) is there, and picks `variant` of it.
     pub(super) fn open_at(&mut self, name: Option<&str>, variant: Option<&str>) -> Result<(), String> {
         if let Some(name) = name && self.find(name).is_none() {
@@ -60,11 +73,12 @@ impl LiveCore {
     }
 
     /// Validates `--playground`/`--variant` at launch and queues the initial open request.
-    pub(super) fn queue_launch(&mut self, open: Option<Option<String>>, variant: Option<String>) {
+    pub(super) fn queue_launch(&mut self, open: Option<Option<String>>, variant: Option<String>) -> Result<(), String> {
         if let Some(name) = open {
-            self.open_at(name.as_deref(), variant.as_deref()).unwrap_or_else(|e| crate::tooling::die(&e));
+            self.open_at(name.as_deref(), variant.as_deref())?;
             self.pending.push(Request::Open(name));
         }
+        Ok(())
     }
 
     /// [`Tx::open_playground_at`]'s story, once checked. An app can't stop over a bad link, so
@@ -97,20 +111,20 @@ impl Tx {
     /// list instead; an unknown variant is logged and the story opens as it would without one.
     /// Where the playground doesn't show, nothing happens, as with [`Tx::open_playground`].
     pub fn open_playground_at(&mut self, story: &str, variant: Option<&str>) {
-        self.playground.push(Request::OpenAt(story.to_owned(), variant.map(str::to_owned)));
+        self.cold_mut().playground.push(Request::OpenAt(story.to_owned(), variant.map(str::to_owned)));
     }
 
     /// Makes the open story's stage again and runs its `'r'` trigger, as R does. After
     /// [`Tx::open_playground_at`] in the same handler it applies to the story that opens.
     /// With the playground closed, nothing happens.
     pub fn replay_playground(&mut self) {
-        self.playground.push(Request::Replay);
+        self.cold_mut().playground.push(Request::Replay);
     }
 
     /// Runs the open story's trigger on `key`, as its letter or its side-column button does;
     /// `'r'` is [`Tx::replay_playground`]. A key the story has no trigger on does nothing.
     pub fn playground_trigger(&mut self, key: char) {
         let key = key.to_ascii_lowercase();
-        self.playground.push(if key == 'r' { Request::Replay } else { Request::Trigger(key) });
+        self.cold_mut().playground.push(if key == 'r' { Request::Replay } else { Request::Trigger(key) });
     }
 }

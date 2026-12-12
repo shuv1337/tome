@@ -2,7 +2,7 @@
 
 pub(crate) mod levels;
 
-use rune::{Color, Cursor, Drag, El, KeyEvent, Phase, Shape, Tx, WheelEvent, canvas, el};
+use rune::{Color, Cursor, Cx, Drag, El, KeyEvent, Phase, Shape, Tx, WheelEvent, canvas, el};
 use strata_kit::look::Look;
 use strata_kit::slots::media as slot;
 
@@ -26,6 +26,7 @@ pub(crate) fn timeline<S: 'static>(
     key: &str,
     plain: bool,
     look: &Look,
+    cx: &Cx<S>,
 ) -> El {
     let h = if plain {
         PLAIN_HEIGHT
@@ -35,12 +36,16 @@ pub(crate) fn timeline<S: 'static>(
     st.wave_h.set(h);
     st.bar_pitch
         .set(slot::waveform_bar(look) + slot::waveform_gap(look));
+    let timeline_key = format!("{key}-timeline");
+    if let Some([w, _]) = cx.layout_size(&timeline_key) {
+        st.set_timeline_width(w);
+    }
     let w = st.timeline_width();
     let secs = |d: std::time::Duration| d.as_secs() as f64;
     let total = st.duration().map_or(secs(st.position()), secs);
     let labels = st.labels();
     let mut e = el()
-        .key(format!("{key}-timeline"))
+        .key(timeline_key)
         .label(labels.timeline.clone())
         .range_value(secs(st.position()), 0.0, total)
         .range_step(super::time::SEEK_STEP.as_secs_f64())
@@ -50,14 +55,7 @@ pub(crate) fn timeline<S: 'static>(
         .h(h)
         .min_w(0.0)
         .cursor(Cursor::Pointer)
-        .on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            let st = access(s);
-            let moved = (st.timeline_width() - r[2]).abs() > 0.01;
-            let rebuilt = st.set_timeline_width(r[2]);
-            if !moved && !rebuilt {
-                tx.live_only();
-            }
-        })
+        .child_exit(rune::Transition::none())
         .on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
             if !access(s).hover_at(Some(p.x)) {
                 tx.live_only();
@@ -177,28 +175,35 @@ fn wave_parts(st: &MediaState, key: &str, w: f32, h: f32, look: &Look) -> Vec<El
         clipped("hovered", &st.live.hovered, slot::waveform_hover(look)),
         clipped("played", &st.live.played, slot::waveform_played(look)),
     ];
-    if let Some(d) = st.duration().filter(|d| !d.is_zero())
-        && !st.chapters().is_empty()
-    {
+    if let Some(d) = st.duration().filter(|d| !d.is_zero()) {
+        let mut has_ticks = false;
         let color = slot::waveform_chapter(look);
-        let ticks = st.chapters().iter().fold(Shape::new(), |s, c| {
-            let x = ((c.start.as_secs_f64() / d.as_secs_f64()) as f32 * w).clamp(0.5, w - 0.5);
-            s.fill(
-                vec![
-                    [x - 0.5, h - CHAPTER_TICK],
-                    [x + 0.5, h - CHAPTER_TICK],
-                    [x + 0.5, h],
-                    [x - 0.5, h],
-                ],
-                color,
-            )
-        });
-        parts.push(hidden(
-            canvas(ticks)
-                .key(format!("{key}-chapters"))
-                .pin(Some(0.0), Some(0.0), None, None)
-                .size(w, h),
-        ));
+        let ticks =
+            st.chapters()
+                .iter()
+                .filter(|c| !c.start.is_zero())
+                .fold(Shape::new(), |s, c| {
+                    has_ticks = true;
+                    let x =
+                        ((c.start.as_secs_f64() / d.as_secs_f64()) as f32 * w).clamp(0.5, w - 0.5);
+                    s.fill(
+                        vec![
+                            [x - 0.5, h - CHAPTER_TICK],
+                            [x + 0.5, h - CHAPTER_TICK],
+                            [x + 0.5, h],
+                            [x - 0.5, h],
+                        ],
+                        color,
+                    )
+                });
+        if has_ticks {
+            parts.push(hidden(
+                canvas(ticks)
+                    .key(format!("{key}-chapters"))
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .size(w, h),
+            ));
+        }
     }
     parts.push(hidden(
         el().key(format!("{key}-pointer"))

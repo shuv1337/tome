@@ -3,7 +3,7 @@
 pub mod layout;
 pub mod spectrum;
 
-use rune::{El, LoopSpec, Shape, Span, SurfaceFit, Tx, canvas, col, el, icon, row, text};
+use rune::{Cx, El, LoopSpec, Shape, Span, SurfaceFit, Tx, canvas, col, el, icon, row, text};
 use strata_kit::icons::IconName;
 use strata_kit::look::Look;
 use strata_kit::slots::media as slot;
@@ -12,10 +12,12 @@ use super::data::{Art, AudioTags};
 use super::state::MediaState;
 use super::time;
 use super::{Emit, commit_after};
-use layout::{ART_ASPECT, PANEL_MAX, plan};
+use layout::{ART_ASPECT, PANEL_MAX};
 
 /// The record turns once in this long while playing (`SECONDS_PER_TURN`).
 const SECONDS_PER_TURN: f64 = 2.4;
+/// Duration of the album-art crossfade in seconds (`FADE_SECONDS` in `artwork.rs`).
+pub const FADE_SECONDS: f64 = 0.24;
 /// The record's label, as a share of its radius (`LABEL`).
 const LABEL: f32 = 0.34;
 /// The disc's share of its box (`DISC`).
@@ -49,7 +51,6 @@ fn fixed_height(look: &Look) -> f32 {
         + slot::waveform_height(look)
         + 32.0
         + 4.0 * look.space.sm
-        + 2.0 * look.space.xl
 }
 
 pub(crate) fn audio<S: 'static>(
@@ -58,12 +59,18 @@ pub(crate) fn audio<S: 'static>(
     emit: Emit<S>,
     key: &str,
     look: &Look,
+    cx: &Cx<S>,
 ) -> El {
     let k = &look.kit;
-    let p = st.plan();
     let keys_emit = emit.clone();
     let fixed = fixed_height(look);
     let gap = look.space.lg;
+    let pad = look.space.xl;
+    // Plan inside the padding so the art never reaches the pane's edges.
+    let inner = cx
+        .layout_size(key)
+        .map(|[w, h]| [w - 2.0 * pad, h - 2.0 * pad]);
+    let p = st.audio_plan(inner, fixed, gap);
     let tags = st.tags();
     let title = tags
         .title
@@ -100,7 +107,7 @@ pub(crate) fn audio<S: 'static>(
         .gap(look.space.sm)
         .child(header);
     if let Some(h) = p.spectrum {
-        panel = panel.child(spectrum_el(st, access, emit.clone(), key, h, look));
+        panel = panel.child(spectrum_el(st, access, emit.clone(), key, h, look, cx));
     }
     panel = panel
         .child(super::timeline::timeline(
@@ -110,6 +117,7 @@ pub(crate) fn audio<S: 'static>(
             key,
             false,
             look,
+            cx,
         ))
         .child(super::transport::transport(
             st,
@@ -127,6 +135,7 @@ pub(crate) fn audio<S: 'static>(
             .w_full()
             .gap(gap)
             .center_y()
+            .child_exit(rune::Transition::none())
             .children(art)
             .child(col().grow(1.0).min_w(0.0).child(panel))
     } else {
@@ -134,6 +143,7 @@ pub(crate) fn audio<S: 'static>(
             .w_full()
             .gap(gap)
             .items_center()
+            .child_exit(rune::Transition::none())
             .children(art)
             .child(panel)
     };
@@ -155,15 +165,8 @@ pub(crate) fn audio<S: 'static>(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .padding(look.space.xl)
+        .padding(pad)
         .center()
-        .on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            let st = access(s);
-            let next = plan(r[2], r[3], fixed, gap, st.was_wide());
-            if !st.set_audio_box(next) {
-                tx.live_only();
-            }
-        })
         .child(body)
 }
 
@@ -196,7 +199,7 @@ fn art<S: 'static>(
 ) -> El {
     let e = match st.art() {
         Some(a) => sleeve_art(st, a, key, side, look),
-        None => record(st, key, side, look),
+        None => record_art(st, key, side, look),
     };
     e.role("image")
         .label(st.labels().artwork.clone())
@@ -206,34 +209,83 @@ fn art<S: 'static>(
         })
 }
 
-fn sleeve_art(st: &MediaState, a: &Art, key: &str, side: f32, look: &Look) -> El {
+fn sleeve_box(side: f32, radius: f32, look: &Look) -> El {
     let k = &look.kit;
+    el().size(side, side)
+        .pin(Some(0.0), Some(0.0), None, None)
+        .fill(look.transparency.opaque(k.c.bg_base))
+        .radius(radius)
+        .shadow(side * 0.03, side * 0.07, k.alpha(k.c.black, 0.55))
+        .child_exit(rune::Transition::none())
+}
+
+fn sleeve_border(side: f32, radius: f32, look: &Look) -> El {
+    let k = &look.kit;
+    el().size(side, side)
+        .pin(Some(0.0), Some(0.0), None, None)
+        .radius(radius)
+        .border(1.0, k.alpha(k.c.text_base, 0.08))
+        .a11y_hidden()
+}
+
+fn sleeve_art(st: &MediaState, a: &Art, key: &str, side: f32, look: &Look) -> El {
     let radius = (side * 0.035).clamp(4.0, 14.0);
     let width = (side * ART_ASPECT).round();
-    let peeking_disc = canvas(disc_shape(side, look))
+    let outgoing = st.outgoing_art();
+    let fading_from_record = st.art_fading() && outgoing.is_none();
+
+    let mut peeking_disc = canvas(disc_shape(side, look))
         .key(format!("{key}-peeking-disc"))
         .size(side, side)
         .pin(Some(0.0), Some(0.0), None, None)
         .live_offset(&st.live.disc)
         .a11y_hidden();
-    let sleeve = el()
-        .size(side, side)
-        .pin(Some(0.0), Some(0.0), None, None)
-        .fill(look.transparency.opaque(k.c.bg_base))
-        .radius(radius)
-        .shadow(side * 0.03, side * 0.07, k.alpha(k.c.black, 0.55))
-        .child(cover_image(a, side, radius))
-        .child(
-            el().size(side, side)
+    if fading_from_record {
+        peeking_disc = peeking_disc.live_opacity(&st.live.art_in);
+    }
+
+    let mut sleeve = sleeve_box(side, radius, look);
+    if let Some(prev) = outgoing {
+        sleeve = sleeve
+            .child(cover_image(prev, side, radius).key(format!("{key}-art-outgoing-{}", prev.id)));
+    }
+    let mut incoming = cover_image(a, side, radius).key(format!("{key}-art-incoming-{}", a.id));
+    if fading_from_record {
+        sleeve = sleeve.live_opacity(&st.live.art_in);
+    } else if outgoing.is_some() {
+        incoming = incoming.live_opacity(&st.live.art_in);
+    }
+    sleeve = sleeve
+        .child(incoming)
+        .child(sleeve_border(side, radius, look));
+
+    let mut root = el()
+        .key(format!("{key}-art-{}", a.id))
+        .size(width, side)
+        .child_exit(rune::Transition::none());
+    if fading_from_record {
+        root = root.child(
+            record(st, key, side, look)
                 .pin(Some(0.0), Some(0.0), None, None)
-                .radius(radius)
-                .border(1.0, k.alpha(k.c.text_base, 0.08))
                 .a11y_hidden(),
         );
-    el().key(format!("{key}-art-{}", a.id))
-        .size(width, side)
-        .child(peeking_disc)
-        .child(sleeve)
+    }
+    root.child(peeking_disc).child(sleeve)
+}
+
+fn record_art(st: &MediaState, key: &str, side: f32, look: &Look) -> El {
+    let mut base = record(st, key, side, look);
+    if let Some(prev) = st.outgoing_art() {
+        let radius = (side * 0.035).clamp(4.0, 14.0);
+        let outgoing = sleeve_box(side, radius, look)
+            .key(format!("{key}-art-outgoing-{}", prev.id))
+            .live_opacity(&st.live.art_out)
+            .a11y_hidden()
+            .child(cover_image(prev, side, radius))
+            .child(sleeve_border(side, radius, look));
+        base = base.child(outgoing);
+    }
+    base
 }
 
 /// Center-cropped cover image clipped to the sleeve's rounded corners (`paint_cover`).
@@ -246,6 +298,7 @@ fn cover_image(a: &Art, side: f32, radius: f32) -> El {
         (side, side)
     };
     el().size(side, side)
+        .pin(Some(0.0), Some(0.0), None, None)
         .clip_rounded(radius)
         .center()
         .a11y_hidden()
@@ -299,6 +352,7 @@ fn record(st: &MediaState, key: &str, side: f32, look: &Look) -> El {
     el().key(format!("{key}-record"))
         .size(side, side)
         .center()
+        .child_exit(rune::Transition::none())
         .child(
             canvas(disc_shape(side, look))
                 .size(side, side)
@@ -315,6 +369,7 @@ fn spectrum_el<S: 'static>(
     key: &str,
     h: f32,
     look: &Look,
+    cx: &Cx<S>,
 ) -> El {
     let (base, bright) = (slot::spectrum_base(look), slot::spectrum_bright(look));
     let bar_w = slot::spectrum_bar(look);
@@ -323,24 +378,23 @@ fn spectrum_el<S: 'static>(
     let reflection = slot::spectrum_reflection(look);
     let clear = look.kit.alpha(reflection, 0.0);
     let base_live = rune::Live::new(base);
+    let spectrum_key = format!("{key}-spectrum");
     st.spectrum.set_colors(base, bright);
+    if let Some(size) = cx.layout_size(&spectrum_key) {
+        st.spectrum.set_size(size, bar_w, gap);
+    }
     let mut e = el()
-        .key(format!("{key}-spectrum"))
+        .key(spectrum_key)
         .role("image")
         .label(st.labels().spectrum.clone())
         .w_full()
         .h(h)
-        .on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            let st = access(s);
-            if !st.spectrum.set_size([r[2], r[3]], bar_w, gap) {
-                tx.live_only();
-            }
-        })
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             access(s).toggle();
             commit_after(s, access, &emit, tx);
         });
-    for (i, b) in st.spectrum.bars.iter().enumerate() {
+    let bars = st.spectrum.bars();
+    for (i, b) in bars.iter().enumerate() {
         let at = |e: El| e.pin(Some(0.0), Some(0.0), None, None).a11y_hidden();
         e = e
             .child(at(el()

@@ -10,28 +10,12 @@ use strata_kit::slots::list as tokens;
 use super::Shared;
 use super::column::CellContent;
 use super::resolve::Resolved;
-use crate::collection::element::{ContentSlot, LABEL, Region, RowCx, Slot};
+use crate::collection::element::{ContentSlot, Region, RowCx, dim_hidden};
 use crate::contract::Point;
 
 /// The key of a row's cell in column `id`, under its row (`row-{entry}/cell-{id}`).
 pub fn cell_key(id: &str) -> String {
     format!("cell-{id}")
-}
-
-pub(super) fn label<S: 'static>() -> Slot<S> {
-    Slot::pure(|_: &S, rcx: &RowCx<'_>| {
-        let kit = &rcx.look.kit;
-        let spans = rcx.state.marks.name_matches.spans(rcx.look);
-        text(rcx.entry.name.to_owned())
-            .spans(spans)
-            .key(LABEL)
-            .a11y_hidden()
-            .font(kit.ty.ui_compact)
-            .color(kit.c.text_base)
-            .truncate_middle()
-            .shrink()
-            .min_w(0.0)
-    })
 }
 
 /// What every row's cells draw with, worked out once per build rather than per row.
@@ -53,7 +37,7 @@ impl Fonts {
             base: kit.c.text_base,
             muted: kit.c.text_muted,
             pad: tokens::cell_pad(look),
-            gap: look.space.sm,
+            gap: tokens::NAME_GAP,
         }
     }
 }
@@ -91,16 +75,20 @@ impl Fonts {
         (s, rcx): (&S, &RowCx<'_>),
     ) -> Option<String> {
         let provide = shared.tooltip.as_ref()?;
-        if rcx.state.renaming
+        let shown_name = rcx.entry.shown_name();
+        if !rcx.hover_live
+            || rcx.state.renaming
             || rcx.state.marks.dragging
             || rcx.state.marks.peek_anchor
-            || rcx.entry.name.is_empty()
+            || shown_name.is_empty()
         {
             return None;
         }
-        let room = (width - rcx.look.icon_size.md - self.gap - self.pad).max(0.0);
-        let truncated = || rune::text::advance(rcx.entry.name, self.text) > room + 0.5;
-        provide(s, rcx, &truncated).filter(|tip| !tip.is_empty())
+        let room = (width - tokens::NAME_PAD - tokens::icon_size(rcx.look) - self.gap).max(0.0);
+        let truncated = || rune::text::advance(shown_name, self.text) > room + 0.5;
+        provide(s, rcx, &truncated)
+            .filter(|tip| !tip.is_empty())
+            .map(|tip| crate::tooltip::wrappable(&tip).into_owned())
     }
 }
 
@@ -132,11 +120,11 @@ fn cells<S: 'static>(
                     .h_full()
                     .center_y()
                     .gap(fonts.gap)
-                    .pr(pad)
+                    .pl(tokens::NAME_PAD)
                     .child(icon)
                     .child(label);
                 if let Some(tip) = fonts.primary_tooltip(shared, p.w, (s, rcx)) {
-                    cell = cell.help(tip);
+                    cell = cell.help(tip).help_delay(crate::tooltip::ENTRY_DELAY_SECS);
                 }
                 cell
             }
@@ -148,27 +136,33 @@ fn cells<S: 'static>(
                             cell.color
                                 .unwrap_or(if cell.muted { fonts.muted } else { fonts.base });
                         let font = if cell.mono { fonts.mono } else { fonts.text };
-                        text(t)
-                            .key(key)
-                            .w(p.w)
-                            .px(pad)
-                            .font(font)
-                            .color(color)
-                            .align(column.align)
-                            .truncate()
+                        dim_hidden(
+                            text(t)
+                                .key(key)
+                                .w(p.w)
+                                .pl(pad)
+                                .font(font)
+                                .color(color)
+                                .align(column.align)
+                                .truncate(),
+                            rcx,
+                        )
                     }
                     // An element is cut at the cell's edge.
-                    CellContent::El(e) => justify(
-                        row()
-                            .key(key)
-                            .w(p.w)
-                            .h_full()
-                            .center_y()
-                            .px(pad)
-                            .clip_soft(0.0),
-                        column.align,
-                    )
-                    .child(*e),
+                    CellContent::El(e) => dim_hidden(
+                        justify(
+                            row()
+                                .key(key)
+                                .w(p.w)
+                                .h_full()
+                                .center_y()
+                                .pl(pad)
+                                .clip_soft(0.0),
+                            column.align,
+                        )
+                        .child(*e),
+                        rcx,
+                    ),
                 }
             }
         };
@@ -193,19 +187,19 @@ pub(super) fn region(resolved: &Resolved, look: &Look, name: &str, local: Point)
     if !p.primary {
         return Region::Gutter;
     }
-    let inner_h = (tokens::row_height(look) - 2.0).max(0.0);
-    let icon = look.icon_size.md + look.space.sm;
-    let at = x - p.x;
+    let inner_h = tokens::row_height(look);
+    let icon_size = tokens::icon_size(look);
+    let icon = icon_size + tokens::NAME_GAP;
+    let at = x - p.x - tokens::NAME_PAD;
     if at < icon {
-        return if in_centered_band(local.y, inner_h, look.icon_size.md) {
+        return if at >= 0.0 && in_centered_band(local.y, inner_h, icon_size) {
             Region::Content
         } else {
             Region::Gutter
         };
     }
-    let pad = tokens::cell_pad(look);
     let (drawn, text_h) = rune::text::measure(name, &[], look.kit.ty.ui_compact, None);
-    let room = (p.w - icon - pad).max(0.0);
+    let room = (p.w - tokens::NAME_PAD - icon).max(0.0);
     let label_h = text_h.max(look.kit.ty.ui_compact.line_height);
     if at < icon + drawn.min(room) && in_centered_band(local.y, inner_h, label_h) {
         Region::Name

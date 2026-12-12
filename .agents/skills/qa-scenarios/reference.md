@@ -44,7 +44,7 @@ Line 1 of the file, one JSON object. Unknown keys are rejected.
 | `volume_monitor` | no | `true` (requires `session_bus`) starts a fake GVfs volume monitor on the run's bus before the app, and gives the app GIO's remote volume monitor client; see "Fake devices" in `docs/testing.md`. Steps then plug devices with `{"dbus_send":["--print-reply","--dest=org.strata.QaVolumeMonitor","/org/strata/QaVolumeMonitor","org.strata.QaVolumeMonitor.Add","string:{\"id\":\"stick\",\"name\":\"QA Stick\",\"root\":\"$environment/media/stick\"}"]}` and unplug them with `...Remove` and `string:stick`. A device's JSON takes `id`, `name`, `root` (the folder its mount shows), and optionally `mounted` (false), `drive` (true), `can_eject` (true; false makes Strata offer Unmount) and `mount_error` (a message every mount fails with, as `G_IO_ERROR_FAILED`). Each call the app makes is a `<method> <id>` line of `$environment/volume-monitor.calls`: `VolumeMount`, `MountUnmount` or `DriveEject`. Eject unplugs the device; Unmount keeps its volume. |
 | `input_method` | no | An optional fcitx5 input method name such as `chewing` or `pinyin` (requires `session_bus`, host runs only). |
 | `fixture_root` | no | `/tmp/<name>`: builds the tree at that fixed path instead of a fresh one, for a scenario where the path renders. The path must not exist (never reused); runs with a `fixture_root` never overlap one another. |
-| `mutation` | no | The name of a patch in `tests/qa/mutations/` (without `.patch`) that must make the scenario fail; each patch belongs to one scenario. `./scripts/qa-mutation.sh` checks it. Not combinable with `skip`. |
+| `mutation` | no | Optional legacy header field (`null` in current scenarios); `./scripts/qa-mutation.sh` discovers patches by filename stem under `tests/qa/mutations/<scenario>[.<label>].patch`. Not combinable with `skip`. |
 | `known_bug` | no | An issue reference. A failure becomes the expected result. Needs `known_bug_step`. |
 | `known_bug_step` | with `known_bug` | The file line (header = 1) of the step expected to fail. It must run in every run, carry no `when`/`if`/`unless`, and not be a `layout`, `flag`, `note`, `slice`, `increment`, `stem`, `parent`, `screenshot`, `restart`, `http`, or `foreign_stop` step. A failure anywhere else, or any error, fails the run; a pass fails with "remove the marker". |
 | `skip` | no | A non-empty reason. Keeps the scenario out of the default run (`SKIPPED <scenario> (run it by name): <reason>`); naming it still runs it. Not combinable with `mutation` or `known_bug`. |
@@ -103,14 +103,17 @@ may only be used after the step that keeps it and may not hide a variable.
 
 These run inside `strata --qa` (`crates/strata-app/src/qa/`): offscreen on
 Rune's input layer by default, or in a real window (`STRATA_QA_WINDOW=1`) on
-private headless `sway` for `"host": "session"` runs.
+private headless `sway` for `"host": "session"` runs. Scenario-writable
+`strata_qa::COMMANDS` (`crates/strata-qa/src/command.rs`) is frozen at 35;
+do not add new scenario steps for Rune-native animation, `rune::motion_gate`,
+or rendering checks (put those in `mise run test` or `./scripts/rune-tool.sh`).
 
 ### Input
 
 | Step | Meaning |
 | --- | --- |
 | `{"key":"ctrl+x","repeat":2}` | Taps a chord (`ctrl`, `shift`, `alt`, `altgr` + a canonical key name such as `Return`, `F2`, `period`, `Page_Down`). |
-| `{"type":"nested-notes"}` | One key tap per character. A character the layout lacks (`é`, `名`) is typed on an empty keycode lent that keysym for the tap and then restored, as xdotool does; X11 only. |
+| `{"type":"nested-notes"}` | Dispatches text input through Rune's host (`Host::text_input` offscreen, or Wayland virtual keyboard on session runs); characters outside US ASCII (`é`, `名`) work directly. |
 | `{"key_down":"ctrl"}`, `{"key_up":"Escape"}` | One modifier or key down or up, no tap, no pause. |
 | `{"click":TARGET,"button":1,"count":1,"mods":["shift"],"at":[4,"50%"]}` | Moves to the target and clicks. `button` 3 is a right-click, `count` 2 a double-click. `"release_mods_first":true` lifts the modifiers between press and release. `"left_bound":"browser"` keeps the aim right of a remembered box's left edge. |
 | `{"select":{"entry":"readme.md","dir":"$root"}}` | Clicks the entry, and again after 4 s if it is still not selected. |
@@ -147,7 +150,7 @@ Pointer moves approach targets cleanly so enter and motion handlers run before c
 | `{"during":PREDICATE,"ms":1200,"every_ms":50,"message":"..."}` | Fails as soon as the predicate stops holding within `ms`. `"during":[{"check":P,"message":"..."},...]` checks several in order. |
 | `{"settle":TARGET,"timeout_ms":15000,"as":"entered"}` | Waits until the target's box repeats for three polls and keeps it (as the last settle, and under `as`), for `moved` and `kept`. |
 | `{"holds":PREDICATE}` | Replies `true` or `false` in `result`; never fails. |
-| `{"query":"state"}`, `"tree"`, `"prefs"` | The snapshot, the widget tree as text, or `settings.toml` as JSON in `result`. |
+| `{"query":"state"}`, `"tree"`, `"prefs"`, `"elements"` | The snapshot, the widget tree as text, `settings.toml` as JSON, or Rune's full `ElementInfo` JSON in `result`. |
 
 ### Memory and notes
 
@@ -180,7 +183,7 @@ These run in the runner (`drive` in `tests/qa/drive.rs`), between process comman
 | `{"proc":{"gone":"$pids"}}`, `{"proc":{"parent_is_app":"$pid"},"timeout_ms":0}`, `{"proc":{"kill":"$pid"}}`, `{"proc":{"app_cwd":"/"}}` | Waits until noted pids exit; checks a pid's parent is the app; SIGKILLs an app child (only); waits until the app's working folder is the path. |
 | `{"launch":["$fixture/requested-missing"],"percent_path":true}` | Runs another `strata` with arguments in the fixture directory (needs `session_bus`, 30 s limit); it hands them to the running app over the bus and exits. `percent_path` turns `%XX` into raw bytes. |
 | `{"dbus_send":["--print-reply","--dest=...","/path","iface.Method","array:string:file://..."]}` | `dbus-send --session` on the private bus (needs `session_bus`); fails on a non-zero exit. |
-| `{"screenshot":"hover.png"}` | Writes the accessibility tree snapshot at this step as `<name>.txt` (e.g., `hover.txt`) in the run's artifacts. |
+| `{"screenshot":"hover.png"}` | Captures a real PNG (`hover.png`) in the run's artifacts via `{"snap":...}` on both offscreen (lazy GPU) and `session` (`wlr-screencopy-unstable-v1`) hosts, falling back to an accessibility tree dump (`hover.txt`) on error. |
 
 ### Peers
 
@@ -190,7 +193,7 @@ These run in the runner (`drive` in `tests/qa/drive.rs`), between process comman
 | `{"portal_response":{"done":false},"message":"..."}` | Asserts the request has not answered yet. |
 | `{"portal_response":{"done":true,"status":0,"names":[...],"paths":[...],"keep":"output","png":{...},"discard":true},"timeout_ms":20000,"message":"..."}` | Waits for the answer and checks its status, chosen names (a set) or paths (in order); `keep` notes the first path, `png` checks it as the `fs` `png` check does, `discard` removes its download directory. |
 | `{"http":"<base64>","as":"url"}`, `{"http_requests":1,"message":"..."}` | Serves the bytes as `image/png` to every GET on 127.0.0.1 until the final state is read, its URL noted; asserts how many requests came. |
-| `{"foreign":{"paths":["$fixture/a"],"move_only":true},"as":"foreign","message":"..."}` | Starts a separate drag-source peer process (`tests/qa/foreign_drag_source.py`, needs `session_bus` and `"host": "session"`) offering the paths and keeps its button's box as a `kept` target; `sway` tiles it beside Strata. |
+| `{"foreign":{"paths":["$fixture/a"],"move_only":true},"as":"foreign","message":"..."}` | Starts a separate `strata-test-peer` Wayland drag source (needs `"host": "session"`) offering the paths and keeps its window's box as a `kept` target; `sway` places it beside Strata. |
 | `{"foreign":{"offers":[{"mime":"text/plain;charset=utf-8","path":"$environment/text"}]},"as":"foreign"}` | The drag source also, or instead, offers each file's bytes as they are under its MIME type, as a browser offers images, text, and addresses. |
 | `{"foreign_label":"Foreign drag finished","message":"..."}`, `{"foreign_stop":true}` | Waits for the drag source to show a label; stops it. |
 | `{"zipcrypto":{"path":"password.zip","password":"zipsecret","member":"some.txt","contents":"...","deflated":true},"as":"collision"}` | Writes a ZipCrypto archive with a random header and notes the first numeric password below 4096 that also passes the header check. `contents` may be `{"repeat":"text","count":64}`. |
@@ -262,8 +265,8 @@ run's scratch directory.
 ## Targets
 
 A target names a widget the way a person sees it, never a screen point. It is
-resolved from the widget's bounds in its native surface plus that surface's X
-origin (which covers popovers), looked up for up to 15 s, and the pointer aims
+resolved from the widget's bounds in the window's AccessKit tree (including
+overlay popovers and dialogs), looked up for up to 15 s, and the pointer aims
 only once its box comes through a painted frame unchanged: a row a listing has
 just added or replaced can report a box before its first allocation lands. A
 lookup that breaks, such as an unrealized surface, is an error, never
@@ -446,10 +449,29 @@ pointer <x> <y> button <n> down|up
 Coordinates are window points and key names are the scenario's own names or
 `ctrl`, `shift`, `alt`, `altgr`.
 
-`{"keymap":{"layouts":"us,ru","variants":"","group":1,"caps_lock":false}}` is
-an internal runner request sent to the offscreen host after a `layout` step
-(scenarios cannot write it directly). `{"invariants":{}}` queries internal
-consistency invariants (`crates/strata-app/src/qa/invariants.rs`).
+Several commands are accepted only by `parse_request` (never in scenario files,
+keeping scenario-writable `strata_qa::COMMANDS` frozen at 35):
+
+- `{"keymap":{"layouts":"us,ru","variants":"","group":1,"caps_lock":false}}` —
+  sent by the runner to the offscreen host after a `layout` step.
+- `{"invariants":{}}` — queries internal consistency invariants
+  (`crates/strata-app/src/qa/invariants.rs`).
+- `{"snap":"/path/to/out.png"}` / `{"snap":{"path":"...","scale":2.0}}` —
+  captures a PNG via lazy GPU on offscreen hosts or `wlr-screencopy-unstable-v1`
+  on `session` hosts (used by `tests/qa/screen.rs` and
+  `./scripts/qa-drive.sh screenshot`; `scale` must be finite in `(0, 8]` and is
+  offscreen-only).
+- `{"env":{"theme":"light"|"dark","scale":2.0,"reduced_motion":false,"animations":true}}`
+  — live runtime overrides for `./scripts/qa-drive.sh` (`scale` must be finite
+  in `(0, 8]`; `scale` and `reduced_motion` are offscreen-only;
+  `"animations":true` disables `Stage` auto-settling).
+- `{"step_ms":16}` / `{"step_ms":{"ms":100,"frames":6}}` — deterministic
+  virtual-clock stepping on the offscreen host without sleeping or
+  auto-settling (`ms <= 600000`, `frames` in `1..=10000`).
+
+New Rune-native animation, `rune::motion_gate`, rendering, IME, and gesture
+tests belong in headless Rust tests (`mise run test`) or visual/motion checks
+via `./scripts/rune-tool.sh` rather than new scenario commands.
 
 A reply is `{"ok","app","changed","criticals","result","failures","error"}`:
 `ok` false with `error` stops the run; `failures` lists
@@ -517,8 +539,8 @@ A failed run, or every run with `STRATA_QA_KEEP_ARTIFACTS=1`, writes
 | `transcript.jsonl` | `{"command":..., "reply":...}` per step, starting with the `{"launch":true}` reply (and one per restart): the `app` snapshot after every step. |
 | `tree.txt` | The accessibility tree: `role#key role="..." name="..." description="..." (x,y wxh)`, headed by `focus: ...`. |
 | `state.json` | The snapshot after the last step, once two reads 250 ms apart agree (at most 5 s). |
-| `screenshot.txt` | Offscreen capture note referencing `tree.txt` (written by `tests/qa/screen.rs` on both offscreen and session hosts). |
+| `screenshot.png` (or `screenshot.txt`) | Final PNG captured by `tests/qa/screen.rs` on both offscreen (lazy GPU) and `session` (`wlr-screencopy-unstable-v1`) hosts while the app is responsive, falling back to `screenshot.txt` on capture error or when unresponsive. |
 | `strata.log`, `sway.log` | The app's log and, for session runs, the compositor's log. |
 | `input.log` | Every synthetic event, as above. |
 | `fixture.txt` | The fixture listing with sizes and link targets. |
-| `<name>.txt` | Explicit `screenshot` step captures (accessibility tree snapshot written under the step's `.png` stem). |
+| `<name>.png` (or `<name>.txt`) | Explicit `screenshot` step captures (PNG on offscreen and session hosts, falling back to `<name>.txt` accessibility tree dump on error). |

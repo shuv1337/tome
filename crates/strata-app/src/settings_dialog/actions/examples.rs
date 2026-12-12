@@ -1,25 +1,51 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
-use rune_kit::{IconButton, IconButtonVariant, Placement, TextInput, popover};
-use strata_components::scroll::Bar;
+use crate::settings_dialog::fonts;
+use rune::{
+    Color, Cursor, El, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text, text_input,
+};
+use rune_kit::{Placement, popover};
+use strata_components::{
+    contract::search_fold,
+    dialog::form::{self, EntryState},
+    scroll::Bar,
+};
 use strata_core::{
     i18n::tr,
     model::action::examples::{ACTION_EXAMPLES, ActionExample},
 };
+use strata_desktop::keys::bindings::{DOWN, ENTER, ESCAPE_ANY};
 use strata_kit::{icons::IconName, look::Look};
 
 use super::editor::EditorSession;
 use crate::{
     App, buttons,
+    commands::{self, Situation},
     settings_dialog::controls::{
-        SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, bounded_scroll_with_bar, settings_bar_look,
+        PRESS_SCALE, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, action_states,
+        bounded_scroll_with_bar, category_chip_colors, category_chip_states, menu_row_states,
+        search_clear_button, settings_bar_look,
     },
 };
 
 pub(super) const EXAMPLES_BTN_KEY: &str = "settings-action-editor-library";
 pub(super) const EXAMPLES_SEARCH_KEY: &str = "settings-action-library-search";
 const EXAMPLES_CLEAR_KEY: &str = "settings-action-library-clear";
+
+/// `min-width: 440px` inside the popover's 1 px border.
+const POPOVER_WIDTH: f32 = 442.0;
+const SEARCH_PAD: f32 = 6.0;
+/// The search entry's `padding-left: calc(1em + 24px)`, around its 15 px glyph.
+const SEARCH_ICON: f32 = 15.0;
+const SEARCH_ICON_INSET: f32 = 3.0;
+const SEARCH_TEXT_GAP: f32 = 10.0;
+const SEARCH_ICON_ALPHA: f32 = 0.65;
+const CHIP_MIN_H: f32 = 22.0;
+const CHIP_RADIUS: f32 = 14.0;
+const LIST_PAD: f32 = 6.0;
+/// The dialog's `.settings-option-description` size, which outranks `.action-library-requirements`.
+const NOTE_EM: f32 = 0.88;
+const BADGE_EM: f32 = 0.75;
 
 pub(super) fn library_button(look: &Look, open: bool) -> El {
     let kit = &look.kit;
@@ -48,30 +74,60 @@ pub(super) fn library_button(look: &Look, open: bool) -> El {
         .items_center()
         .radius(look.round(5.0))
         .fill(fill)
-        .border(1.0, border)
-        .hover(kit.alpha(c.bg_accent, 0.15))
-        .press(kit.alpha(c.bg_accent, 0.22))
+        .border(1.0, border);
+    // Open, GTK keeps the pressed look and lights nothing more on hover.
+    let btn = if open {
+        btn.press_scale(PRESS_SCALE)
+    } else {
+        action_states(look, btn).press_color(c.text_accent)
+    };
+    let btn = btn
         .focusable(true)
         .focus_ring(2.0, 1.0, kit.alpha(c.border_focus, 0.50))
         .cursor(Cursor::Pointer)
         .child(icon(glyph, 15.0).color(c.icon_accent).a11y_hidden())
         .child(text(tr("Library")).font(kit.ty.ui).color(ink).a11y_hidden())
         .on_press_tx(|app: &mut App, tx: &mut Tx| toggle_popover(app, tx));
+    let btn = buttons::open_on_down(
+        btn,
+        |app: &App| {
+            app.settings_dialog
+                .actions
+                .editor
+                .as_ref()
+                .is_none_or(|editor| editor.examples_open)
+        },
+        |app: &mut App, tx: &mut Tx| open_popover(app, true, tx),
+    );
     buttons::on_return(EXAMPLES_BTN_KEY, btn)
 }
 
-fn toggle_popover(app: &mut App, tx: &mut Tx) {
+fn open_popover(app: &mut App, show_ring: bool, tx: &mut Tx) {
     let Some(editor) = app.settings_dialog.actions.editor.as_mut() else {
         return;
     };
-    editor.examples_open = !editor.examples_open;
+    editor.examples_open = true;
     editor.pending_example = None;
-    if editor.examples_open {
-        let len = editor.examples_query.text.len();
-        editor.examples_query.set_selection(0, len);
-        tx.focus_when_shown(EXAMPLES_SEARCH_KEY, tx.focus_visible() || tx.by_keys());
+    let len = editor.examples_query.text.len();
+    editor.examples_query.set_selection(0, len);
+    tx.focus_when_shown(EXAMPLES_SEARCH_KEY, show_ring);
+}
+
+fn toggle_popover(app: &mut App, tx: &mut Tx) {
+    let is_open = app
+        .settings_dialog
+        .actions
+        .editor
+        .as_ref()
+        .is_some_and(|editor| editor.examples_open);
+    if is_open {
+        if let Some(editor) = app.settings_dialog.actions.editor.as_mut() {
+            editor.examples_open = false;
+            editor.pending_example = None;
+            editor.examples_bar.release();
+        }
     } else {
-        editor.examples_bar.release();
+        open_popover(app, tx.focus_visible() || tx.by_keys(), tx);
     }
 }
 
@@ -92,7 +148,7 @@ pub(super) fn build_popover(look: &Look, session: &EditorSession, layer: &mut Ve
     let kit = &look.kit;
     let c = &kit.c;
     let divider = kit.alpha(c.std_border, c.std_border.a * 0.35);
-    let query = session.examples_query.text.to_lowercase();
+    let query = search_fold(&session.examples_query.text);
     let visible: Vec<&'static ActionExample> = ACTION_EXAMPLES
         .iter()
         .filter(|example| matches(example, &query, session.examples_category))
@@ -102,14 +158,20 @@ pub(super) fn build_popover(look: &Look, session: &EditorSession, layer: &mut Ve
         .key("settings-action-library-popover")
         .role("dialog")
         .label(tr("Script library"))
-        .w(440.0)
+        .w(POPOVER_WIDTH)
         .focus_return(EXAMPLES_BTN_KEY)
+        .on_key_preview(commands::key_preview)
         .on_key(move |app: &mut App, ev: &KeyEvent, tx: &mut Tx| {
             popover_key(app, ev, tx, first_match)
         })
         .modal_tx(true, close_popover)
         .modal_wheel_outside(true)
-        .child(search_bar(look, &session.examples_query, divider))
+        .child(search_bar(
+            look,
+            &session.examples_query,
+            divider,
+            first_match,
+        ))
         .child(category_bar(look, session.examples_category, divider))
         .child(template_list(look, &session.examples_bar, &visible));
     if let Some(pending) = session.pending_example {
@@ -120,8 +182,8 @@ pub(super) fn build_popover(look: &Look, session: &EditorSession, layer: &mut Ve
         kit,
         surface,
         EXAMPLES_BTN_KEY,
-        Placement::Bottom,
-        look.space.xs,
+        Placement::BottomEnd,
+        0.0,
     ));
 }
 
@@ -131,33 +193,51 @@ fn popover_key(
     tx: &mut Tx,
     first_match: Option<&'static ActionExample>,
 ) -> bool {
-    match ev.key {
-        Key::Escape => {
-            close_popover(app, tx);
-            true
-        }
-        Key::Enter if tx.focused() == Some(EXAMPLES_SEARCH_KEY) => {
+    let at = Situation::of(app, tx);
+    let press = commands::read(app, ev, &at, tx).untyped();
+    if press.is(ESCAPE_ANY) {
+        close_popover(app, tx);
+        return true;
+    }
+    let search_focused = app
+        .settings_dialog
+        .actions
+        .editor
+        .as_ref()
+        .is_some_and(|editor| editor.examples_query.focused);
+    if search_focused {
+        if press.is(ENTER) {
             if let Some(example) = first_match {
                 pick_example(app, example, tx);
             }
-            true
+            return true;
         }
-        Key::Down if tx.focused() == Some(EXAMPLES_SEARCH_KEY) => {
+        if press.is(DOWN) {
             if let Some(example) = first_match {
                 tx.focus(example_key(example), true);
             }
-            true
+            return true;
         }
-        _ => false,
     }
+    false
 }
 
-fn search_bar(look: &Look, edit: &TextEdit, divider: Color) -> El {
-    let kit = &look.kit;
+/// GTK's `.action-library-search`: a Settings search entry drawn without its box until focused.
+fn search_input(look: &Look, edit: &TextEdit, first_match: Option<&'static ActionExample>) -> El {
+    let c = &look.kit.c;
     let label = tr("Search templates");
-    let input = TextInput::new(edit)
+    text_input(edit, form::entry_font(look))
+        .single_line()
+        .key(EXAMPLES_SEARCH_KEY)
         .label(label.clone())
-        .placeholder(label)
+        .placeholder(label, c.text_faint)
+        .color(c.text_base)
+        .caret(c.bg_accent, c.bg_accent)
+        .selection_style(form::entry_selection(look))
+        .spellcheck(false)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .on_edit(|app: &mut App| {
             &mut app
                 .settings_dialog
@@ -167,36 +247,62 @@ fn search_bar(look: &Look, edit: &TextEdit, divider: Color) -> El {
                 .expect("editor open")
                 .examples_query
         })
-        .on_change(|app: &mut App, _| {
+        .on_input_change(|app: &mut App, _: &mut Tx| {
             if let Some(editor) = app.settings_dialog.actions.editor.as_mut() {
                 editor.pending_example = None;
             }
         })
-        .build(kit)
-        .key(EXAMPLES_SEARCH_KEY)
-        .grow(1.0);
-    let mut bar = row()
-        .w_full()
-        .padding(6.0)
-        .gap(look.space.xs)
+        .on_input_key(move |app: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            popover_key(app, ev, tx, first_match)
+        })
+}
+
+fn search_bar(
+    look: &Look,
+    edit: &TextEdit,
+    divider: Color,
+    first_match: Option<&'static ActionExample>,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let input = search_input(look, edit, first_match);
+    let mut inner = row()
+        .key("settings-action-library-search-frame")
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], divider)
+        .gap(SEARCH_TEXT_GAP)
+        .min_w(0.0)
+        .child(
+            icon(look.icon(IconName::Search), SEARCH_ICON)
+                .color(kit.alpha(c.text_base, SEARCH_ICON_ALPHA))
+                .ml(SEARCH_ICON_INSET)
+                .a11y_hidden(),
+        )
         .child(input);
     if !edit.text.is_empty() {
-        let clear = IconButton::new(look.icon(IconName::Close))
-            .variant(IconButtonVariant::Ghost)
-            .label(tr("Clear search"))
-            .on_press_tx(|app: &mut App, tx: &mut Tx| {
-                if let Some(editor) = app.settings_dialog.actions.editor.as_mut() {
-                    editor.examples_query.replace_text("");
-                    editor.pending_example = None;
-                }
-                tx.focus(EXAMPLES_SEARCH_KEY, true);
-            })
-            .build(kit);
-        bar = bar.child(buttons::on_return(EXAMPLES_CLEAR_KEY, clear));
+        inner = inner.child(search_clear_button(look, EXAMPLES_CLEAR_KEY, |app, tx| {
+            if let Some(editor) = app.settings_dialog.actions.editor.as_mut() {
+                editor.examples_query.replace_text("");
+                editor.pending_example = None;
+            }
+            tx.focus(EXAMPLES_SEARCH_KEY, true);
+        }));
     }
-    bar
+    let state = EntryState {
+        focused: edit.focused,
+        invalid: false,
+        disabled: false,
+    };
+    let mut field = form::entry_frame(look, inner, state).fill(Color::TRANSPARENT);
+    if !edit.focused {
+        field = field.border(1.0, Color::TRANSPARENT);
+    }
+    row()
+        .w_full()
+        .padding(SEARCH_PAD)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], divider)
+        .border_layout()
+        .child(field)
 }
 
 fn category_bar(look: &Look, active: &'static str, divider: Color) -> El {
@@ -217,38 +323,37 @@ fn category_bar(look: &Look, active: &'static str, divider: Color) -> El {
         .gap(6.0)
         .flex_wrap()
         .border_sides([0.0, 0.0, 1.0, 0.0], divider)
+        .border_layout()
         .children(chips)
 }
 
 fn category_chip(look: &Look, name: &'static str, active: bool) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let (fill, border, ink) = if active {
-        (kit.alpha(c.bg_accent, 0.20), c.border_active, c.text_base)
-    } else {
-        (
-            Color::TRANSPARENT,
-            kit.alpha(c.std_border, c.std_border.a * 0.40),
-            c.text_muted,
-        )
-    };
+    let (fill, border, ink) = category_chip_colors(look, active);
     let label = tr(name);
-    let radius = look.round(14.0).min(11.0);
     let chip = row()
         .role("button")
         .label(label.clone())
         .checked(active)
-        .min_h(22.0)
+        .min_h(CHIP_MIN_H + 2.0)
         .px(9.0)
         .center()
-        .radius(radius)
+        .radius(look.round(CHIP_RADIUS))
         .fill(fill)
         .border(1.0, border)
-        .hover(look.fill.highlight)
+        .border_layout();
+    let chip = category_chip_states(look, chip, active)
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
-        .child(text(label).font(kit.ty.small).color(ink).a11y_hidden())
+        .child(
+            text(label)
+                .font(form::entry_font(look))
+                .color(ink)
+                .group_color(c.text_base)
+                .a11y_hidden(),
+        )
         .on_press(move |app: &mut App| {
             if let Some(editor) = app.settings_dialog.actions.editor.as_mut() {
                 editor.examples_category = name;
@@ -259,18 +364,11 @@ fn category_chip(look: &Look, name: &'static str, active: bool) -> El {
 }
 
 fn template_list(look: &Look, bar: &Bar, visible: &[&'static ActionExample]) -> El {
-    let mut inner = col()
-        .w_full()
-        .min_w(0.0)
-        .pl(6.0)
-        .pr(12.0)
-        .pt(6.0)
-        .pb(10.0)
-        .gap(4.0);
+    let mut inner = col().w_full().min_w(0.0).padding(LIST_PAD).gap(4.0);
     if visible.is_empty() {
         inner = inner.child(
             text(tr("No templates match your search."))
-                .font(look.kit.ty.small)
+                .font(form::font(look, NOTE_EM))
                 .color(look.kit.c.text_muted)
                 .padding(8.0)
                 .wrap(),
@@ -309,9 +407,9 @@ fn template_row(look: &Look, example: &'static ActionExample) -> El {
     let inputs = tr(example.inputs);
     let requirement_text = tr(example.requirements);
     let req_line = rust_i18n::t!("Requires: %{value1}", value1 = requirement_text).into_owned();
-    let note = |copy: String| {
+    let note = |copy: String, em: f32| {
         text(copy)
-            .font(kit.ty.small)
+            .font(form::font(look, em))
             .color(c.text_muted)
             .wrap()
             .a11y_hidden()
@@ -320,9 +418,9 @@ fn template_row(look: &Look, example: &'static ActionExample) -> El {
         .w_full()
         .gap(4.0)
         .child(template_row_heading(look, &name, example.runtime().label()))
-        .child(note(tr(example.description)))
-        .child(note(inputs.clone()))
-        .child(note(req_line));
+        .child(note(tr(example.description), NOTE_EM))
+        .child(note(inputs.clone(), NOTE_EM))
+        .child(note(req_line, NOTE_EM));
     let btn = col()
         .role("button")
         .label(name)
@@ -330,9 +428,10 @@ fn template_row(look: &Look, example: &'static ActionExample) -> El {
         .w_full()
         .px(8.0)
         .py(10.0)
-        .radius(look.round(6.0))
-        .hover(c.hover)
-        .press(c.pressed)
+        .radius(look.round(6.0));
+    // GTK's template rows are menu rows that do not shrink when pressed.
+    let btn = menu_row_states(look, btn)
+        .press_scale(1.0)
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
@@ -346,12 +445,12 @@ fn template_row_heading(look: &Look, name: &str, runtime_label: &str) -> El {
     let c = &kit.c;
     let badge = row()
         .px(5.0)
-        .py(1.0)
         .radius(look.round(4.0))
         .border(1.0, kit.alpha(c.std_border, c.std_border.a * 0.40))
+        .border_layout()
         .child(
             text(runtime_label.to_owned())
-                .font(kit.ty.small)
+                .font(form::font(look, BADGE_EM))
                 .color(c.text_muted)
                 .a11y_hidden(),
         );
@@ -361,7 +460,7 @@ fn template_row_heading(look: &Look, name: &str, runtime_label: &str) -> El {
         .items_center()
         .child(
             text(name.to_owned())
-                .font(kit.ty.ui_medium)
+                .font(form::entry_font(look))
                 .color(c.text_base)
                 .grow(1.0)
                 .a11y_hidden(),
@@ -378,22 +477,17 @@ fn replace_confirmation(look: &Look, pending: &'static ActionExample, divider: C
         value2 = tr(pending.name)
     )
     .into_owned();
-    let keep = small_button(
-        look,
-        "settings-action-library-keep",
-        tr("Keep draft"),
-        false,
-    )
-    .on_press(|app: &mut App| {
-        if let Some(editor) = app.settings_dialog.actions.editor.as_mut() {
-            editor.pending_example = None;
-        }
-    });
+    let keep = small_button(look, "settings-action-library-keep", tr("Keep draft")).on_press(
+        |app: &mut App| {
+            if let Some(editor) = app.settings_dialog.actions.editor.as_mut() {
+                editor.pending_example = None;
+            }
+        },
+    );
     let replace = small_button(
         look,
         "settings-action-library-replace",
         tr("Replace script"),
-        true,
     )
     .on_press_tx(move |app: &mut App, tx: &mut Tx| apply_confirmed(app, pending, tx));
     col()
@@ -403,7 +497,12 @@ fn replace_confirmation(look: &Look, pending: &'static ActionExample, divider: C
         .py(10.0)
         .gap(8.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], divider)
-        .child(text(question).font(kit.ty.small).color(c.text_muted).wrap())
+        .child(
+            text(question)
+                .font(fonts::description(look))
+                .color(c.text_muted)
+                .wrap(),
+        )
         .child(
             row()
                 .w_full()
@@ -414,14 +513,10 @@ fn replace_confirmation(look: &Look, pending: &'static ActionExample, divider: C
         )
 }
 
-fn small_button(look: &Look, key: &'static str, label: String, accent: bool) -> El {
+/// GTK's outlined action button, which both of the draft prompt's answers are.
+fn small_button(look: &Look, key: &'static str, label: String) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let (fill, border, ink) = if accent {
-        (c.info.bg, c.border_active, c.text_accent)
-    } else {
-        (Color::TRANSPARENT, c.border_weak, c.text_base)
-    };
     let btn = row()
         .role("button")
         .label(label.clone())
@@ -430,18 +525,14 @@ fn small_button(look: &Look, key: &'static str, label: String, accent: bool) -> 
         .py(4.0)
         .center()
         .radius(look.round(5.0))
-        .fill(fill)
-        .border(1.0, border)
-        .hover(if accent {
-            kit.alpha(c.bg_accent, 0.18)
-        } else {
-            c.hover
-        })
-        .press(c.pressed)
+        .fill(Color::TRANSPARENT)
+        .border(1.0, kit.alpha(c.std_border, c.std_border.a * 0.54));
+    let btn = action_states(look, btn)
+        .press_color(c.text_accent)
         .focusable(true)
         .focus_ring(2.0, 1.0, kit.alpha(c.border_focus, 0.50))
         .cursor(Cursor::Pointer)
-        .child(text(label).font(kit.ty.ui).color(ink).a11y_hidden());
+        .child(text(label).font(kit.ty.ui).color(c.text_base).a11y_hidden());
     buttons::on_return(key, btn)
 }
 
@@ -487,8 +578,8 @@ pub(super) fn matches(example: &ActionExample, query: &str, category: &str) -> b
         .flat_map(|field| [(*field).to_owned(), tr(field)])
         .chain([example.runtime().label().to_owned()])
         .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+        .join(" ");
+    let text = search_fold(&text);
     query.split_whitespace().all(|word| text.contains(word))
 }
 

@@ -37,8 +37,10 @@ pub(super) fn drawer() -> DrawerLabels {
     labels.find_next = tr("Next match");
     labels.find_close = tr("Close find");
     labels.no_matches = tr("No matches");
+    labels.partial_results = tr("Partial results");
     labels.match_of = match_of;
     labels.divider = tr("Preview panel minimum width");
+    labels.narrow = tr("Widen the window to see the preview.");
     labels.detail_descriptions = [tr("Size"), tr("Modified"), tr("Type")];
     labels
 }
@@ -62,7 +64,7 @@ fn match_of(current: usize, total: usize) -> String {
 
 pub(super) fn code() -> CodeLabels {
     let mut labels = CodeLabels::default();
-    labels.document = tr("Source");
+    labels.document = tr("Source code");
     labels.position = tr("Document position");
     labels.line_of = tr("Line %{line} of %{lines}")
         .replace("%{line}", "{line}")
@@ -74,6 +76,7 @@ pub(super) fn code() -> CodeLabels {
 pub(super) fn document() -> DocumentLabels {
     let mut labels = DocumentLabels::default();
     labels.document = tr("Document");
+    labels.position = tr("Document position");
     labels.copy_code = tr("Copy code");
     labels.code_copied = tr("Code copied");
     labels.copy_diagram = tr("Copy diagram source");
@@ -117,7 +120,7 @@ pub(super) fn archive() -> ArchiveLabels {
     labels.root = tr("Contents");
     labels.up = tr("Go up one level");
     labels.empty = tr("This folder is empty");
-    labels.list = String::new();
+    labels.list = tr("Archive contents");
     labels.counts = archive_counts;
     labels.size = file_size;
     labels
@@ -143,6 +146,8 @@ pub(super) fn archive_prompt() -> PromptLabels {
     labels.detail = tr("Enter the password to preview the archive contents");
     labels.placeholder = tr("Password");
     labels.unlock = tr("Unlock");
+    labels.show_password = tr("Show password");
+    labels.hide_password = tr("Hide password");
     labels
 }
 
@@ -167,16 +172,35 @@ pub(super) fn position_caption(position: Position) -> String {
     .into_owned()
 }
 
+/// Active listing entries for the previewed depth and whether they come from filter results.
+pub(super) fn active_listing(
+    app: &crate::App,
+) -> Option<(Vec<strata_core::model::FileEntry>, bool)> {
+    let depth = app.preview.current_depth?;
+    if let Some(entries) = crate::filter::targets::displayed_at(app, depth) {
+        return Some((entries, true));
+    }
+    let show_hidden = app
+        .browser
+        .column_preferences(depth)
+        .unwrap_or_else(|| app.browser.preferences())
+        .show_hidden;
+    let entries = (0..)
+        .map_while(|position| app.browser.entry_at(depth, position))
+        .filter(|file| show_hidden || !file.is_hidden)
+        .collect();
+    Some((entries, false))
+}
+
 pub(super) fn listing_position(
     app: &crate::App,
     entry: &strata_core::model::FileEntry,
     kind: fn(&strata_core::model::FileEntry) -> bool,
 ) -> Option<Position> {
-    let depth = app.preview.current_depth?;
-    let show_hidden = app.browser.preferences().show_hidden;
-    let files: Vec<_> = (0..)
-        .map_while(|position| app.browser.entry_at(depth, position))
-        .filter(|file| (show_hidden || !file.is_hidden) && file.is_file() && kind(file))
+    let (entries, results) = active_listing(app)?;
+    let files: Vec<_> = entries
+        .into_iter()
+        .filter(|file| file.is_file() && kind(file))
         .collect();
     let index = files
         .iter()
@@ -184,6 +208,6 @@ pub(super) fn listing_position(
     Some(Position {
         index: index + 1,
         count: files.len(),
-        results: false,
+        results,
     })
 }

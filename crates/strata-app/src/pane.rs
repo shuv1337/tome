@@ -5,7 +5,7 @@ use std::rc::Rc;
 use strata_components::{
     collection::{
         element::{CollectionState, Group, Groups},
-        selection::{Listing, SyncRule},
+        selection::{AnchorRule, Listing, SyncRule},
     },
     contract::{Entry, EntryId, EntrySource, ThumbKey},
 };
@@ -15,7 +15,7 @@ use strata_fs::app::Browser;
 use crate::{
     events::{Added, Change, Marks, Moved},
     handover::{self, Held, Kept, Moving, Shown},
-    listing::{Column, Edit, Load},
+    listing::{Column, Edit, Load, PendingName, RowFilter},
     slots::Worn,
 };
 
@@ -62,6 +62,8 @@ pub(crate) struct Pane {
     columns: Vec<Column>,
     /// The window's saved item colours and icons, indexed by [`EntryId`].
     worn: Rc<Worn>,
+    /// Optimistic label override for an in-flight or awaiting-refresh plain rename.
+    pending_rename: Option<PendingName>,
     /// The browser's column shown: its active one, once it has one.
     shown: Option<usize>,
     /// Moves with every folder shown, so two folders of one length never share a version.
@@ -106,6 +108,7 @@ impl Pane {
             scope,
             columns: Vec::new(),
             worn: Worn::empty(),
+            pending_rename: None,
             shown: None,
             generation: 0,
             held: Held::of(&collection),
@@ -130,6 +133,13 @@ impl Pane {
         }
     }
 
+    pub(crate) fn set_pending_rename(&mut self, pending: Option<PendingName>) {
+        self.pending_rename = pending.clone();
+        for column in &mut self.columns {
+            column.set_pending_rename(pending.clone());
+        }
+    }
+
     pub(crate) fn set_layout_key(&mut self, layout: u64) {
         self.collection.set_layout_key(layout);
     }
@@ -141,6 +151,20 @@ impl Pane {
 
     pub(crate) fn listing(&self) -> Option<&Column> {
         self.columns.get(self.shown?)
+    }
+
+    pub(crate) fn thumbnail_of(
+        &self,
+        id: EntryId,
+    ) -> Option<strata_components::contract::ThumbKey> {
+        self.listing()
+            .and_then(|col| col.thumbnail_of(id))
+            .or_else(|| {
+                self.columns
+                    .iter()
+                    .rev()
+                    .find_map(|col| col.thumbnail_of(id))
+            })
     }
 
     #[cfg(feature = "qa")]
@@ -281,19 +305,27 @@ impl Pane {
             Change::Loaded {
                 depth,
                 load,
+                truncated,
                 marks,
                 grouping,
             } => {
                 self.follow_grouping(depth, grouping);
                 if let Some(column) = self.columns.get_mut(depth) {
                     column.set_load(load);
+                    column.set_truncated(truncated);
                     column.set_busy(false);
                 }
                 self.settle_at(depth, &marks, tx);
             }
+            Change::Reloading { depth } => self.reload(depth, tx),
             Change::Busy { depth, busy } => {
                 if let Some(column) = self.columns.get_mut(depth) {
                     column.set_busy(busy);
+                }
+            }
+            Change::NotResponding { depth, stalled } => {
+                if let Some(column) = self.columns.get_mut(depth) {
+                    column.set_not_responding(stalled);
                 }
             }
             Change::Hidden { show_hidden, marks } => {
@@ -346,14 +378,18 @@ impl Pane {
             active,
             grouping,
             reveal,
+            not_responding,
         } = added;
         self.columns.truncate(depth);
         // The browser adds columns in order, each after the last.
         if self.columns.len() != depth {
             return;
         }
-        let mut column = Column::new(location, show_hidden, None).with_worn(self.worn.clone());
+        let mut column = Column::new(location, show_hidden, None)
+            .with_worn(self.worn.clone())
+            .with_pending_rename(self.pending_rename.clone());
         column.set_grouping(grouping);
+        column.set_not_responding(not_responding);
         self.columns.push(column);
         if active || self.shown == Some(depth) {
             self.show(Some(depth), reveal, tx);
@@ -367,6 +403,7 @@ impl Pane {
             };
             column.relocate(moved.location, None);
             column.set_grouping(moved.grouping);
+            column.set_not_responding(moved.not_responding);
             column.apply(Edit::Replace(moved.rows));
             self.settle_at(depth, &moved.marks, tx);
         }
@@ -401,11 +438,34 @@ impl Pane {
         }
     }
 
+    fn reload(&mut self, depth: usize, tx: &mut rune::Tx) {
+        if self.shown != Some(depth) || self.collection.restore_pending() {
+            return;
+        }
+        let Some(column) = self
+            .columns
+            .get(depth)
+            .filter(|column| restore::listed(column))
+        else {
+            return;
+        };
+        let position = self.collection.position(column);
+        let keyboard = self.collection.keyboard_mode();
+        let _ = self
+            .collection
+            .enter(self.scope, column, Some(&position), Listing::Loading, tx);
+        if keyboard {
+            self.collection.keyboard_moved();
+        }
+        self.held = Held::of(&self.collection);
+    }
+
     fn selected(&mut self, selection: Change, tx: &mut rune::Tx) {
         let Change::Selection {
             depth,
             marks,
             reveal,
+            explicit,
             ..
         } = selection
         else {
@@ -413,6 +473,12 @@ impl Pane {
         };
         if self.shown != Some(depth) {
             return;
+        }
+        if self.collection.restore_pending() {
+            if !explicit {
+                return;
+            }
+            self.collection.cancel_restore();
         }
         self.adopt(&marks);
         if reveal {
@@ -474,7 +540,8 @@ impl Pane {
                 restore::keep_provisional(column, &mut self.collection, marks);
             }
             self.restored = Some(Held::of(&self.collection));
-        } else if !handover::placed(before, &self.collection) {
+        } else if !self.collection.restore_pending() && !handover::placed(before, &self.collection)
+        {
             let kept = self
                 .shown
                 .and_then(|depth| self.columns.get(depth))
@@ -482,8 +549,8 @@ impl Pane {
                     handover::kept_neighbour(before, column, &self.collection, marks)
                 });
             self.adopt(kept.as_ref().unwrap_or(marks));
-            if kept.is_some() {
-                self.kept.keep(kept.as_ref());
+            if let Some(kept) = kept.as_ref() {
+                self.kept.keep(kept);
             }
         }
     }
@@ -553,6 +620,99 @@ impl Pane {
         };
         let _ = self.collection.selection.select_only(column, index);
         self.collection.note_selection(column);
+    }
+
+    /// Narrows column `depth`'s loaded rows in place, syncing selection and grouping when shown.
+    pub(crate) fn set_in_place_filter(
+        &mut self,
+        depth: usize,
+        filter: Option<RowFilter>,
+        tx: &mut rune::Tx,
+    ) -> bool {
+        let Some(column) = self.columns.get_mut(depth) else {
+            return false;
+        };
+        if !column.set_filter(filter) {
+            return false;
+        }
+        if self.shown == Some(depth) {
+            self.sync(tx);
+            if let Some(column) = self.columns.get(depth) {
+                self.collection.note_selection(column);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn reveal_index(&self, depth: usize, index: usize, tx: &mut rune::Tx) {
+        if let Some(column) = self.shown_column(depth) {
+            self.collection.reveal(self.scope, column, index, tx);
+        }
+    }
+
+    /// Selects entry `id` alone, moves the cursor onto it, and reveals it in view.
+    pub(crate) fn land(&mut self, depth: usize, id: EntryId, tx: &mut rune::Tx) {
+        let Some(column) = self
+            .columns
+            .get(depth)
+            .filter(|_| self.shown == Some(depth))
+        else {
+            return;
+        };
+        let Some(index) = column.index_of(id) else {
+            return;
+        };
+        let _ = self.collection.selection.select_only(column, index);
+        self.collection.note_selection(column);
+        self.collection.reveal(self.scope, column, index, tx);
+    }
+
+    /// Moves the cursor to `index` without replacing any committed selection.
+    pub(crate) fn move_cursor_to(&mut self, depth: usize, index: usize, tx: &mut rune::Tx) {
+        let Some(column) = self
+            .columns
+            .get(depth)
+            .filter(|_| self.shown == Some(depth))
+        else {
+            return;
+        };
+        let _ = self
+            .collection
+            .selection
+            .move_cursor(column, index, AnchorRule::Keep);
+        self.collection.note_selection(column);
+        self.collection.keyboard_moved();
+        self.collection.reveal(self.scope, column, index, tx);
+    }
+
+    /// Selects every currently shown row of column `depth`, respecting any in-place filter.
+    pub(crate) fn select_all(&mut self, depth: usize) {
+        let Some(column) = self
+            .columns
+            .get(depth)
+            .filter(|_| self.shown == Some(depth))
+        else {
+            return;
+        };
+        let Some(last) = column.len().checked_sub(1) else {
+            return;
+        };
+        let selection = &mut self.collection.selection;
+        let anchor = match selection.anchor() {
+            Some(_) => AnchorRule::Keep,
+            None => AnchorRule::Move,
+        };
+        let _ = selection.select_all(column);
+        let _ = selection.move_cursor(column, last, anchor);
+        self.collection.note_selection(column);
+    }
+
+    pub(crate) fn keyboard_moved(&mut self) {
+        self.collection.keyboard_moved();
+    }
+
+    pub(crate) fn cancel_restore(&mut self) {
+        self.collection.cancel_restore();
     }
 }
 

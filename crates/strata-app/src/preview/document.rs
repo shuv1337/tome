@@ -80,7 +80,7 @@ fn remap_channel(base: f32, delta: f32, luma: f32) -> u8 {
 fn is_tinted_media(source: &DocumentMedia) -> bool {
     match source {
         DocumentMedia::Math { .. } | DocumentMedia::Mermaid(_) => true,
-        DocumentMedia::Image(_) => false,
+        DocumentMedia::Image(_) | DocumentMedia::EmbeddedImage { .. } => false,
     }
 }
 
@@ -321,7 +321,7 @@ fn format_media_error(source: &DocumentMedia, alt: &str, reason: &str) -> String
             let head = rust_i18n::t!("Equation unavailable: %{message}", message = message);
             format!("{head}\n{tex}")
         }
-        DocumentMedia::Image(_) => {
+        DocumentMedia::Image(_) | DocumentMedia::EmbeddedImage { .. } => {
             rust_i18n::t!("Image: %{alt}\n%{message}", alt = alt, message = message).into_owned()
         }
         DocumentMedia::Mermaid(diagram) => {
@@ -354,6 +354,7 @@ pub(super) fn build_view(
     DocumentView::new(get, get_mut)
         .blocks(blocks)
         .labels(labels::document())
+        .document_home_end(crate::shell::preferences(app).tenxer_mode)
         .on_intent(on_document_intent)
         .build(app, &app.look, cx)
 }
@@ -436,7 +437,7 @@ fn convert_kind(index: usize, kind: DocumentUnitKind, text: &str) -> (UnitKind, 
         ),
         DocumentUnitKind::Media { source, list_depth } => {
             let media = match &source {
-                DocumentMedia::Image(_) => Media::Image,
+                DocumentMedia::Image(_) | DocumentMedia::EmbeddedImage { .. } => Media::Image,
                 DocumentMedia::Mermaid(src) => Media::Diagram {
                     source: Arc::from(src.as_str()),
                 },

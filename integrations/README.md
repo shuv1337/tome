@@ -45,8 +45,8 @@ icon = "logo"                     # optional; drawn beside the menu heading
 logo = "logo.png"                 # PNG, at most 256×256 and 64 KiB
 
 [[requirements]]
-command = "kdeconnectd"           # looked up in trusted system directories
-packages = { pacman = "kdeconnect", apt = "kdeconnect", dnf = "kdeconnect", zypper = "kdeconnect" }
+command = "kdeconnect-cli"        # looked up in trusted system directories
+packages = { pacman = "kdeconnect", apt = "kdeconnect", dnf = "kde-connect", zypper = "kdeconnect-kde" }
 
 [[requirements]]
 module = "gi"                     # top-level; asked of the interpreter, never imported
@@ -66,7 +66,7 @@ provider that runs the command should resolve it the same way; the LocalSend
 provider shows how.
 
 `name` and `description` are Strata interface text: add them to every catalog
-under `data/locales/` in all thirteen languages (see
+under `data/locales/` in all fifteen languages (see
 [Internationalization](../docs/internationalization.md)). Messages the provider
 itself returns stay with the provider; follow the system locale as the protocol
 documentation describes.

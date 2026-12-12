@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use rune::{El, Tx, col, row, text};
 use strata_components::dialog::keep_words_whole;
-use strata_core::model::FileEntry;
-use strata_kit::look::Look;
+use strata_core::{i18n::tr, model::FileEntry};
+use strata_kit::{look::Look, typography};
 use strata_preview::sandbox::{
     self, Cancellation, MediaPreviewBackend, ParseOperation, raw_metadata::RawMetadata,
 };
@@ -37,7 +37,7 @@ pub(crate) fn rows(metadata: &RawMetadata) -> RawRows {
             available(
                 metadata
                     .focal_length
-                    .map(|mm| format!("{} mm", decimal(mm))),
+                    .map(|mm| rust_i18n::t!("%{length} mm", length = decimal(mm)).into_owned()),
             ),
         ),
         (
@@ -50,11 +50,18 @@ pub(crate) fn rows(metadata: &RawMetadata) -> RawRows {
 }
 
 fn available(value: Option<String>) -> String {
-    value.unwrap_or_else(|| "N/A".to_owned())
+    value.unwrap_or_else(|| tr("N/A"))
 }
 
 fn dimensions_text(dimensions: Option<(u32, u32)>) -> Option<String> {
-    dimensions.map(|(width, height)| format!("{width} × {height} pixels"))
+    dimensions.map(|(width, height)| {
+        rust_i18n::t!(
+            "%{width} × %{height} pixels",
+            width = width,
+            height = height
+        )
+        .into_owned()
+    })
 }
 
 fn decimal(value: f64) -> String {
@@ -66,11 +73,16 @@ fn decimal(value: f64) -> String {
 
 fn shutter_speed_text(value: f64) -> String {
     let reciprocal = value.recip();
-    if value < 1.0 && (reciprocal - reciprocal.round()).abs() < 1e-6 {
-        return format!("1/{reciprocal:.0} s");
-    }
-    let seconds = format!("{value:.9}");
-    format!("{} s", seconds.trim_end_matches('0').trim_end_matches('.'))
+    let seconds = if value < 1.0 && (reciprocal - reciprocal.round()).abs() < 1e-6 {
+        format!("1/{reciprocal:.0}")
+    } else {
+        let formatted = format!("{value:.9}");
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    rust_i18n::t!("%{seconds} s", seconds = seconds).into_owned()
 }
 
 fn gps_text((latitude, longitude): (f64, f64)) -> String {
@@ -134,25 +146,31 @@ pub(crate) fn spawn(
 
 pub(crate) fn section_el(look: &Look, key: &str, values: &RawRows, label_width: f32) -> El {
     let kit = &look.kit;
+    let heading_offset =
+        ((typography::line_of(kit.ty.ui) - typography::line_of(look.ty.heading)) * 0.5).max(0.0);
     let mut section = col().key(key.to_owned()).w_full().gap(look.space.xs);
     for (name, value) in values {
+        let heading = tr(name);
         let line = row()
             .w_full()
             .gap(look.space.md)
-            .center_y()
+            .items_start()
             .child(
-                text((*name).to_owned())
-                    .label((*name).to_owned())
+                text(heading.clone())
+                    .label(heading.clone())
                     .font(look.ty.heading)
                     .color(kit.c.text_muted)
-                    .w(label_width),
+                    .w(label_width)
+                    .mt(heading_offset),
             )
             .child(
                 text(keep_words_whole(value))
                     .label(value.clone())
-                    .description((*name).to_owned())
+                    .description(heading)
                     .font(kit.ty.ui)
                     .color(kit.c.text_base)
+                    .selectable(true)
+                    .selection_color(kit.selection())
                     .grow(1.0)
                     .min_w(0.0)
                     .wrap(),
@@ -161,3 +179,6 @@ pub(crate) fn section_el(look: &Look, key: &str, values: &RawRows, label_width: 
     }
     section
 }
+
+#[cfg(test)]
+mod tests;

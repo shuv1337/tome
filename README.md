@@ -29,6 +29,7 @@ Strata combines spatial Miller-column navigation with familiar Icons and List vi
   - [Fedora](#fedora)
   - [Nix and NixOS](#nix-and-nixos)
   - [Interactive installation](#interactive-installation)
+  - [Uninstalling](#uninstalling)
   - [AI-assisted installation](#ai-assisted-installation)
   - [Manual installation](#manual-installation)
 - [Usage and desktop integration](#usage-and-desktop-integration)
@@ -242,6 +243,19 @@ Non-interactive package installation requires passwordless sudo or cached creden
 Phone backends are not installed by the script. For optional iPhone/iPad or Android
 access, follow [Connecting phones](#connecting-phones) after installation.
 
+### Uninstalling
+
+`uninstall.sh` removes what `install.sh` installed: the binary, launcher entry,
+icon, FileManager1 service, Omarchy file-manager shortcuts, and the portal and
+udiskie integrations it enabled. It asks before changing anything, and keeps
+your settings and files unless you pass `--purge`. Use `--dry-run` to preview
+the plan and `--yes` to skip the confirmation. Installs owned by a package
+manager (COPR, AUR, Nix) are refused with a hint to remove them there.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lgse/strata/main/uninstall.sh | bash
+```
+
 ### AI-assisted installation
 
 Use this option to have a coding agent install and verify the latest release archive.
@@ -310,8 +324,11 @@ getconf GNU_LIBC_VERSION   # must report glibc 2.39 or newer
 On Arch Linux or Omarchy:
 
 ```bash
-sudo pacman -S --needed bubblewrap ffmpeg ffmpegthumbnailer fontconfig \
-  gdk-pixbuf2 gvfs poppler-glib
+sudo pacman -S --needed bubblewrap cairo ffmpeg ffmpegthumbnailer fontconfig \
+  gdk-pixbuf2 glib2 gvfs libpulse libxkbcommon pango poppler-glib \
+  vulkan-icd-loader wayland
+# On an X11 session:
+sudo pacman -S --needed libx11 libxcursor libxi libxkbcommon-x11
 # Optional SMB, AppImage icon, and broader camera RAW support:
 sudo pacman -S --needed gvfs-smb imagemagick libraw dcraw squashfs-tools
 ```
@@ -319,18 +336,23 @@ sudo pacman -S --needed gvfs-smb imagemagick libraw dcraw squashfs-tools
 On Fedora (prefer the [COPR package](#fedora), which installs these itself):
 
 ```bash
-sudo dnf install bubblewrap ffmpeg-free ffmpegthumbnailer fontconfig \
-  gdk-pixbuf2 gvfs poppler-glib
+sudo dnf install bubblewrap cairo ffmpeg-free ffmpegthumbnailer fontconfig \
+  gdk-pixbuf2 glib2 gvfs libwayland-client libxkbcommon pango poppler-glib \
+  pulseaudio-libs vulkan-loader
+# On an X11 session:
+sudo dnf install libX11 libXcursor libXi libxkbcommon-x11
 # Optional SMB, AppImage icon, and broader camera RAW support:
 sudo dnf install gvfs-smb ImageMagick LibRaw dcraw squashfs-tools
 ```
 
-Strata requires glibc **2.39 or newer** and a GPU or software Vulkan/OpenGL driver (no GTK4, GtkSourceView, or GStreamer runtime dependencies are needed). Other glibc-based distributions may work when they provide equivalent runtime libraries, but their package names and binary compatibility vary. Systems with an older glibc must [build Strata from source](#development-and-documentation).
+Strata requires glibc **2.39 or newer**. It renders on the GPU through a Vulkan driver when one is installed and on the CPU otherwise, and plays preview sound through PulseAudio (or PipeWire's PulseAudio service) or ALSA. No GTK4, GtkSourceView, or GStreamer runtime dependencies are needed. Other glibc-based distributions may work when they provide equivalent runtime libraries, but their package names and binary compatibility vary. Systems with an older glibc must [build Strata from source](#development-and-documentation).
 
 Device discovery requires the GVfs UDisks2 volume monitor (`gvfs` on Arch and
 Fedora; `gvfs-daemons` on Debian/Ubuntu). Without that backend, removable drives
 may be absent from Devices. SMB support remains optional. Phones need additional
-backends; see [Connecting phones](#connecting-phones).
+backends; see [Connecting phones](#connecting-phones). Opening a folder as
+administrator needs GVfs's admin backend (`gvfs` on Arch and Fedora;
+`gvfs-backends` on Debian/Ubuntu).
 
 If previews, thumbnails, network locations, or drives don't work after installation,
 open **Settings → Diagnostics** and select **Run**. It tests each of these features,
@@ -858,7 +880,7 @@ The deliberate tradeoff: this is fast **filename and path** search, not file-con
 
 Files shown while browsing are untrusted. Image, camera RAW, PDF, thumbnail, and media parsing therefore runs out of process through **Bubblewrap**, not inside the main Strata process. Each short-lived helper receives namespace isolation, a minimal read-only runtime, exactly one canonicalized input file, private output and temporary directories, no network, and no capabilities. Memory, CPU/wall time, input, file, and parent-side output limits bound the work.
 
-Only media helpers may receive allowlisted GPU render devices, and only for accelerated decoding; image, PDF, and thumbnail helpers receive no device mounts. Images are normalized to bounded PNG images. Media arrives incrementally as validated raw RGBA frames and fixed-format PCM: Rune uploads video frames directly to the GPU and `strata-platform`'s zero-GStreamer Linux PCM sink streams raw audio via `dlopen` (PulseAudio/PipeWire or ALSA, with a silent clock fallback), without opening the original file or decoding a compressed clip in the UI process. Four media sessions per process, bounded queues, and paused-worker cleanup limit concurrent work. Cancellation or timeout kills the process group and Bubblewrap PID namespace, tearing down descendants. Missing isolation, crashes, malformed output, timeouts, and permission failures all fail closed to a normal icon or **Preview unavailable**—Strata never silently retries an untrusted native parser without the sandbox.
+Only media helpers may receive allowlisted GPU render devices, and only for accelerated decoding; image, PDF, and thumbnail helpers receive no device mounts. Images are normalized to bounded PNG images. Media arrives incrementally as validated raw RGBA frames and fixed-format PCM: Rune uploads video frames directly to the GPU and `rune::AudioOutput` streams raw audio via runtime-loaded PulseAudio/PipeWire or ALSA (with a silent clock fallback), without opening the original file or decoding a compressed clip in the UI process. Four media sessions per process, bounded queues, and paused-worker cleanup limit concurrent work. Cancellation or timeout kills the process group and Bubblewrap PID namespace, tearing down descendants. Missing isolation, crashes, malformed output, timeouts, and permission failures all fail closed to a normal icon or **Preview unavailable**—Strata never silently retries an untrusted native parser without the sandbox.
 
 Plain-text and source previews are different: they stay in process because they do not invoke a native format parser, and reads are capped at 1 MiB. See [Preview sandbox](docs/preview-sandbox.md) for provider ordering, exact mounts, formats, and resource budgets. For settings that further reduce exposure, such as software-only video decoding, see [Hardened configuration](docs/hardened-configuration.md).
 
@@ -868,7 +890,7 @@ Plain-text and source previews are different: they stay in process because they 
 | --- | --- |
 | Platform | 64-bit Linux with glibc 2.39+; designed for Omarchy and Wayland, with X11 support. |
 | Release architectures | `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` |
-| UI and runtime | Rust 2024, [Rune](https://github.com/anomalyco/rune) (`wgpu` GPU-accelerated UI), GIO/GLib, `syntect` syntax highlighting, Poppler GLib (sandboxed PDF rendering & text indexing), GDK Pixbuf (sandboxed image decoding), Fontconfig, and zero-GStreamer Linux PCM audio (`dlopen` PulseAudio/PipeWire/ALSA) |
+| UI and runtime | Rust 2024, [Rune](https://github.com/anomalyco/rune) (`wgpu` GPU-accelerated UI and `rune::AudioOutput` Linux PCM audio), GIO/GLib, `syntect` syntax highlighting, Poppler GLib (sandboxed PDF rendering & text indexing), GDK Pixbuf (sandboxed image decoding), and Fontconfig |
 | Filesystems | Native Linux paths (including non-UTF-8 names) and GIO/GVfs locations; remote protocol availability depends on installed GVfs backends |
 | Preview boundary | Bubblewrap is mandatory for native parser-backed previews; helpers have no network and fail closed. Plain text is read in process with a 1 MiB cap. |
 | Optional preview tools | `ffmpegthumbnailer`/`ffmpeg` for video; ImageMagick, classic `dcraw`, and LibRaw `simple_dcraw` expand camera RAW support; `squashfs-tools` (`unsquashfs`) extracts icons embedded in AppImages |
@@ -878,11 +900,11 @@ Plain-text and source previews are different: they stay in process because they 
 
 ## Development and documentation
 
-Build requirements are the Rust toolchain pinned in `mise.toml`, a C toolchain, `pkg-config`, Fontconfig, Poppler GLib, and GDK Pixbuf (for sandboxed image decoding). [mise](https://mise.jdx.dev) pins the Rust and script tooling locally (`mise install`). On Arch:
+Build requirements are the Rust toolchain pinned in `mise.toml`, a C toolchain, `pkg-config`, Fontconfig, Poppler GLib, Pango, Cairo, libxkbcommon, and GDK Pixbuf (for sandboxed image decoding). [mise](https://mise.jdx.dev) pins the Rust and script tooling locally (`mise install`). On Arch:
 
 ```bash
-sudo pacman -S --needed base-devel bubblewrap ffmpeg ffmpegthumbnailer fontconfig \
-  gdk-pixbuf2 gvfs poppler-glib
+sudo pacman -S --needed base-devel bubblewrap cairo ffmpeg ffmpegthumbnailer fontconfig \
+  gdk-pixbuf2 glib2 gvfs libxkbcommon pango poppler-glib
 cargo build               # build the debug `strata` binary
 cargo run                 # launch Strata
 mise run install-local    # build an optimized release and install it for your user

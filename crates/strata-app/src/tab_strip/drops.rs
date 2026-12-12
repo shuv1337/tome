@@ -63,16 +63,18 @@ pub(super) fn drop_action(
     mods: Mods,
 ) -> Option<DropAction> {
     let dest = destination(app, super::key(id))?;
-    crate::dnd::drop_action(app, &dest, offer, mods)
+    crate::dnd::tab_drop_action(app, &dest, offer, mods)
 }
 
 pub(super) fn drop_into(app: &mut App, id: TabId, dropped: Dropped, tx: &mut Tx) -> bool {
     let Some(dest) = destination(app, super::key(id)) else {
         return false;
     };
-    let drop = FileDrop::to(dest).before(move |app: &mut App, tx: &mut Tx| {
-        super::select(app, super::key(id), tx);
-    });
+    let drop = FileDrop::to(dest)
+        .allow_modal_image()
+        .before(move |app: &mut App, tx: &mut Tx| {
+            super::select(app, super::key(id), tx);
+        });
     crate::dnd::commit(app, drop, &dropped, tx)
 }
 
@@ -83,8 +85,13 @@ pub(super) fn open_tabs(app: &mut App, at: usize, dropped: Dropped, tx: &mut Tx)
     let Some(locations) = crate::dnd::dropped_locations(&dropped.data) else {
         return false;
     };
+    let last = locations.len().saturating_sub(1);
     for (offset, location) in locations.into_iter().enumerate() {
-        super::open_at(app, Some(location), at + offset, tx);
+        if offset == last {
+            super::open_at(app, Some(location), at + offset, tx);
+        } else {
+            super::open_in_background_tab(app, location, at + offset, tx);
+        }
     }
     shell::settle(app, tx);
     true

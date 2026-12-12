@@ -16,6 +16,7 @@
 //! past its left or right edge; a pointer past both a vertical and a horizontal edge steps the
 //! vertical one while it still has room, and otherwise the horizontal one.
 use crate::machine::{Attempt, Effects, Seq};
+use crate::runtime::edge_pump;
 
 use super::*;
 
@@ -30,9 +31,9 @@ const MIN_PAST: f32 = 8.0;
 const MAX_SPEED: f32 = 4000.0;
 /// How far inside the edge still counts as at it, in points.
 const AT: f32 = 1.0;
-/// The longest a step covers, so a late frame doesn't jump.
-const MAX_STEP: f64 = 0.05;
-
+/// Vertical edge band (in points) for a dragged touch selection handle, so holding a handle at
+/// the top or bottom of a viewport (or flush with the screen edge) scrolls it smoothly.
+const HANDLE_EDGE_MARGIN: f32 = 24.0;
 /// A viewport and the axis a step scrolls it on: a code block's `scroll_x` steps sideways inside a
 /// list that steps down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +54,22 @@ pub(in crate::runtime) struct EdgeScroll {
     state: State,
 }
 
+/// The selection's one edge axis, as [`edge_pump`](crate::runtime::edge_pump) reads it.
+pub(in crate::runtime) struct SelectionEdge;
+
+impl edge_pump::EdgeDrive<Option<Edge>> for SelectionEdge {
+    type Key = View;
+
+    const KIND: edge_pump::Kind = edge_pump::Kind::Selection;
+
+    fn axis(target: Option<Edge>, axis: usize) -> Option<edge_pump::Target<View>> {
+        (axis == 0)
+            .then_some(target)
+            .flatten()
+            .map(|e| edge_pump::Target { key: e.scroll, speed: e.speed, room: e.room, offset: e.offset, max: e.max })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::runtime) enum State {
     #[default]
@@ -68,6 +85,61 @@ pub(in crate::runtime) enum State {
     /// moved nothing, when its extent was `max`: it asks for no frame, and a layout that changes
     /// that extent looks at the edge again.
     AtEnd { scroll: View, max: f64 },
+}
+
+impl edge_pump::EdgeState<View, 1> for State {
+    fn idle() -> Self {
+        Self::Idle
+    }
+
+    fn running(state: edge_pump::Running<View, 1>) -> Self {
+        let [scroll] = state.keys;
+        Self::Running {
+            attempt: state.attempt,
+            scroll: scroll.expect("the selection pump always names its viewport"),
+            last: state.last,
+            from: state.from[0].map(|f| f.offset),
+            due: state.due,
+        }
+    }
+
+    fn laying(state: edge_pump::Laying<View, 1>) -> Self {
+        let [scroll] = state.keys;
+        Self::Laying {
+            next: state.next,
+            scroll: scroll.expect("the selection pump always names its viewport"),
+            last: state.last,
+            from: state.from[0].map(|f| f.offset),
+            max: state.rest[0].map_or(0.0, |r| r.max),
+        }
+    }
+
+    fn at_end(rest: [Option<edge_pump::Rest<View>>; 1]) -> Self {
+        let [rest] = rest;
+        let rest = rest.expect("the selection pump always rests on its viewport");
+        Self::AtEnd { scroll: rest.key, max: rest.max }
+    }
+
+    fn parts(&self) -> edge_pump::Parts<View, 1> {
+        match *self {
+            Self::Idle => edge_pump::Parts::Idle,
+            Self::Running { attempt, scroll, last, from, due } => edge_pump::Parts::Running(edge_pump::Running {
+                attempt,
+                keys: [Some(scroll)],
+                last,
+                due,
+                from: [from.map(|offset| edge_pump::StepFrom { key: scroll, offset, dir: 0 })],
+            }),
+            Self::Laying { next, scroll, last, from, max } => edge_pump::Parts::Laying(edge_pump::Laying {
+                next,
+                keys: [Some(scroll)],
+                last,
+                from: [from.map(|offset| edge_pump::StepFrom { key: scroll, offset, dir: 0 })],
+                rest: [Some(edge_pump::Rest { key: scroll, max })],
+            }),
+            Self::AtEnd { scroll, max } => edge_pump::Parts::AtEnd([Some(edge_pump::Rest { key: scroll, max })]),
+        }
+    }
 }
 
 /// The held pointer at or past an edge of the viewport the selection is in.
@@ -87,15 +159,6 @@ pub(in crate::runtime) struct Edge {
 
 impl Edge {
     fn moves(&self) -> bool { self.speed != 0.0 && self.room > 0.0 }
-}
-
-/// Where a pointer at `edge` rests when it doesn't scroll `scroll` (any viewport when `None`):
-/// at its end, waiting on its extent, or idle when it isn't at that viewport's edge.
-fn rest(edge: Option<Edge>, scroll: Option<View>) -> State {
-    match edge {
-        Some(e) if e.speed != 0.0 && scroll.is_none_or(|s| s == e.scroll) => State::AtEnd { scroll: e.scroll, max: e.max },
-        _ => State::Idle,
-    }
 }
 
 pub(in crate::runtime) enum Event {
@@ -123,82 +186,25 @@ pub(in crate::runtime) enum Effect {
     WakeAt(f64),
 }
 
+/// Steps the shared pump and reads its effects as a selection's: the one viewport's scroll, the
+/// selection that follows the layout it makes, and a wake for the next step.
 pub(in crate::runtime) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Effect> {
-    match event {
-        Event::Moved { now, edge } => match (edge.filter(Edge::moves), *state) {
-            (None, _) => {
-                *state = rest(edge, None);
-                Effects::none()
-            }
-            // The next step reads how far past the edge the pointer is now.
-            (Some(e), State::Running { scroll, .. }) if scroll == e.scroll => Effects::none(),
-            (Some(e), _) => {
-                let attempt = seq.next();
-                *state = State::Running { attempt, scroll: e.scroll, last: now, from: None, due: now };
-                Effects::one(Effect::WakeAt(now))
-            }
-        },
-        Event::Due { attempt, now, edge } => match *state {
-            State::Running { attempt: armed, scroll, last, from, due } if armed == attempt && now >= due => {
-                let Some(e) = edge.filter(|e| e.moves() && e.scroll == scroll) else {
-                    *state = rest(edge, Some(scroll));
-                    return Effects::none();
-                };
-                // The last step moved nothing: whatever undid it would undo the next, until the
-                // content changes.
-                if from.is_some_and(|f| (e.offset - f).abs() <= 1e-9) {
-                    *state = State::AtEnd { scroll, max: e.max };
-                    return Effects::none();
-                }
-                let by = f64::from(e.speed) * (now - last).clamp(0.0, MAX_STEP);
-                // A step that reaches the end, or comes within a thousandth of a point of it,
-                // goes exactly there, and is the last.
-                let (by, end) = if e.room - by.abs() <= 1e-3 { (e.room.copysign(f64::from(e.speed)), true) } else { (by, false) };
-                let next = (!end).then(|| seq.next());
-                *state = State::Laying { next, scroll, last: now, from: (by != 0.0).then_some(e.offset), max: e.max };
-                let mut effects = Effects::one(Effect::Scroll { scroll, by });
-                if !end { effects.push(Effect::WakeAt(now)); }
-                effects
-            }
-            _ => Effects::none(),
-        },
-        Event::Laid => {
-            let State::Laying { next, scroll, last, from, max } = *state else { return Effects::none() };
-            // At the end, a layout that has changed the extent this step saw looks again.
-            *state = next.map_or(State::AtEnd { scroll, max }, |attempt| State::Running { attempt, scroll, last, from, due: last });
-            Effects::one(Effect::Extend)
-        }
-        Event::Extent { now, edge } => {
-            let State::AtEnd { scroll, max } = *state else { return Effects::none() };
-            match edge {
-                // The content it waited at the end of shrank: rows that arrive later aren't the
-                // ones it waited for.
-                Some(e) if e.scroll == scroll && e.max < max => {
-                    *state = State::Idle;
-                    Effects::none()
-                }
-                Some(e) if e.moves() && e.scroll == scroll => {
-                    let attempt = seq.next();
-                    *state = State::Running { attempt, scroll, last: now, from: None, due: now };
-                    Effects::one(Effect::WakeAt(now))
-                }
-                // Grown, with the list already at its new end (one stuck to its bottom follows
-                // it): the selection follows the pointer over the rows that came in under it.
-                Some(e) if e.scroll == scroll && e.speed != 0.0 && e.max > max => {
-                    *state = State::AtEnd { scroll, max: e.max };
-                    Effects::one(Effect::Extend)
-                }
-                _ => {
-                    *state = rest(edge, Some(scroll));
-                    Effects::none()
-                }
-            }
-        }
-        Event::Stop => {
-            *state = State::Idle;
-            Effects::none()
-        }
+    let event = match event {
+        Event::Moved { now, edge } => edge_pump::Event::Moved { now, target: edge },
+        Event::Due { attempt, now, edge } => edge_pump::Event::Due { attempt, now, target: edge },
+        Event::Laid => edge_pump::Event::Laid,
+        Event::Extent { now, edge } => edge_pump::Event::Extent { now, target: edge },
+        Event::Stop => edge_pump::Event::Stop,
+    };
+    let mut effects = Effects::none();
+    for effect in edge_pump::step::<Option<Edge>, SelectionEdge, State, 1>(seq, state, event) {
+        effects.push(match effect {
+            edge_pump::Effect::Scroll { key: scroll, by, .. } => Effect::Scroll { scroll, by },
+            edge_pump::Effect::Follow => Effect::Extend,
+            edge_pump::Effect::WakeAt(due) => Effect::WakeAt(due),
+        });
     }
+    effects
 }
 
 impl EdgeScroll {
@@ -255,29 +261,43 @@ impl caret::TextInputState {
         self.input_click.drop_drag();
     }
 
-    /// Updates input-click state for a focus change and stops any edge scroll if the dragged
-    /// field lost focus.
+    /// Updates input-click and handle-drag state for a focus change and stops any edge scroll if
+    /// the dragged field lost focus.
     #[inline]
     pub(in crate::runtime) fn on_input_focus_change(&mut self, focused: Option<&str>) {
         let was = self.input_click.dragging_path().is_some();
         self.input_click.on_focus_change(focused);
-        if was && self.input_click.dragging_path().is_none() { self.stop_edge_scroll(); }
+        let dropped_handle = self.handle_drag.field_path().is_some_and(|p| Some(p) != focused);
+        if dropped_handle {
+            self.handle_drag = super::touch_ui::HandleDrag::Idle;
+        }
+        if (was && self.input_click.dragging_path().is_none()) || dropped_handle {
+            self.stop_edge_scroll();
+        }
     }
 }
 
 impl RuntimeCore {
-    /// Whether a held press is actively extending a selection, in `El::selectable` text or a
-    /// `text_input`.
+    /// Whether a held press or a native touch selection handle is actively extending a selection,
+    /// in `El::selectable` text or a `text_input`.
     fn dragging_selection(&self) -> bool {
-        self.edit.selectable.phase.dragging() || self.edit.input_click.dragging_path().is_some()
+        self.edit.selectable.phase.dragging()
+            || self.edit.input_click.dragging_path().is_some()
+            || self.edit.handle_drag.is_active()
+    }
+
+    /// Position in view points currently driving edge scroll (a dragged touch handle, else a held
+    /// pointer).
+    fn edge_scroll_pos(&self) -> Option<(f32, f32)> {
+        self.edit.handle_drag.pos().or_else(|| self.pointer.pressing().then_some(self.pointer.pos).flatten())
     }
 
     /// The node holding the active selection drag: a selectable text or a multiline `text_input`.
     fn drag_holder(&self) -> Option<usize> {
-        if self.edit.selectable.phase.dragging() {
+        if self.edit.handle_drag.is_selectable() || self.edit.selectable.phase.dragging() {
             return self.selection_holder();
         }
-        let path = self.edit.input_click.dragging_path()?;
+        let path = self.edit.handle_drag.field_path().or_else(|| self.edit.input_click.dragging_path())?;
         self.live(path).filter(|&i| self.tree.nodes[i].input.as_ref().is_some_and(|inp| !inp.single_line))
     }
 
@@ -294,7 +314,7 @@ impl RuntimeCore {
     /// Takes the step due by this frame.
     pub(in crate::runtime) fn fire_edge_scroll(&mut self) {
         let Some(attempt) = self.edit.selectable.edge.attempt() else { return };
-        let edge = self.pointer.pos.and_then(|(x, y)| self.edge_at(x, y));
+        let edge = self.edge_scroll_pos().and_then(|(x, y)| self.edge_at(x, y));
         let effects = self.edit.selectable.edge.step(Event::Due { attempt, now: self.clock, edge });
         self.carry_edge_scroll(effects);
     }
@@ -317,7 +337,7 @@ impl RuntimeCore {
         if self.scroll.scrolls.get(&scroll.id).is_some_and(|st| if scroll.horizontal { st.x.max } else { st.max } == max) {
             return EdgeLaid::default();
         }
-        let edge = self.pointer.pos.and_then(|(x, y)| self.edge_at(x, y));
+        let edge = self.edge_scroll_pos().and_then(|(x, y)| self.edge_at(x, y));
         self.edge_step_heard(app, Event::Extent { now: self.clock, edge })
     }
 
@@ -343,8 +363,13 @@ impl RuntimeCore {
         for effect in effects {
             match effect {
                 Effect::Scroll { scroll, by } => self.edge_scroll_by(scroll, by),
-                Effect::Extend => if let Some((x, y)) = self.pointer.pos {
-                    if self.edit.selectable.phase.dragging() {
+                Effect::Extend => if let Some((x, y)) = self.edge_scroll_pos() {
+                    if self.edit.handle_drag.is_selectable() {
+                        self.drag_selectable_handle_view(x, y);
+                    } else if self.edit.handle_drag.field_path().is_some() {
+                        self.frame.queue.push(Action::HandleDrag(x, y));
+                        queued = true;
+                    } else if self.edit.selectable.phase.dragging() {
                         self.selection_drag(x, y);
                     } else if self.edit.input_click.dragging_path().is_some() {
                         let before = self.frame.queue.len();
@@ -363,22 +388,30 @@ impl RuntimeCore {
     fn edge_scroll_by(&mut self, view: View, by: f64) {
         let id = view.id;
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-        let moved = if view.horizontal {
+        let delta = if view.horizontal {
             let before = st.x.offset;
             st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
             st.x.motion = XMotion::Rest;
             st.moved();
-            st.x.offset != before
+            st.x.offset - before
         } else {
             let before = st.offset;
             st.offset = (st.offset + by).clamp(0.0, st.max);
             st.moved();
             st.land(false);
-            st.offset != before
+            st.offset - before
         };
-        if moved {
+        if delta != 0.0 {
             st.note_source(crate::ScrollSource::Direct);
-            self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+            self.pointer.scroll_cancels_press(&self.tree, id);
+            if self.edit.handle_drag.is_host() {
+                self.edit.selectable.edge_scroll_rev = self.edit.selectable.edge_scroll_rev.wrapping_add(1);
+                if view.horizontal {
+                    self.edit.selectable.host_scroll_delta[0] += delta as f32;
+                } else {
+                    self.edit.selectable.host_scroll_delta[1] += delta as f32;
+                }
+            }
         }
     }
 
@@ -387,10 +420,16 @@ impl RuntimeCore {
     /// scroll that way, then the innermost horizontal one's left or right (as drawn, inside its
     /// clips and the window), how fast that scrolls, and how far it still can.
     fn edge_at(&self, x: f32, y: f32) -> Option<Edge> {
-        if !self.dragging_selection() || !self.pointer.pressing() { return None; }
-        let holder = self.drag_holder()?;
+        if !self.edit.handle_drag.is_active() && (!self.dragging_selection() || !self.pointer.pressing()) {
+            return None;
+        }
+        let host_group = self.edit.handle_drag.host_group_path();
+        let holder = if host_group.is_some() { None } else { Some(self.drag_holder()?) };
         let innermost = |horizontal: bool| {
-            std::iter::successors(Some(holder), |&p| self.tree.nodes[p].parent)
+            if let Some(gp) = host_group {
+                return self.host_edge_scroll_viewport(gp, horizontal);
+            }
+            std::iter::successors(holder, |&p| self.tree.nodes[p].parent)
                 .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(horizontal))
         };
         let v = innermost(false).and_then(|i| self.edge_of(i, false, y));
@@ -406,14 +445,25 @@ impl RuntimeCore {
         let id = self.tree.nodes[i].id;
         let st = self.scroll.scrolls.get(&id)?;
         let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent).map(|v| v / self.env.scale);
-        let [left, top, right, bottom] = intersect(intersect(self.drawn_edges(i), clip), [0.0, 0.0, self.viewport.0, self.viewport.1]);
+        let vis_h = if !horizontal && self.edit.handle_drag.is_active() {
+            let kb = self.host.keyboard_inset();
+            if kb > 0.0 { (self.viewport.1 - kb / self.host.zoom.k.max(1e-3)).max(0.0) } else { self.viewport.1 }
+        } else {
+            self.viewport.1
+        };
+        let [left, top, right, bottom] = intersect(intersect(self.drawn_edges(i), clip), [0.0, 0.0, self.viewport.0, vis_h]);
         let (lo, hi) = if horizontal { (left, right) } else { (top, bottom) };
-        if hi - lo <= 2.0 * AT { return None; }
+        let margin = if !horizontal && self.edit.handle_drag.is_active() {
+            HANDLE_EDGE_MARGIN.min((hi - lo) * 0.2).max(AT)
+        } else {
+            AT
+        };
+        if hi - lo <= 2.0 * margin { return None; }
         // Positive past the bottom or right edge.
-        let toward = if at >= hi - AT {
-            speed(at - (hi - AT))
-        } else if at <= lo + AT {
-            -speed(lo + AT - at)
+        let toward = if at >= hi - margin {
+            speed(at - (hi - margin))
+        } else if at <= lo + margin {
+            -speed(lo + margin - at)
         } else {
             return None;
         };

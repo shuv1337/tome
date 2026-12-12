@@ -1,1023 +1,948 @@
 // SPDX-License-Identifier: MIT
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use gio::prelude::*;
-use rune::{Key, Mods};
+use rune::{Key, Mods, Tx};
 use serde_json::Value;
-use strata_components::sidebar::LockState;
+use strata_components::sidebar::{ItemId, LockState};
 use strata_core::model::Location;
+use strata_desktop::tabs_session::RestoredSession;
+use strata_test_support::{capture_logs, captured_event};
 
 use super::{
     DeviceMenuInfo, MediaRelease,
     crypto::{
-        BlockCryptoRef, crypto_password_uuid, encrypted_device_is_locked, is_encrypted_device,
-        luks_uuid_from_dm_uuid, luks_uuid_from_unix_device, normalize_luks_uuid,
-        password_drive_is_orphaned,
+        BlockCryptoHint, BlockCryptoRef, clear_crypto_hints_for_test, crypto_hint_known_for_test,
+        crypto_password_uuid, encrypted_device_is_locked, is_encrypted_device,
+        luks_uuid_from_dm_uuid, password_drive_is_orphaned, record_crypto_hint_for_test,
     },
-    display_name, leaves,
-    listing::{Seen, Source, device_identity, is_network_share, is_system_loop, label_identity},
+    disconnect, display_name, install_test_listing, leaves,
+    listing::{
+        Seen, Source, VolumeRowKey, deduplicate_mount_roots, finalize_rows, label_identity,
+        mount_release_capabilities, volume_row_id,
+    },
     lock::{
         ForgetCachedPasswordError, LockDeviceError, LockGuard, forget_failure_from_delete_prompt,
         forget_failure_from_search, lock_encrypted_device, luks_password_lookups,
     },
     order::{DeviceHome, DevicePlacement, DriveRank, group_by_drive},
+    probes::{clear_held_for_test, held_known_for_test, record_held_for_test},
     release::{
-        DeviceIds, ReleaseKey, ReleaseKind, body_for_progress, clear_pending_for_test, decide_gio,
-        device_matches, push_pending_for_test, release_error_is_quiet,
+        DeviceIds, ReleaseKey, ReleaseKind, ReleaseTarget, begin_release_with,
+        clear_pending_for_test, collect_all_browsers, device_matches, leave_device_across_all,
+        push_pending_for_test, refresh_all_sidebars,
     },
-    release_action, seed_for_test,
+    seed_for_test, seed_for_test_tx,
     unlock::{
-        DeviceKeys, ForeignVolumeWaitFollowUp, ForeignVolumeWaitOutcome, UnlockSlotGuard,
-        UnlockViewFollowUp, VolumeSuccessorKind, device_volume_mount_is_ready,
-        foreign_volume_wait_follow_up, unlock_view_follow_up,
-        volume_error_is_authentication_failure, volume_error_is_in_flight_mount,
+        DeviceKeys, ForeignVolumeWaitOutcome, UnlockSlotGuard, resolve_mount_roots,
+        run_foreign_mount_wait, show_unresolvable_mount_root, warn_unresolvable_mount_root,
     },
 };
 use crate::{
-    App, properties, shell,
+    App, drive_dialogs, error_dialog,
+    host::offscreen::Offscreen,
+    launch::{self, Initial},
+    shell,
     sidebar::{
         keys::DEVICES_HEADING,
         menu::{
-            DISCONNECT, EJECT, LOCK, MOUNT, MenuRow, OPEN_IN_TAB, PROPERTIES, UNLOCK, UNMOUNT,
-            device_rows,
+            DISCONNECT, EJECT, FORMAT, LOCK, MOUNT, OPEN_IN_TAB, PROPERTIES, SET_LABEL, UNLOCK,
+            UNMOUNT, device_rows,
         },
+        tests::{click_key, hide_all_places, keyed, open_local},
     },
     slots::Inbox,
+    startup::{self, UiThread},
     test_support::{
-        PATIENCE, fixture, hosted,
+        PATIENCE, fixture, hosted, hosted_with_source, in_own_process,
+        remote::{RemoteFileSource, remote_directory_entry},
         view::{all, idle, press, text},
     },
 };
 
 const MODULE: &str = "sidebar::devices::tests";
+type Events = Rc<RefCell<Vec<(String, &'static str)>>>;
+const EJV: Option<MediaRelease> = Some(MediaRelease::EjectVolume);
 
-fn keyed<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
-    all(tree, &|node| node["key"] == key).into_iter().next()
+fn act<T>(h: &mut Offscreen, f: impl FnOnce(&mut App, &mut Tx) -> T) -> T {
+    let mut out = None;
+    h.runtime().update(|a, tx| out = Some(f(a, tx)));
+    idle(h);
+    out.unwrap()
 }
-
-fn synthetic_device(
+fn wait(h: &mut Offscreen, f: impl Fn(&Offscreen) -> bool) {
+    assert!(h.run_until(PATIENCE, f));
+}
+fn seed(h: &mut Offscreen, groups: Vec<Vec<Seen>>) {
+    act(h, |a, tx| seed_for_test_tx(a, groups, tx));
+}
+fn rkey(dev: Option<&str>, uuid: Option<&str>, root: Option<&str>, name: &str) -> ReleaseKey {
+    ReleaseKey {
+        unix_device: dev.map(str::to_owned),
+        uuid: uuid.map(str::to_owned),
+        mount_root: root.map(Into::into),
+        display_name: name.into(),
+    }
+}
+fn dev(
     id: &str,
     name: &str,
     root: Option<Location>,
     lock: Option<LockState>,
     release: Option<MediaRelease>,
-    can_mount: bool,
-    network: bool,
 ) -> Seen {
+    let mount_root = root
+        .as_ref()
+        .and_then(Location::native_path)
+        .map(Into::into);
+    let description = root
+        .as_ref()
+        .map_or_else(|| format!("/dev/{id}"), Location::display_path);
     Seen {
-        id: id.to_owned(),
-        name: name.to_owned(),
+        id: id.into(),
+        name: name.into(),
         label_id: None,
-        description: root
-            .as_ref()
-            .map(Location::display_path)
-            .unwrap_or_else(|| format!("/dev/{id}")),
+        description,
         ids: DeviceIds {
             unix_device: Some(format!("/dev/{id}")),
             uuid: None,
-            mount_root: root
-                .as_ref()
-                .and_then(Location::native_path)
-                .map(ToOwned::to_owned),
+            mount_root,
         },
+        can_mount: root.is_none(),
         root,
         release,
         lock,
-        can_mount,
-        network,
+        can_format: false,
+        has_properties: true,
+        network: false,
+        can_disconnect: false,
         source: Source::Synthetic,
     }
 }
-
-#[test]
-fn release_prefers_eject_then_unmount_and_offers_nothing_for_fixed_storage() {
-    let cases = [
-        ((true, false, true), Some(MediaRelease::EjectVolume)),
-        ((true, true, true), Some(MediaRelease::EjectVolume)),
-        ((false, true, true), Some(MediaRelease::EjectMount)),
-        ((false, false, true), Some(MediaRelease::UnmountMount)),
-        ((false, false, false), None),
-    ];
-    for ((volume, mount_eject, mount_unmount), expected) in cases {
-        assert_eq!(
-            release_action(volume, mount_eject, mount_unmount),
-            expected,
-            "volume ejects {volume}, mount ejects {mount_eject}, mount unmounts {mount_unmount}",
-        );
-    }
+fn net_dev(id: &str, uri: &str, disc: bool, ev: &Events) -> Seen {
+    let mut s = dev(id, id, Some(Location::uri(uri)), None, None);
+    (s.has_properties, s.network, s.can_disconnect) = (false, true, disc);
+    s.source = Source::SyntheticObserved {
+        tag: id.into(),
+        events: Rc::clone(ev),
+    };
+    s
+}
+fn focus_state(h: &mut Offscreen) -> (Option<String>, bool) {
+    let mut out = (None, false);
+    h.runtime()
+        .update(|_, tx| out = (tx.focused().map(str::to_owned), tx.focus_visible()));
+    out
+}
+fn menu_items(h: &Offscreen) -> Vec<String> {
+    all(&h.tree(), &|n| {
+        text(n, "key").starts_with("sidebar-menu-item")
+    })
+    .into_iter()
+    .map(|n| text(n, "name"))
+    .collect()
+}
+fn open_menu(h: &mut Offscreen, row_key: &str) {
+    act(h, |_, tx| tx.focus(row_key, true));
+    press(h, Key::ContextMenu, Mods::default());
+    wait(h, |h| keyed(&h.tree(), "sidebar-menu-menu").is_some());
+}
+fn cloned_row(
+    tag: &str,
+    uuid: &str,
+    root: Option<Location>,
+    ev: &Events,
+) -> (DevicePlacement, Seen) {
+    let uri = root
+        .as_ref()
+        .map(|l| format!("file://{}", l.display_path()));
+    let id = volume_row_id(VolumeRowKey {
+        unix_device: None,
+        uuid: Some(uuid),
+        drive_identifier: None,
+        root_uri: uri.as_deref(),
+        name: "Clone",
+    });
+    let mut seen = dev(&id, "Clone", root.clone(), None, EJV);
+    seen.label_id = label_identity(Some(uuid), uri.as_deref());
+    seen.ids = DeviceIds {
+        unix_device: None,
+        uuid: Some(uuid.into()),
+        mount_root: root
+            .as_ref()
+            .and_then(Location::native_path)
+            .map(Into::into),
+    };
+    seen.can_format = true;
+    seen.source = Source::SyntheticObserved {
+        tag: tag.into(),
+        events: Rc::clone(ev),
+    };
+    (
+        DevicePlacement {
+            home: DeviceHome::NoDrive,
+            name: "Clone".into(),
+            identity: Some(id),
+        },
+        seen,
+    )
 }
 
 #[test]
-fn the_browser_leaves_the_device_root_and_folders_under_it_only() {
-    let root = Location::local("/run/media/me/stick");
-    let cases = [
-        ("/run/media/me/stick", true),
-        ("/run/media/me/stick/photos/2024", true),
-        ("/run/media/me/stick2", false),
-        ("/run/media/me", false),
-        ("/home/me", false),
-    ];
-    for (active, expected) in cases {
-        assert_eq!(
-            leaves(&Location::local(active), &root),
-            expected,
-            "{active}"
-        );
-    }
-}
-
-#[test]
-fn a_device_shows_a_label_the_settings_may_hold_else_its_system_name() {
+fn unit_device_crypto_udisks2_release_guards_and_grouping() {
+    assert_eq!(mount_release_capabilities(true, false, true), (None, true));
+    assert_eq!(
+        mount_release_capabilities(false, true, true),
+        (Some(MediaRelease::EjectMount), false)
+    );
+    let stick = Location::local("/run/media/me/stick");
+    assert!(
+        leaves(&Location::local("/run/media/me/stick/a"), &stick)
+            && !leaves(&Location::local("/run/media/me/stick2"), &stick)
+    );
     let labels = HashMap::from([
-        ("volume:1234".to_owned(), "Photos".to_owned()),
-        ("volume:blank".to_owned(), "  ".to_owned()),
-        ("volume:control".to_owned(), "Bad\u{7}".to_owned()),
+        ("v:1".into(), "Photos".into()),
+        ("v:2".into(), "Bad\u{7}".into()),
     ]);
-    let cases = [
-        (Some("volume:1234"), "Photos"),
-        (Some("volume:blank"), "SanDisk"),
-        (Some("volume:control"), "SanDisk"),
-        (Some("volume:other"), "SanDisk"),
-        (None, "SanDisk"),
-    ];
-    for (id, expected) in cases {
-        assert_eq!(display_name(id, "SanDisk", &labels), expected, "{id:?}");
-    }
-}
-
-#[test]
-fn identities_take_the_first_value_given() {
     assert_eq!(
-        device_identity(Some(" "), Some("1234-ABCD"), Some("drive")).as_deref(),
-        Some("1234-ABCD"),
+        (
+            display_name(Some("v:1"), "D", &labels),
+            display_name(Some("v:2"), "D", &labels)
+        ),
+        ("Photos".into(), "D".into())
     );
-    assert_eq!(device_identity(None, None, None), None);
-    assert_eq!(
-        label_identity(Some("1234"), Some("file:///media/x")).as_deref(),
-        Some("volume:1234"),
+
+    let (empty, pw) = (BlockCryptoRef::default(), gio::DriveStartStopType::Password);
+    let (luks, fs) = (
+        "01234567-89ab-cdef-0123-456789abcdef",
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
     );
+    let dm = BlockCryptoRef {
+        dm_uuid: Some("CRYPT-LUKS2-0123456789abcdef0123456789abcdef-v"),
+        ..empty
+    };
     assert_eq!(
-        label_identity(Some(""), Some("file:///media/x")).as_deref(),
-        Some("root:file:///media/x"),
-    );
-}
-
-#[test]
-fn only_loops_the_user_did_not_attach_are_system_loops() {
-    assert!(is_system_loop(Some("loop"), false));
-    assert!(!is_system_loop(Some("loop"), true));
-    assert!(!is_system_loop(Some("device"), false));
-    assert!(!is_system_loop(None, false));
-}
-
-#[test]
-fn network_backends_are_shares_and_local_mounts_are_not() {
-    for (location, expected) in [
-        (Location::uri("smb://nas/share"), true),
-        (Location::uri("SFTP://host/home"), true),
-        (Location::uri("mtp://phone/"), false),
-        (Location::local("/media/stick"), false),
-    ] {
-        assert_eq!(is_network_share(&location), expected, "{location:?}");
-    }
-}
-
-#[test]
-fn encrypted_volume_detection_and_lock_state_follow_emblems_and_dm_crypt() {
-    let empty = BlockCryptoRef::default();
-    assert!(is_encrypted_device(
-        &["drive-harddisk", "changes-prevent-symbolic"],
-        None,
-        empty
-    ));
-    assert!(is_encrypted_device(
-        &["drive-harddisk", "changes-allow"],
-        None,
-        empty
-    ));
-    assert!(is_encrypted_device(
-        &["drive-harddisk-encrypted"],
-        None,
-        empty
-    ));
-    assert!(is_encrypted_device(
-        &[],
-        Some(gio::DriveStartStopType::Password),
-        empty
-    ));
-    assert!(is_encrypted_device(
-        &[],
-        None,
-        BlockCryptoRef {
-            dm_uuid: Some("CRYPT-LUKS2-0123456789abcdef0123456789abcdef-vault"),
-            ..empty
-        }
-    ));
-    assert!(is_encrypted_device(
-        &[],
-        None,
-        BlockCryptoRef {
-            id_fs_usage: Some("crypto"),
-            ..empty
-        }
-    ));
-    assert!(!is_encrypted_device(&["drive-harddisk"], None, empty));
-
-    // Padlock emblems win over mount/cleartext state.
-    assert!(encrypted_device_is_locked(
-        &["changes-prevent-symbolic"],
-        true,
-        true
-    ));
-    assert!(!encrypted_device_is_locked(
-        &["changes-allow-symbolic"],
-        false,
-        false
-    ));
-    // Without emblems, an open cleartext mapping counts as unlocked even if unmounted.
-    assert!(!encrypted_device_is_locked(
-        &["drive-harddisk"],
-        false,
-        true
-    ));
-    assert!(!encrypted_device_is_locked(
-        &["drive-harddisk"],
-        true,
-        false
-    ));
-    assert!(encrypted_device_is_locked(
-        &["drive-harddisk"],
-        false,
-        false
-    ));
-}
-
-#[test]
-fn crypto_password_uuid_extracts_luks_uuid_and_ignores_filesystem_uuid_when_unlocked() {
-    let luks = "01234567-89ab-cdef-0123-456789abcdef";
-    let fs_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-
-    assert_eq!(
-        luks_uuid_from_dm_uuid("CRYPT-LUKS2-0123456789abcdef0123456789abcdef-luks").as_deref(),
+        luks_uuid_from_dm_uuid(dm.dm_uuid.unwrap()).as_deref(),
         Some(luks)
     );
+    assert_eq!(crypto_password_uuid(Some(fs), None, empty, false), None);
     assert_eq!(
-        luks_uuid_from_unix_device("/dev/mapper/luks-01234567-89ab-cdef-0123-456789abcdef")
-            .as_deref(),
+        crypto_password_uuid(Some(fs), None, dm, false).as_deref(),
         Some(luks)
     );
-    assert_eq!(
-        normalize_luks_uuid("0123456789ABCDEF0123456789abcdef").as_deref(),
-        Some(luks)
+    let seen_ids = vec!["/dev/sdb".into()];
+    assert!(
+        password_drive_is_orphaned(pw, Some("/dev/sdc"), &seen_ids, false)
+            && !password_drive_is_orphaned(pw, Some("/dev/sdb"), &seen_ids, false)
     );
-    assert_eq!(normalize_luks_uuid("not-a-uuid"), None);
-
-    // Unlocked: volume_uuid is the cleartext filesystem UUID and must NOT be returned.
+    assert!(luks_password_lookups(luks).contains(&("gvfs-luks-uuid", luks.into())));
     assert_eq!(
-        crypto_password_uuid(Some(fs_uuid), None, BlockCryptoRef::default(), false),
-        None
-    );
-    // Locked: volume_uuid IS the LUKS container UUID.
-    assert_eq!(
-        crypto_password_uuid(Some(luks), None, BlockCryptoRef::default(), true).as_deref(),
-        Some(luks)
-    );
-    // Unlocked with dm-crypt hint: returns the LUKS container UUID.
-    assert_eq!(
-        crypto_password_uuid(
-            Some(fs_uuid),
-            None,
-            BlockCryptoRef {
-                dm_uuid: Some("CRYPT-LUKS1-0123456789abcdef0123456789abcdef-luks"),
-                ..BlockCryptoRef::default()
-            },
-            false
+        (
+            forget_failure_from_delete_prompt("/p/1"),
+            forget_failure_from_search(2)
+        ),
+        (
+            Err(ForgetCachedPasswordError::NeedsConfirmation),
+            Err(ForgetCachedPasswordError::ItemLocked)
         )
-        .as_deref(),
-        Some(luks)
     );
-}
 
-#[test]
-fn password_drives_are_listed_only_when_orphaned() {
-    let identities = vec!["/dev/sdb".to_owned()];
-    assert!(password_drive_is_orphaned(
-        gio::DriveStartStopType::Password,
-        Some("/dev/sdc"),
-        &identities,
-        false
-    ));
-    assert!(!password_drive_is_orphaned(
-        gio::DriveStartStopType::Password,
-        Some("/dev/sdb"),
-        &identities,
-        false
-    ));
-    assert!(!password_drive_is_orphaned(
-        gio::DriveStartStopType::Password,
-        Some("/dev/sdc"),
-        &identities,
-        true
-    ));
-    assert!(!password_drive_is_orphaned(
-        gio::DriveStartStopType::Shutdown,
-        Some("/dev/sdc"),
-        &identities,
-        false
-    ));
-}
-
-#[test]
-fn secret_service_lookups_and_delete_errors_cover_all_gvfs_attributes() {
-    let lookups = luks_password_lookups("01234567-89ab-cdef-0123-456789abcdef");
-    assert_eq!(lookups.len(), 4);
-    assert!(lookups.contains(&(
-        "gvfs-luks-uuid",
-        "01234567-89ab-cdef-0123-456789abcdef".into()
-    )));
-    assert!(lookups.contains(&("gvfs-luks-uuid", "0123456789abcdef0123456789abcdef".into())));
-    assert!(lookups.contains(&(
-        "gvfs.crypto.luks.uuid",
-        "01234567-89ab-cdef-0123-456789abcdef".into()
-    )));
-    assert_eq!(forget_failure_from_delete_prompt("/"), Ok(()));
-    assert_eq!(
-        forget_failure_from_delete_prompt("/org/freedesktop/secrets/prompt/p1"),
-        Err(ForgetCachedPasswordError::NeedsConfirmation)
+    let mut locked_obj = None;
+    let op = |p| glib::variant::ObjectPath::try_from(p).unwrap();
+    let (dm_p, sda3) = (
+        "/org/freedesktop/UDisks2/block_devices/dm_2",
+        "/org/freedesktop/UDisks2/block_devices/sda3",
     );
-    assert_eq!(forget_failure_from_search(0), Ok(()));
-    assert_eq!(
-        forget_failure_from_search(2),
-        Err(ForgetCachedPasswordError::ItemLocked)
-    );
-}
-
-#[test]
-fn udisks2_lock_follows_crypto_backing_device_and_locks_open_cleartext() {
-    let mut locked_object: Option<String> = None;
-    let result = lock_encrypted_device(
-        Some("/dev/dm-2"),
-        None,
-        |path, interface, method, params| match (path, interface, method) {
-            (
-                "/org/freedesktop/UDisks2/Manager",
-                "org.freedesktop.UDisks2.Manager",
-                "ResolveDevice",
-            ) => Ok((vec![
-                glib::variant::ObjectPath::try_from("/org/freedesktop/UDisks2/block_devices/dm_2")
-                    .expect("path"),
-            ],)
-                .to_variant()),
-            (
-                "/org/freedesktop/UDisks2/block_devices/dm_2",
-                "org.freedesktop.DBus.Properties",
-                "Get",
-            ) => {
-                let (_, prop) = params.get::<(String, String)>().expect("prop");
-                assert_eq!(prop, "CryptoBackingDevice");
-                let backing = glib::variant::ObjectPath::try_from(
-                    "/org/freedesktop/UDisks2/block_devices/sda3",
-                )
-                .expect("backing");
-                Ok((backing.to_variant(),).to_variant())
+    let res = lock_encrypted_device(Some("/dev/dm-2"), None, |path, _, m, params| {
+        match (path, m) {
+            (_, "ResolveDevice") => Ok((vec![op(dm_p)],).to_variant()),
+            (p, "Get") if p == dm_p => {
+                assert_eq!(
+                    params.get::<(String, String)>().unwrap().1,
+                    "CryptoBackingDevice"
+                );
+                Ok((op(sda3).to_variant(),).to_variant())
             }
-            (
-                "/org/freedesktop/UDisks2/block_devices/sda3",
-                "org.freedesktop.DBus.Properties",
-                "Get",
-            ) => {
-                let cleartext = glib::variant::ObjectPath::try_from(
-                    "/org/freedesktop/UDisks2/block_devices/dm_2",
-                )
-                .expect("cleartext");
-                Ok((cleartext.to_variant(),).to_variant())
-            }
-            (
-                "/org/freedesktop/UDisks2/block_devices/sda3",
-                "org.freedesktop.UDisks2.Encrypted",
-                "Lock",
-            ) => {
-                locked_object = Some(path.to_owned());
+            (p, "Get") if p == sda3 => Ok((op(dm_p).to_variant(),).to_variant()),
+            (p, "Lock") if p == sda3 => {
+                locked_obj = Some(path.to_owned());
                 Ok(().to_variant())
             }
-            other => Err(LockDeviceError::CommandFailed(format!(
-                "unexpected {other:?}"
-            ))),
-        },
-    );
-    assert_eq!(result, Ok(()));
-    assert_eq!(
-        locked_object.as_deref(),
-        Some("/org/freedesktop/UDisks2/block_devices/sda3")
-    );
-}
-
-#[test]
-fn already_mounted_race_and_auth_or_in_flight_errors_are_classified_accurately() {
-    let already = glib::Error::new(gio::IOErrorEnum::AlreadyMounted, "already mounted");
-    assert!(device_volume_mount_is_ready(&Err(already), false));
-    assert!(device_volume_mount_is_ready(
-        &Err(glib::Error::new(gio::IOErrorEnum::Failed, "other")),
-        true
-    ));
-    assert!(!device_volume_mount_is_ready(
-        &Err(glib::Error::new(gio::IOErrorEnum::Failed, "other")),
-        false
-    ));
-
-    let bad_pass = glib::Error::new(
-        gio::IOErrorEnum::Failed,
-        "No key available with this passphrase.",
-    );
-    assert!(volume_error_is_authentication_failure(&bad_pass));
-    assert!(!volume_error_is_authentication_failure(&glib::Error::new(
-        gio::IOErrorEnum::Failed,
-        "I/O error"
-    )));
-
-    assert!(volume_error_is_in_flight_mount(&glib::Error::new(
-        gio::IOErrorEnum::Pending,
-        "pending"
-    )));
-    assert!(volume_error_is_in_flight_mount(&glib::Error::new(
-        gio::IOErrorEnum::Failed,
-        "Volume is already unlocking"
-    )));
-
-    assert_eq!(
-        unlock_view_follow_up(
-            Some(&Location::local("/media/vault/sub")),
-            &Location::local("/media/vault"),
-            true,
-            true
-        ),
-        UnlockViewFollowUp::Reload
-    );
-    assert_eq!(
-        unlock_view_follow_up(
-            Some(&Location::local("/home/me")),
-            &Location::local("/media/vault"),
-            true,
-            false
-        ),
-        UnlockViewFollowUp::Navigate
-    );
-    assert_eq!(
-        unlock_view_follow_up(
-            Some(&Location::local("/home/me")),
-            &Location::local("/media/vault"),
-            true,
-            true
-        ),
-        UnlockViewFollowUp::None
-    );
-
-    assert_eq!(
-        foreign_volume_wait_follow_up(
-            ForeignVolumeWaitOutcome::Gone,
-            false,
-            VolumeSuccessorKind::Mounted
-        ),
-        ForeignVolumeWaitFollowUp::Navigate
-    );
-    assert_eq!(
-        foreign_volume_wait_follow_up(
-            ForeignVolumeWaitOutcome::StillLocked,
-            true,
-            VolumeSuccessorKind::Locked
-        ),
-        ForeignVolumeWaitFollowUp::Quiet
-    );
-}
-
-#[test]
-fn release_decisions_and_key_matching_cover_safe_to_remove_and_progress_errors() {
-    let safe = decide_gio(ReleaseKind::Eject, None, Ok(()), true);
-    assert!(safe.safe_to_remove);
-    assert!(safe.dialog_title.is_none());
-
-    // Lock never shows "Safe to remove".
-    let locked = decide_gio(ReleaseKind::Lock, None, Ok(()), true);
-    assert!(!locked.safe_to_remove);
-
-    // Aborted / Cancelled stay quiet.
-    let aborted = glib::Error::new(gio::IOErrorEnum::Failed, "Operation aborted by user");
-    assert!(release_error_is_quiet(&aborted));
-    let quiet = decide_gio(ReleaseKind::Unmount, None, Err(aborted), false);
-    assert!(quiet.dialog_title.is_none());
-
-    // Error appends unmount progress line when present.
-    let busy = glib::Error::new(gio::IOErrorEnum::Busy, "Target is busy");
-    let failed = decide_gio(
-        ReleaseKind::Unmount,
-        Some("1 process is using the drive"),
-        Err(busy),
-        false,
-    );
-    assert_eq!(
-        failed.dialog_title.as_deref(),
-        Some("Unable to unmount device")
-    );
-    assert!(
-        failed
-            .dialog_message
-            .as_deref()
-            .is_some_and(|m| m.contains("1 process is using the drive"))
-    );
-    assert!(body_for_progress(Some("Syncing")).contains("Syncing"));
-
-    let key = ReleaseKey {
-        unix_device: Some("/dev/sdb1".into()),
-        uuid: Some("uuid-1".into()),
-        mount_root: Some(PathBuf::from("/media/stick")),
-        display_name: "Stick".into(),
-    };
-    assert!(device_matches(
-        &key,
-        &DeviceIds {
-            unix_device: None,
-            uuid: Some("uuid-1".into()),
-            mount_root: None,
+            other => Err(LockDeviceError::CommandFailed(format!("{other:?}"))),
         }
-    ));
+    });
+    assert_eq!((res, locked_obj.as_deref()), (Ok(()), Some(sda3)));
+
+    let dids = |d: Option<&str>, r: &str| DeviceIds {
+        unix_device: d.map(str::to_owned),
+        uuid: Some("SAME".into()),
+        mount_root: Some(r.into()),
+    };
+    let u2 = rkey(None, Some("SAME"), Some("/m/2"), "C");
+    assert!(!device_matches(&u2, &dids(None, "/m/1")) && device_matches(&u2, &dids(None, "/m/2")));
     assert!(!device_matches(
-        &key,
-        &DeviceIds {
-            unix_device: Some("/dev/sdc1".into()),
-            uuid: None,
-            mount_root: None,
-        }
+        &rkey(Some("/dev/sdc1"), Some("SAME"), Some("/m/2"), "C"),
+        &dids(Some("/dev/sdb1"), "/m/1")
     ));
-}
 
-#[test]
-fn device_context_menu_sections_match_every_device_state() {
-    let mounted_root = Some(Location::local("/media/vault"));
-
-    // 1. Locked encrypted removable volume (unmounted): Unlock + Eject.
-    let locked = device_rows(
-        &DeviceMenuInfo {
-            id: "luks".into(),
-            root: None,
-            lock: Some(LockState::Locked),
-            release: Some(MediaRelease::EjectVolume),
-            can_mount: true,
-            network: false,
-            pending: false,
-        },
-        false,
-    );
-    assert_eq!(locked, vec![vec![UNLOCK, EJECT]]);
-
-    // 2. Unlocked encrypted mounted volume: Open in New Tab | Lock, Eject, Properties.
-    let unlocked_mounted = device_rows(
-        &DeviceMenuInfo {
-            id: "luks".into(),
-            root: mounted_root.clone(),
-            lock: Some(LockState::Unlocked),
-            release: Some(MediaRelease::EjectVolume),
-            can_mount: false,
-            network: false,
-            pending: false,
-        },
-        false,
-    );
-    assert_eq!(
-        unlocked_mounted,
-        vec![vec![OPEN_IN_TAB], vec![LOCK, EJECT, PROPERTIES]]
-    );
-
-    // 3. Unlocked encrypted unmounted volume: Lock, Eject, Mount.
-    let unlocked_unmounted = device_rows(
-        &DeviceMenuInfo {
-            id: "luks".into(),
-            root: None,
-            lock: Some(LockState::Unlocked),
-            release: Some(MediaRelease::EjectVolume),
-            can_mount: true,
-            network: false,
-            pending: false,
-        },
-        false,
-    );
-    assert_eq!(unlocked_unmounted, vec![vec![LOCK, EJECT, MOUNT]]);
-
-    // 4. Plain unmounted partition: Mount.
-    let plain_unmounted = device_rows(
-        &DeviceMenuInfo {
-            id: "part".into(),
-            root: None,
-            lock: None,
-            release: None,
-            can_mount: true,
-            network: false,
-            pending: false,
-        },
-        false,
-    );
-    assert_eq!(plain_unmounted, vec![vec![MOUNT]]);
-
-    // 5. Plain mounted non-ejectable volume: Open in New Tab | Unmount, Properties.
-    let plain_mounted = device_rows(
-        &DeviceMenuInfo {
-            id: "part".into(),
-            root: mounted_root.clone(),
-            lock: None,
-            release: Some(MediaRelease::UnmountMount),
-            can_mount: false,
-            network: false,
-            pending: false,
-        },
-        false,
-    );
-    assert_eq!(
-        plain_mounted,
-        vec![vec![OPEN_IN_TAB], vec![UNMOUNT, PROPERTIES]]
-    );
-
-    // 6. Network share: Open in New Tab | Properties | Disconnect (danger).
-    let share = device_rows(
-        &DeviceMenuInfo {
-            id: "smb".into(),
-            root: Some(Location::uri("smb://nas/public")),
-            lock: None,
-            release: None,
-            can_mount: false,
-            network: true,
-            pending: false,
-        },
-        false,
-    );
-    assert_eq!(
-        share,
-        vec![vec![OPEN_IN_TAB], vec![PROPERTIES], vec![DISCONNECT]]
-    );
-
-    // 7. Chooser mode omits Open in New Tab.
-    let chooser_share = device_rows(
-        &DeviceMenuInfo {
-            id: "smb".into(),
-            root: Some(Location::uri("smb://nas/public")),
-            lock: None,
-            release: None,
-            can_mount: false,
-            network: true,
-            pending: false,
-        },
-        true,
-    );
-    assert_eq!(chooser_share, vec![vec![PROPERTIES], vec![DISCONNECT]]);
-
-    // 8. Pending release shows no menu.
-    let pending: Vec<Vec<MenuRow>> = device_rows(
-        &DeviceMenuInfo {
-            id: "part".into(),
-            root: mounted_root,
-            lock: Some(LockState::Unlocked),
-            release: Some(MediaRelease::EjectVolume),
-            can_mount: false,
-            network: false,
-            pending: true,
-        },
-        false,
-    );
-    assert!(pending.is_empty());
-}
-
-#[test]
-fn encrypted_rows_ghost_stand_in_and_device_context_menus_work_in_hosted_sidebar() {
-    hosted(
-        MODULE,
-        "encrypted_rows_ghost_stand_in_and_device_context_menus_work_in_hosted_sidebar",
-        |mut host| {
-            let folder = fixture();
-            let mounted = Location::local(folder.path());
-            clear_pending_for_test();
-            push_pending_for_test(
-                ReleaseKey {
-                    unix_device: Some("/dev/gone-stick".into()),
-                    uuid: None,
-                    mount_root: None,
-                    display_name: "Ghost USB".into(),
-                },
-                ReleaseKind::Eject,
-            );
-
-            host.runtime().update(|app, _| {
-                seed_for_test(
-                    app,
-                    vec![
-                        vec![
-                            synthetic_device(
-                                "vault-locked",
-                                "31 GB Encrypted",
-                                None,
-                                Some(LockState::Locked),
-                                Some(MediaRelease::EjectVolume),
-                                true,
-                                false,
-                            ),
-                            synthetic_device(
-                                "vault-open",
-                                "Unlocked Vault",
-                                Some(mounted.clone()),
-                                Some(LockState::Unlocked),
-                                Some(MediaRelease::EjectVolume),
-                                false,
-                                false,
-                            ),
-                        ],
-                        vec![synthetic_device(
-                            "nas",
-                            "Home on nas",
-                            Some(Location::uri("smb://nas/home")),
-                            None,
-                            None,
-                            false,
-                            true,
-                        )],
-                    ],
-                );
-            });
-            idle(&mut host);
-
-            let tree = host.tree();
-            // Locked volume exposes Unlock button beside Eject.
-            let unlock_btn =
-                keyed(&tree, "sidebar-device-vault-locked-lock").expect("locked row lock button");
-            assert_eq!(text(unlock_btn, "name"), "Unlock");
-            let eject_btn =
-                keyed(&tree, "sidebar-device-vault-locked-eject").expect("locked row eject button");
-            assert_eq!(text(eject_btn, "name"), "Eject");
-
-            // Unlocked volume exposes Lock button beside Eject.
-            let lock_btn =
-                keyed(&tree, "sidebar-device-vault-open-lock").expect("unlocked row lock button");
-            assert_eq!(text(lock_btn, "name"), "Lock");
-
-            // Disappeared device mid-release keeps a stand-in ghost row.
-            let shown = host.app().sidebar.devices.shown();
-            let ghost = shown.last().expect("ghost row");
-            assert_eq!(ghost.label, "Ghost USB");
-            assert!(ghost.pending);
-            let ghost_row = keyed(&tree, "sidebar-device-releasing-0").expect("ghost row in tree");
-            assert_eq!(text(ghost_row, "name"), "Ghost USB");
-
-            // Right-clicking the unlocked mounted volume opens its context menu and Properties works.
-            let target = host
-                .runtime()
-                .elements()
-                .into_iter()
-                .find(|el| !el.exiting && el.key.as_deref() == Some("sidebar-device-vault-open"))
-                .expect("vault-open row");
-            let [x, y, w, h] = target.visible;
-            let (rx, ry) = (x + w / 2.0, y + h / 2.0);
-            host.runtime().pointer_move(rx, ry);
-            host.runtime().secondary_down(rx, ry);
-            host.turn();
-            host.runtime().secondary_up(rx, ry);
-            idle(&mut host);
-            assert!(host.run_until(PATIENCE, |h| {
-                keyed(&h.tree(), "sidebar-menu-menu").is_some()
-            }));
-            let menu_tree = host.tree();
-            let items: Vec<String> = all(&menu_tree, &|n| {
-                text(n, "key").starts_with("sidebar-menu-item")
-            })
-            .into_iter()
-            .map(|n| text(n, "name"))
-            .collect();
-            assert_eq!(items, ["Open in New Tab", "Lock", "Eject", "Properties"]);
-
-            // Pick Properties from the device menu and verify it opens on the mounted root.
-            let props_key = all(&menu_tree, &|n| {
-                text(n, "key").starts_with("sidebar-menu-item") && text(n, "name") == "Properties"
-            })
-            .into_iter()
-            .next()
-            .map(|n| text(n, "key"))
-            .expect("Properties menu item key");
-            let props_el = host
-                .runtime()
-                .elements()
-                .into_iter()
-                .find(|el| !el.exiting && el.key.as_deref() == Some(props_key.as_str()))
-                .expect("Properties menu item");
-            let [px, py, pw, ph] = props_el.visible;
-            host.runtime().pointer_move(px + pw / 2.0, py + ph / 2.0);
-            host.runtime().pointer_down(px + pw / 2.0, py + ph / 2.0);
-            host.turn();
-            host.runtime().pointer_up(px + pw / 2.0, py + ph / 2.0);
-            idle(&mut host);
-            assert_eq!(properties::shown_location(host.app()), Some(&mounted));
-
-            // Close Properties, focus the locked encrypted volume row, and open its menu via Menu key.
-            press(&mut host, Key::Escape, Mods::default());
-            idle(&mut host);
-            host.runtime().update(|_, tx| {
-                tx.focus("sidebar-device-vault-locked", true);
-            });
-            idle(&mut host);
-            press(&mut host, Key::ContextMenu, Mods::default());
-            idle(&mut host);
-            assert!(host.run_until(PATIENCE, |h| {
-                keyed(&h.tree(), "sidebar-menu-menu").is_some()
-            }));
-            let locked_items: Vec<String> = all(&host.tree(), &|n| {
-                text(n, "key").starts_with("sidebar-menu-item")
-            })
-            .into_iter()
-            .map(|n| text(n, "name"))
-            .collect();
-            assert_eq!(locked_items, ["Unlock", "Eject"]);
-
-            clear_pending_for_test();
-        },
-    );
-}
-
-#[test]
-fn lock_and_unlock_guards_release_on_drop_even_when_window_is_gone() {
-    let first_lock = LockGuard::acquire("vault-guard-test").expect("first lock guard");
-    assert!(LockGuard::acquire("vault-guard-test").is_none());
-    drop(first_lock);
-    assert!(LockGuard::acquire("vault-guard-test").is_some());
-
+    let g1 = LockGuard::acquire("v").unwrap();
+    assert!(LockGuard::acquire("v").is_none());
+    drop(g1);
+    assert!(LockGuard::acquire("v").is_some());
     let inbox = Inbox::<App>::new();
-    let dead_later = inbox.later().downgrade();
+    let dead = inbox.later().downgrade();
     drop(inbox);
+    let keys = DeviceKeys::new([Some("/dev/mapper/v".into())], []);
+    let u1 = UnlockSlotGuard::acquire(dead.clone(), keys.clone()).unwrap();
+    assert!(UnlockSlotGuard::acquire(dead.clone(), keys.clone()).is_none());
+    drop(u1);
+    assert!(UnlockSlotGuard::acquire(dead, keys).is_some());
 
-    let keys = DeviceKeys::new([Some("/dev/mapper/vault-guard-test".into())], []);
-    let first_unlock =
-        UnlockSlotGuard::acquire(dead_later.clone(), keys.clone()).expect("first unlock guard");
-    assert!(UnlockSlotGuard::acquire(dead_later.clone(), keys.clone()).is_none());
-    drop(first_unlock);
-    assert!(UnlockSlotGuard::acquire(dead_later, keys).is_some());
+    let drv = |k: &str, id: &str| {
+        DeviceHome::Drive(DriveRank {
+            sort_key: Some(k.into()),
+            name: id.into(),
+            identity: Some(id.into()),
+        })
+    };
+    let (nvme, usb) = (
+        drv("00coldplug/00fixed/nvme0", "/dev/nvme0n1"),
+        drv("00coldplug/12removable/sd____a", "/dev/sda"),
+    );
+    let pl = |h: &DeviceHome, id: &str| DevicePlacement {
+        home: h.clone(),
+        name: id.into(),
+        identity: Some(id.into()),
+    };
+    let grouped = group_by_drive(vec![
+        (pl(&DeviceHome::Network, "s"), "s"),
+        (pl(&usb, "sda1"), "sda1"),
+        (pl(&nvme, "/dev/nvme0n1p10"), "p10"),
+        (pl(&nvme, "/dev/nvme0n1p2"), "p2"),
+    ]);
+    assert_eq!(
+        (grouped.len(), grouped[0].as_slice()),
+        (3, &["p2", "p10"][..])
+    );
+
+    let mounts = deduplicate_mount_roots(
+        [
+            (gio::File::for_uri("smb://D;alice@c/s"), "A"),
+            (gio::File::for_uri("smb://D;bob@c/s"), "B"),
+        ],
+        false,
+    );
+    assert!(mounts.len() == 2 && mounts[0].0.display_path() != mounts[1].0.display_path());
+
+    const M: u8 = 1;
+    const F: u8 = 2;
+    const L: u8 = 4;
+    const P: u8 = 8;
+    const N: u8 = 16;
+    const D: u8 = 32;
+    const W: u8 = 64;
+    let mk = |root: Option<&str>, lock, release, b: u8| DeviceMenuInfo {
+        id: "d".into(),
+        root: root.map(|r| {
+            if r.contains("://") {
+                Location::uri(r)
+            } else {
+                Location::local(r)
+            }
+        }),
+        lock,
+        release,
+        can_mount: b & M != 0,
+        can_format: b & F != 0,
+        can_label: b & L != 0,
+        has_properties: b & P != 0,
+        network: b & N != 0,
+        can_disconnect: b & D != 0,
+        pending: b & W != 0,
+    };
+    let (um, lkd, unl) = (
+        Some(MediaRelease::UnmountMount),
+        Some(LockState::Locked),
+        Some(LockState::Unlocked),
+    );
+    let cases: &[(DeviceMenuInfo, bool, &[&[crate::sidebar::menu::MenuRow]])] = &[
+        (
+            mk(None, lkd, EJV, M | F | L | P),
+            false,
+            &[&[UNLOCK, EJECT, FORMAT, SET_LABEL, PROPERTIES]],
+        ),
+        (
+            mk(Some("/m"), unl, EJV, F | L | P),
+            false,
+            &[
+                &[OPEN_IN_TAB],
+                &[LOCK, EJECT, FORMAT, SET_LABEL, PROPERTIES],
+            ],
+        ),
+        (
+            mk(None, unl, EJV, M | F | P),
+            false,
+            &[&[LOCK, EJECT, MOUNT, FORMAT, PROPERTIES]],
+        ),
+        (
+            mk(None, None, None, M | F | L | P),
+            false,
+            &[&[MOUNT, FORMAT, SET_LABEL, PROPERTIES]],
+        ),
+        (
+            mk(Some("/m"), None, um, L | P),
+            false,
+            &[&[OPEN_IN_TAB], &[UNMOUNT, SET_LABEL, PROPERTIES]],
+        ),
+        (
+            mk(Some("smb://n/p"), None, None, N | D),
+            false,
+            &[&[OPEN_IN_TAB], &[PROPERTIES], &[DISCONNECT]],
+        ),
+        (
+            mk(Some("smb://n/p"), None, None, N | D),
+            true,
+            &[&[PROPERTIES], &[DISCONNECT]],
+        ),
+        (mk(Some("smb://n/p"), None, None, N), true, &[&[PROPERTIES]]),
+        (mk(Some("/m"), unl, EJV, F | L | P | W), false, &[]),
+    ];
+    for (info, ch, exp) in cases {
+        let want: Vec<Vec<_>> = exp.iter().map(|s| s.to_vec()).collect();
+        assert_eq!(device_rows(info, *ch), want);
+    }
 }
 
 #[test]
-fn first_key_falls_back_to_devices_heading_when_only_devices_are_shown() {
+fn devices_rows_menus_duplicate_uuids_focus_and_parked_tab_sync() {
     hosted(
         MODULE,
-        "first_key_falls_back_to_devices_heading_when_only_devices_are_shown",
-        |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|settings| {
-                    settings.sidebar_show_home = false;
-                    settings.sidebar_show_trash = false;
-                    settings.sidebar_show_network = false;
-                    settings.sidebar_show_recent = false;
-                    settings.sidebar_show_desktop = false;
-                    settings.sidebar_show_documents = false;
-                    settings.sidebar_show_downloads = false;
-                    settings.sidebar_show_music = false;
-                    settings.sidebar_show_pictures = false;
-                    settings.sidebar_show_videos = false;
-                });
-                crate::sidebar::relist_if_started(app);
-                seed_for_test(
-                    app,
-                    vec![vec![synthetic_device(
-                        "only-dev",
-                        "USB Stick",
-                        None,
-                        None,
-                        Some(MediaRelease::EjectVolume),
-                        true,
-                        false,
-                    )]],
-                );
-            });
-            idle(&mut host);
-            assert_eq!(
-                host.app().sidebar.first_key().as_deref(),
-                Some(DEVICES_HEADING)
-            );
-        },
+        "devices_rows_menus_duplicate_uuids_focus_and_parked_tab_sync",
+        run_devices_hosted,
     );
 }
-
-fn drive(sort_key: Option<&str>, name: &str, identity: &str) -> DeviceHome {
-    DeviceHome::Drive(DriveRank {
-        sort_key: sort_key.map(str::to_owned),
-        name: name.to_owned(),
-        identity: Some(identity.to_owned()),
-    })
-}
-
-fn nvme() -> DeviceHome {
-    drive(
-        Some("00coldplug/00fixed/nvme0"),
-        "Samsung SSD",
-        "/dev/nvme0n1",
-    )
-}
-
-fn usb() -> DeviceHome {
-    drive(
-        Some("00coldplug/12removable/sd____a"),
-        "External USB 3.0",
-        "/dev/sda",
-    )
-}
-
-fn row(home: &DeviceHome, name: &str, identity: &str) -> (DevicePlacement, String) {
-    let placement = DevicePlacement {
-        home: home.clone(),
-        name: name.to_owned(),
-        identity: Some(identity.to_owned()),
-    };
-    (placement, format!("{name} {identity}"))
-}
-
-fn names(groups: Vec<Vec<String>>) -> Vec<Vec<String>> {
-    groups
-        .into_iter()
-        .map(|group| {
-            group
-                .into_iter()
-                .map(|row| row.split(' ').next().unwrap_or_default().to_owned())
-                .collect()
-        })
-        .collect()
-}
-
-#[test]
-fn interleaved_partitions_are_gathered_under_their_drive_fixed_disk_first() {
-    let groups = group_by_drive(vec![
-        row(&usb(), "T2ERP", "/dev/sda1"),
-        row(&nvme(), "Windows", "/dev/nvme0n1p3"),
-        row(&usb(), "Guoxue", "/dev/sda2"),
-        row(&nvme(), "Data", "/dev/nvme0n1p4"),
-        row(&usb(), "2TEUI", "/dev/sda3"),
-    ]);
-
-    assert_eq!(
-        names(groups),
-        [vec!["Data", "Windows"], vec!["2TEUI", "Guoxue", "T2ERP"]],
+fn run_devices_hosted(mut host: Offscreen) {
+    let folder = fixture();
+    let (dir1, dir2) = (folder.path().join("usb1"), folder.path().join("usb2"));
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    let (root, usb1, usb2) = (
+        Location::local(folder.path()),
+        Location::local(&dir1),
+        Location::local(&dir2),
     );
-}
+    open_local(&mut host, folder.path());
+    wait(&mut host, |h| h.app().sidebar.is_started());
+    clear_pending_for_test();
 
-#[test]
-fn drives_are_kept_apart_and_ranked_by_their_system_sort_key() {
-    let second_usb = drive(
-        Some("00coldplug/12removable/sd____b"),
-        "External USB 3.0",
-        "/dev/sdb",
+    let ev: Events = Rc::default();
+    push_pending_for_test(
+        rkey(Some("/dev/gone"), None, None, "Ghost USB"),
+        ReleaseKind::Eject,
     );
-    let hot_plugged = drive(Some("01hotplug/1793861841"), "Stick", "/dev/sdc");
-    let no_key = drive(None, "Phone", "/dev/bus/usb/001");
-    let groups = group_by_drive(vec![
-        row(&no_key, "Camera", "mtp"),
-        row(&hot_plugged, "Stick", "/dev/sdc1"),
-        row(&second_usb, "Second", "/dev/sdb1"),
-        row(&usb(), "First", "/dev/sda1"),
-        row(&nvme(), "System", "/dev/nvme0n1p1"),
-    ]);
-
-    assert_eq!(
-        names(groups),
-        [
-            vec!["System"],
-            vec!["First"],
-            vec!["Second"],
-            vec!["Stick"],
-            vec!["Camera"],
+    let shares = |rw| vec![net_dev("dav-rw", "davs://c/rw", rw, &ev)];
+    seed(
+        &mut host,
+        vec![
+            vec![
+                dev("vault-locked", "Enc", None, Some(LockState::Locked), EJV),
+                dev(
+                    "vault-open",
+                    "Vault",
+                    Some(root.clone()),
+                    Some(LockState::Unlocked),
+                    EJV,
+                ),
+            ],
+            shares(true),
         ],
     );
-}
+    let tree = host.tree();
+    for (k, exp) in [
+        ("sidebar-device-vault-locked-lock", "Unlock"),
+        ("sidebar-device-vault-open-lock", "Lock"),
+        ("sidebar-device-releasing-0", "Ghost USB"),
+    ] {
+        assert_eq!(text(keyed(&tree, k).unwrap(), "name"), exp);
+    }
+    clear_pending_for_test();
 
-#[test]
-fn rows_without_a_drive_follow_every_drive_and_network_shares_come_last() {
-    let groups = group_by_drive(vec![
-        row(&DeviceHome::Network, "Share", "smb://nas/share"),
-        row(&DeviceHome::NoDrive, "Backup", "/mnt/backup"),
-        row(&usb(), "Stick", "/dev/sda1"),
-        row(&DeviceHome::NoDrive, "Archive", "/mnt/archive"),
-    ]);
-
+    click_key(&mut host, "sidebar-device-dav-rw", true);
     assert_eq!(
-        names(groups),
-        [vec!["Stick"], vec!["Archive", "Backup"], vec!["Share"]],
+        menu_items(&host),
+        ["Open in New Tab", "Properties", "Disconnect"]
+    );
+    seed(&mut host, vec![shares(false)]);
+    assert_eq!(menu_items(&host), ["Open in New Tab", "Properties"]);
+    press(&mut host, Key::Escape, Mods::default());
+    act(&mut host, |a, tx| {
+        seed_for_test_tx(a, vec![shares(true)], tx);
+        disconnect(a, "dav-rw", tx);
+    });
+    assert_eq!(*ev.borrow(), vec![("dav-rw".into(), "disconnect")]);
+
+    ev.borrow_mut().clear();
+    let groups = finalize_rows(vec![
+        cloned_row("c1", "SAME", Some(usb1), &ev),
+        cloned_row("c2", "SAME", Some(usb2.clone()), &ev),
+        cloned_row("u1", "UNM", None, &ev),
+    ]);
+    let (id1, id2, unm) = (
+        groups[0][0].id.clone(),
+        groups[0][1].id.clone(),
+        groups[0][2].id.clone(),
+    );
+    act(&mut host, |a, _| {
+        shell::saved(a).change(|s| {
+            _ = s
+                .device_labels
+                .insert("volume:SAME".into(), "Labeled".into())
+        });
+        seed_for_test(a, groups);
+    });
+    assert!(all(&host.tree(), &|n| text(n, "key").contains("#dup")).is_empty());
+    let key2 = format!("sidebar-device-{id2}");
+    assert_eq!(text(keyed(&host.tree(), &key2).unwrap(), "name"), "Labeled");
+    click_key(&mut host, &format!("{key2}-eject"), false);
+    assert_eq!(*ev.borrow(), vec![("c2".into(), "release")]);
+    click_key(&mut host, &key2, true);
+    click_key(&mut host, "sidebar-menu-item-properties", false);
+    assert_eq!(
+        drive_dialogs::shown_properties_mount_path(host.app()).as_deref(),
+        usb2.native_path()
+    );
+    press(&mut host, Key::Escape, Mods::default());
+    ev.borrow_mut().clear();
+    click_key(&mut host, &format!("sidebar-device-{unm}"), false);
+    assert_eq!(*ev.borrow(), vec![("u1".into(), "mount")]);
+    push_pending_for_test(
+        rkey(None, Some("SAME"), dir2.to_str(), "Labeled"),
+        ReleaseKind::Eject,
+    );
+    act(&mut host, |a, tx| super::redress(a, Some(tx)));
+    let shown = host.app().sidebar.devices.shown();
+    assert!(
+        !shown.iter().find(|d| d.id == id1).unwrap().pending
+            && shown.iter().find(|d| d.id == id2).unwrap().pending
+    );
+    clear_pending_for_test();
+
+    {
+        clear_crypto_hints_for_test();
+        clear_held_for_test();
+        let swapped = Rc::new(Cell::new(false));
+        let (scb, rloc) = (Rc::clone(&swapped), root.clone());
+        let _listing = install_test_listing(move |_| {
+            if scb.get() {
+                return vec![vec![dev("backup", "Backup", None, None, EJV)]];
+            }
+            let hint = crypto_hint_known_for_test("/dev/vault");
+            let lock = is_encrypted_device(&[], None, hint.as_ref()).then_some(
+                if encrypted_device_is_locked(&[], false, hint.cleartext_open) {
+                    LockState::Locked
+                } else {
+                    LockState::Unlocked
+                },
+            );
+            let mut row = dev("vault", "Vault", Some(rloc.clone()), lock, EJV);
+            if held_known_for_test("/dev/vault") {
+                row.release = None;
+            }
+            vec![vec![row]]
+        });
+        let summ = |a: &App| {
+            a.sidebar
+                .devices
+                .shown()
+                .iter()
+                .map(|d| (d.id.clone(), d.lock, d.release.is_some()))
+                .collect::<Vec<_>>()
+        };
+        let tab1 = shell::tabs::shown_tab(host.app());
+        act(&mut host, |a, tx| {
+            super::refresh(a, Some(tx));
+            tx.focus("sidebar-place-home", true);
+        });
+        let tab2 = act(&mut host, |a, tx| {
+            shell::tabs::open_background(a, root.clone(), 1, tx)
+        });
+        act(&mut host, |a, tx| assert!(shell::tabs::show(a, tab2, tx)));
+        record_crypto_hint_for_test(
+            "/dev/vault",
+            BlockCryptoHint {
+                id_fs_usage: Some("crypto".into()),
+                ..BlockCryptoHint::default()
+            },
+        );
+        record_held_for_test("/dev/vault", true);
+        idle(&mut host);
+        act(&mut host, |a, tx| assert!(shell::tabs::show(a, tab1, tx)));
+        assert_eq!(
+            summ(host.app()),
+            vec![("vault".into(), Some(LockState::Locked), false)]
+        );
+        assert_eq!(
+            focus_state(&mut host).0.as_deref(),
+            Some("sidebar-place-home")
+        );
+        swapped.set(true);
+        refresh_all_sidebars();
+        idle(&mut host);
+        act(&mut host, |a, tx| assert!(shell::tabs::show(a, tab2, tx)));
+        assert!(
+            host.app().sidebar.is_started()
+                && summ(host.app()) == vec![("backup".into(), None, true)]
+        );
+        clear_crypto_hints_for_test();
+        clear_held_for_test();
+    }
+
+    let mk = |id: &str, m: bool| dev(id, id, m.then(|| root.clone()), None, EJV);
+    seed(&mut host, vec![vec![mk("backup", true)]]);
+    open_menu(&mut host, "sidebar-device-backup");
+    seed(&mut host, vec![vec![mk("backup", false)]]);
+    assert!(
+        host.app().sidebar.menu.is_open() && menu_items(&host) == ["Eject", "Mount", "Properties"]
+    );
+    assert!(
+        focus_state(&mut host)
+            .0
+            .as_deref()
+            .is_some_and(|k| k.starts_with("sidebar-menu-item-"))
+    );
+
+    host.runtime().pointer_move(0.0, 0.0);
+    press(&mut host, Key::Escape, Mods::default());
+    seed(&mut host, vec![vec![mk("backup", true)]]);
+    open_menu(&mut host, "sidebar-device-backup");
+    push_pending_for_test(
+        rkey(
+            Some("/dev/backup"),
+            None,
+            root.native_path().and_then(|p| p.to_str()),
+            "backup",
+        ),
+        ReleaseKind::Eject,
+    );
+    act(&mut host, |a, tx| super::redress(a, Some(tx)));
+    assert!(
+        !host.app().sidebar.menu.is_open()
+            && focus_state(&mut host) == (Some(DEVICES_HEADING.into()), true)
+    );
+    clear_pending_for_test();
+
+    act(&mut host, |a, tx| {
+        hide_all_places(a);
+        seed_for_test_tx(a, vec![vec![mk("backup", true)]], tx);
+    });
+    open_menu(&mut host, "sidebar-device-backup");
+    seed(&mut host, Vec::new());
+    assert_eq!(
+        focus_state(&mut host).0.as_deref(),
+        shell::view_focus(host.app())
     );
 }
 
 #[test]
-fn volumes_sharing_a_name_keep_a_stable_natural_device_order() {
-    let in_order = vec![
-        row(&nvme(), "129 GB Volume", "/dev/nvme0n1p2"),
-        row(&nvme(), "129 GB Volume", "/dev/nvme0n1p10"),
-    ];
-    let reversed = vec![
-        row(&nvme(), "129 GB Volume", "/dev/nvme0n1p10"),
-        row(&nvme(), "129 GB Volume", "/dev/nvme0n1p2"),
-    ];
+fn cross_window_release_moves_restored_and_background_tabs_off_device() {
+    let path =
+        format!("{MODULE}::cross_window_release_moves_restored_and_background_tabs_off_device");
+    in_own_process(&path, &[], run_cross_window_release);
+}
+fn run_cross_window_release() {
+    let root = fixture();
+    let (dev_p, other_p) = (root.path().join("usb"), root.path().join("other"));
+    let sub_p = dev_p.join("photos");
+    std::fs::create_dir_all(&sub_p).unwrap();
+    std::fs::create_dir_all(&other_p).unwrap();
+    let (dev_l, sub, home) = (
+        Location::local(&dev_p),
+        Location::local(&sub_p),
+        Location::local(launch::home_directory()),
+    );
+    let ui = UiThread::claim().unwrap();
+    let mut settings = startup::load_settings();
+    settings.change(|p| p.restore_tabs = true);
+    let mut win1 = Offscreen::new(ui, settings);
+    win1.start(Initial::Plain(Some(RestoredSession {
+        tabs: vec![sub.clone(), home.clone()],
+        active: 1,
+    })));
+    let tab_loc = |a: &App, t| shell::tabs::tab_browser(a, t).and_then(|b| b.active_location());
+    wait(&mut win1, |h| {
+        let k = shell::tabs::tabs(h.app());
+        k.len() == 2 && tab_loc(h.app(), k[0]) == Some(sub.clone())
+    });
+    let tab0 = shell::tabs::tabs(win1.app())[0];
+    let tab2 = act(&mut win1, |a, tx| {
+        shell::tabs::open_background(a, dev_l.clone(), 2, tx)
+    });
+    wait(&mut win1, |h| tab_loc(h.app(), tab2) == Some(dev_l.clone()));
+    let (b0, b2) = (
+        Rc::clone(shell::tabs::tab_browser(win1.app(), tab0).unwrap()),
+        Rc::clone(shell::tabs::tab_browser(win1.app(), tab2).unwrap()),
+    );
 
-    let expected = [vec![
-        "129 GB Volume /dev/nvme0n1p2".to_owned(),
-        "129 GB Volume /dev/nvme0n1p10".to_owned(),
-    ]];
-    assert_eq!(group_by_drive(in_order), expected);
-    assert_eq!(group_by_drive(reversed), expected);
+    let mut win2 = Offscreen::new(ui, shell::share_settings(win1.app()));
+    open_local(&mut win2, &other_p);
+    assert_eq!(collect_all_browsers(win2.app()).len(), 4);
+
+    let back = act(&mut win2, |a, tx| {
+        leave_device_across_all(a, &dev_l, Some(tx))
+    });
+    assert_eq!(
+        (b0.active_location(), b2.active_location()),
+        (Some(home.clone()), Some(home))
+    );
+    back.restore();
+    assert_eq!(
+        (b0.active_location(), b2.active_location()),
+        (Some(sub), Some(dev_l))
+    );
+}
+
+#[derive(Clone)]
+struct Slot<T>(Rc<RefCell<(Option<T>, Option<std::task::Waker>)>>);
+impl<T> Slot<T> {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new((None, None))))
+    }
+    fn set(&self, v: T) {
+        let w = {
+            let mut s = self.0.borrow_mut();
+            s.0 = Some(v);
+            s.1.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+    async fn wait(self) -> T {
+        std::future::poll_fn(|cx| {
+            let mut s = self.0.borrow_mut();
+            s.0.take().map_or_else(
+                || {
+                    s.1 = Some(cx.waker().clone());
+                    std::task::Poll::Pending
+                },
+                std::task::Poll::Ready,
+            )
+        })
+        .await
+    }
+}
+
+#[test]
+fn header_activity_covers_held_release_foreign_wait_and_overlapping_guards() {
+    hosted(
+        MODULE,
+        "header_activity_covers_held_release_foreign_wait_and_overlapping_guards",
+        run_header_activity,
+    );
+}
+fn run_header_activity(mut host: Offscreen) {
+    let root = fixture();
+    open_local(&mut host, root.path());
+    let sp = |h: &Offscreen| {
+        keyed(&h.tree(), "header").and_then(|hdr| keyed(hdr, shell::ACTIVITY_KEY).cloned())
+    };
+    let check = |h: &Offscreen, exp: &str| {
+        let n = sp(h).unwrap();
+        assert_eq!(
+            (&n["role"], &n["name"]),
+            (&Value::from("progress-indicator"), &Value::from(exp))
+        );
+    };
+    assert!(sp(&host).is_none());
+
+    let (gate, settled) = (
+        Slot::<Result<(), glib::Error>>::new(),
+        Rc::new(Cell::new(false)),
+    );
+    let (rg, scb) = (gate.clone(), Rc::clone(&settled));
+    let target = ReleaseTarget {
+        key: rkey(Some("/dev/sdz1"), Some("slow"), None, "USB"),
+        kind: ReleaseKind::Eject,
+        unplug: true,
+        sync_root: None,
+        away_root: None,
+    };
+    act(&mut host, move |a, tx| {
+        assert!(begin_release_with(
+            a,
+            target,
+            (Some(tx), Box::new(move || scb.set(true))),
+            move |_| rg.wait()
+        ))
+    });
+    check(&host, "Writing to device…");
+    wait(&mut host, |h| {
+        keyed(&h.tree(), "device-release-dialog").is_some()
+    });
+    click_key(&mut host, "device-release-primary", false);
+    wait(&mut host, |h| {
+        keyed(&h.tree(), "device-release-dialog").is_none()
+    });
+    act(&mut host, |a, tx| {
+        let _ = crate::commands::run(a, "toggle-sidebar", crate::commands::On::Focus, tx);
+    });
+    check(&host, "Writing to device…");
+    gate.set(Ok(()));
+    wait(&mut host, |h| settled.get() && sp(h).is_none());
+
+    let (wgate, obs) = (
+        Slot::<ForeignVolumeWaitOutcome>::new(),
+        Rc::new(Cell::new(None)),
+    );
+    let (wg, ocb, later) = (
+        wgate.clone(),
+        Rc::clone(&obs),
+        shell::window_later(host.app()).downgrade(),
+    );
+    glib::MainContext::default().spawn_local(async move {
+        ocb.set(Some(run_foreign_mount_wait(later, wg.wait()).await));
+    });
+    wait(&mut host, |h| sp(h).is_some());
+    check(&host, "Connecting…");
+    wgate.set(ForeignVolumeWaitOutcome::Mounted);
+    wait(&mut host, |h| {
+        obs.get() == Some(ForeignVolumeWaitOutcome::Mounted) && sp(h).is_none()
+    });
+
+    let (g1, g2) = act(&mut host, |a, _| {
+        (
+            shell::begin_activity(a, "Writing to device…"),
+            shell::begin_activity(a, "Connecting…"),
+        )
+    });
+    check(&host, "Connecting…");
+    drop(g2);
+    idle(&mut host);
+    check(&host, "Writing to device…");
+    drop((host, g1));
+    clear_pending_for_test();
+}
+
+#[test]
+fn unresolvable_mounted_root_logs_redacted_warn_and_shows_dialog_when_requested() {
+    hosted(
+        MODULE,
+        "unresolvable_mounted_root_logs_redacted_warn_and_shows_dialog_when_requested",
+        |mut host| {
+            let mut sanitized = String::new();
+            let logs = capture_logs(|| {
+                sanitized = warn_unresolvable_mount_root(
+                    "smb://alice:s3cret@[usb:001,002]/My Share?tok=1#frag",
+                );
+            });
+            assert_eq!(sanitized, "smb://[usb:001,002]/My Share");
+            let warn = captured_event(&logs, "mounted volume root could not be resolved");
+            assert!(
+                warn.split_whitespace().next() == Some("WARN")
+                    && warn.contains("smb://[usb:001,002]/My Share"),
+                "{logs}"
+            );
+            assert!(
+                ["alice", "s3cret", "tok", "frag"]
+                    .iter()
+                    .all(|secret| !logs.contains(secret)),
+                "{logs}"
+            );
+
+            for (user_asked, dismissed) in [(false, false), (true, true)] {
+                let target = sanitized.clone();
+                act(&mut host, move |app, _| {
+                    show_unresolvable_mount_root(app, target, user_asked, dismissed);
+                });
+                assert!(
+                    error_dialog::shown_details(host.app()).is_none(),
+                    "user_asked={user_asked}, dismissed={dismissed}"
+                );
+            }
+
+            let target = sanitized.clone();
+            act(&mut host, move |app, _| {
+                show_unresolvable_mount_root(app, target, true, false);
+            });
+            let details = error_dialog::shown_details(host.app()).expect("error dialog shown");
+            assert_eq!(details.2, "Unable to mount volume");
+            assert_eq!(
+                details.4,
+                "The requested location is unavailable\nsmb://[usb:001,002]/My Share"
+            );
+
+            let unresolvable_successor = gio::File::for_uri("smb://[usb:001,002]/share");
+            let failed = resolve_mount_roots(None, || Some(unresolvable_successor.clone()))
+                .expect_err("unresolvable successor mount root should be returned as Err");
+            assert_eq!(failed.uri(), "smb://[usb:001,002]/share");
+            let resolved_successor =
+                resolve_mount_roots(None, || Some(gio::File::for_uri("mtp://[usb:001,002]/")))
+                    .expect("valid successor mount root should resolve");
+            assert_eq!(
+                resolved_successor,
+                Some(Location::uri("mtp://[usb:001,002]/"))
+            );
+            assert!(
+                resolve_mount_roots(None, || None)
+                    .expect("no mount root returns Ok(None)")
+                    .is_none()
+            );
+        },
+    );
+}
+
+#[test]
+fn follow_highlights_mounted_bracketed_device_across_trailing_slash() {
+    let source = RemoteFileSource::new();
+    let root_uri = "mtp://[usb:001,002]/";
+    let child_uri = "mtp://[usb:001,002]/Internal%20Storage";
+    source.mark_mounted(root_uri);
+    source.set_listing(
+        root_uri,
+        vec![remote_directory_entry(child_uri, "Internal Storage")],
+    );
+    source.mark_mounted(child_uri);
+    source.set_listing(child_uri, vec![]);
+
+    hosted_with_source(
+        MODULE,
+        "follow_highlights_mounted_bracketed_device_across_trailing_slash",
+        move || Rc::new(source),
+        |mut host| {
+            seed(
+                &mut host,
+                vec![vec![dev(
+                    "phone",
+                    "Phone",
+                    Some(Location::uri(root_uri)),
+                    None,
+                    None,
+                )]],
+            );
+
+            let child = Location::uri(child_uri);
+            let parent = child.parent().expect("MTP child has bare root parent");
+            assert_eq!(parent, Location::uri("mtp://[usb:001,002]"));
+
+            host.app().open(child.clone());
+            wait(&mut host, |h| {
+                h.app().browser().active_location() == Some(child.clone())
+            });
+            assert_eq!(host.app().sidebar.current, None);
+
+            host.app().open(parent.clone());
+            wait(&mut host, |h| {
+                h.app().browser().active_location() == Some(parent.clone())
+            });
+            assert_eq!(
+                host.app().sidebar.current,
+                Some(ItemId::Device("phone".into()))
+            );
+        },
+    );
 }

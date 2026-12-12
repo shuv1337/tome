@@ -5,9 +5,11 @@
 use std::rc::Rc;
 
 use strata_components::progress_dock::Words;
-use strata_core::i18n::{count, duration, file_size, integer, percent, tr, transfer_rate};
+use strata_core::i18n::{
+    count, duration, file_size, integer, percent, tr, transfer_rate, uppercase,
+};
 
-pub(super) fn translated() -> Words {
+pub(crate) fn translated() -> Words {
     Words {
         size: Rc::new(file_size),
         rate: Rc::new(transfer_rate),
@@ -57,6 +59,6 @@ pub(super) fn translated() -> Words {
         pinned: tr("pinned"),
         countdown_description: tr("Time remaining before notification closes"),
         region: tr("Operations"),
-        transferred: tr("Transferred"),
+        transferred: uppercase(&tr("Transferred")),
     }
 }

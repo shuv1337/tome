@@ -10,8 +10,8 @@ publish = false
 # Each work package adds its third-party dependencies in its own block below. Keep the blank
 # lines: git conflicts when two branches edit neighbouring lines. A crate appears once: one
 # already declared in any block is usable from every module, so use it as it is. The shared
-# block takes a crate two work packages would add at once (docs/rune/testing.md).
-# strata-components never depends on strata-platform (docs/rune/work/README.md, rule 1).
+# block takes a crate two work packages would add at once (docs/testing.md).
+# strata-components never depends on strata-platform (docs/workspace.md).
 [dependencies]
 rune.workspace = true
 rune-kit.workspace = true
@@ -22,8 +22,8 @@ strata-kit.workspace = true
 # C3 IconsGrid: captions cut between grapheme clusters
 unicode-segmentation.workspace = true
 
-# C10a highlighter: syntect and two-face, on S4's onig backend
-syntect = { workspace = true, features = ["parsing", "regex-onig"] }
+# C10a highlighter: syntect and two-face
+syntect = { workspace = true, features = ["parsing", "yaml-load"] }
 two-face.workspace = true
 
 # C10b CodeView: drawn widths of wide characters
@@ -38,6 +38,15 @@ unicode-width.workspace = true
 # C14b viewers and archive preview
 
 # C25 ThumbnailStore
+
+# onig_sys (C) does not build for Rune's browser target, so wasm32 uses pure-Rust fancy-regex.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+syntect = { workspace = true, features = ["regex-onig"] }
+two-face = { workspace = true, features = ["syntect-onig"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+syntect = { workspace = true, features = ["regex-fancy"] }
+two-face = { workspace = true, features = ["syntect-fancy"] }
 
 [dev-dependencies]
 rune = { workspace = true, features = ["embedded-fonts"] }

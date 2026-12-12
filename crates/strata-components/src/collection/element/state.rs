@@ -22,6 +22,20 @@ pub enum DropOver {
     Background,
 }
 
+/// Where a reload-deferred rest settlement stands once `pending` clears.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum ReloadRestStage {
+    /// Waiting for `pending` to clear and for a post-reload build to be requested.
+    #[default]
+    Waiting,
+    /// One post-pending build has been requested; sleeps at 0% CPU while covered until `build` runs.
+    WaitingForBuild,
+    /// Post-reload build committed; wait until `until` (past Rune's `NUDGE_HOLD`) for `on_rest(id, true)`.
+    Built { until: Option<f64> },
+    /// Grace window elapsed; flush any remaining deferred leave on the next tick.
+    ReadyToFlush,
+}
+
 /// One collection's state: its selection, its controllers.
 pub struct CollectionState {
     /// The selection, cursor and anchor.
@@ -35,19 +49,33 @@ pub struct CollectionState {
     pub(super) visible: Range<usize>,
     pub(super) drop: Option<DropOver>,
     pub(super) drop_refused: Option<DropOver>,
-    pub(super) drop_refused_files: bool,
+    pub(super) drop_files: bool,
     pub(super) hover_live: bool,
     /// The entry under the pointer at its last move over the collection (the rest hook's).
     pub(super) rest_under: Option<EntryId>,
     pub(super) rest_entered: Option<EntryId>,
+    /// Last window point seen over the viewport by `on_pointer_move`, cleared on leave.
+    pub(super) rest_pointer: Option<Point>,
+    /// True when the pointer moved inside the viewport while a reload restore was pending.
+    pub(super) rest_moved_in_pending: bool,
+    /// Entry whose rested row was transiently pruned during a pending reload build.
+    pub(super) rest_reload_pruned: Cell<Option<EntryId>>,
+    /// Rested entry whose reload prune-leave is deferred until the pending reload settles.
+    pub(super) rest_reload_held: Option<EntryId>,
+    /// Settlement stage for `rest_reload_held` / `rest_moved_in_pending` once `pending` clears.
+    pub(super) rest_reload_stage: Cell<ReloadRestStage>,
     pub(super) keyboard: bool,
     pub(super) active: bool,
+    pub(super) focused: bool,
+    pub(super) context_selection: bool,
     pub(super) layout: u64,
     pub(super) pending: Option<Position>,
     pub(super) pending_offset: f32,
     pub(super) per_line: Cell<usize>,
     /// The row height, as last laid out.
     pub(super) row_height: f32,
+    /// The blank space above the first ungrouped row, as last laid out.
+    pub(super) top_pad: f32,
     pub(super) gesture: Option<Hit>,
     /// The selection as last announced: its revision, how many were selected and of how many.
     pub(super) announced: (u64, usize, usize),
@@ -65,6 +93,7 @@ pub struct CollectionState {
     pub(super) header: Cell<Rect>,
     pub(super) deferred: Option<super::seam::PointerInput>,
     pub(crate) origin_press: Option<(Point, rune::Mods)>,
+    pub(super) v_bar_shown: Cell<bool>,
 }
 
 impl Default for CollectionState {
@@ -78,17 +107,25 @@ impl Default for CollectionState {
             visible: 0..0,
             drop: None,
             drop_refused: None,
-            drop_refused_files: false,
+            drop_files: false,
             hover_live: true,
             rest_under: None,
             rest_entered: None,
+            rest_pointer: None,
+            rest_moved_in_pending: false,
+            rest_reload_pruned: Cell::new(None),
+            rest_reload_held: None,
+            rest_reload_stage: Cell::new(ReloadRestStage::Waiting),
             keyboard: false,
             active: true,
+            focused: false,
+            context_selection: false,
             layout: 0,
             pending: None,
             pending_offset: 0.0,
             per_line: Cell::new(1),
             row_height: 0.0,
+            top_pad: 0.0,
             gesture: None,
             announced: (0, 0, 0),
             reveal_after_layout: Cell::new(None),
@@ -100,6 +137,7 @@ impl Default for CollectionState {
             header: Cell::new(Rect::default()),
             deferred: None,
             origin_press: None,
+            v_bar_shown: Cell::new(false),
         }
     }
 }
@@ -114,6 +152,8 @@ impl std::fmt::Debug for CollectionState {
             .field("visible", &self.visible)
             .field("drop", &self.drop)
             .field("keyboard", &self.keyboard)
+            .field("active", &self.active)
+            .field("focused", &self.focused)
             .field("layout", &self.layout)
             .field("pending", &self.pending.is_some())
             .finish()
@@ -129,6 +169,9 @@ impl CollectionState {
     /// Whether any installed controller has pending work for `Collection::tick`.
     pub fn needs_tick(&self) -> bool {
         self.controllers.needs_tick()
+            || (self.pending.is_none()
+                && (self.rest_reload_held.is_some() || self.rest_moved_in_pending)
+                && self.rest_reload_stage.get() != ReloadRestStage::WaitingForBuild)
     }
 
     // Reading what the element recorded.
@@ -136,6 +179,11 @@ impl CollectionState {
     /// The viewport's rect in window points, as last laid out.
     pub fn viewport(&self) -> Rect {
         self.viewport
+    }
+
+    /// Whether a vertical scrollbar registered with `Collection::vertical_bar_clearance` is currently shown.
+    pub fn vertical_bar_shown(&self) -> bool {
+        self.v_bar_shown.get()
     }
 
     /// How far the viewport is scrolled, in points, as last drawn.
@@ -159,7 +207,8 @@ impl CollectionState {
         if h <= 0.0 || index >= len {
             return false;
         }
-        let top = self.line_map(len).line_of(index) as f32 * h;
+        let map = self.line_map(len);
+        let top = self.line_top(&map, map.line_of(index));
         let offset = self.scroll.get();
         top < offset + self.viewport.h && top + h > offset
     }
@@ -192,7 +241,23 @@ impl CollectionState {
         self.keyboard
     }
 
-    /// Whether rows draw hover now: off after keyboard navigation until the pointer moves.
+    /// Whether this collection (or its keyboard host) currently owns keyboard focus.
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Whether an open context menu currently holds this collection's selection active.
+    pub fn context_selection(&self) -> bool {
+        self.context_selection
+    }
+
+    /// Whether the collection draws the keyboard cursor outline.
+    pub fn cursor_shown(&self) -> bool {
+        self.keyboard && self.active && self.focused
+    }
+
+    /// Whether rows draw hover and attach entry tooltips now: off after keyboard navigation,
+    /// scrolling, or folder entry until the pointer moves.
     pub fn row_hover(&self) -> bool {
         self.hover_live
     }
@@ -224,7 +289,7 @@ impl CollectionState {
     /// Sets the layout key: the view mode and anything that changes wrapping (an icons grid's width).
     pub fn set_layout_key(&mut self, layout: u64) {
         if layout != self.layout {
-            self.pending = None;
+            self.cancel_restore();
         }
         self.layout = layout;
     }
@@ -249,6 +314,16 @@ impl CollectionState {
         self.active = active;
     }
 
+    /// Records whether this collection (or its keyboard host) currently owns keyboard focus.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    /// Records whether an open context menu holds this collection's selection active.
+    pub fn set_context_selection(&mut self, context_selection: bool) {
+        self.context_selection = context_selection;
+    }
+
     /// Holds rest reports (`Collection::rest`) until the pointer next arrives on a row.
     pub fn hold_rest(&mut self) {
         self.rest_entered = None;
@@ -258,6 +333,11 @@ impl CollectionState {
     pub fn keyboard_moved(&mut self) {
         self.keyboard = true;
         self.hover_live = false;
+    }
+
+    /// Suppresses row hover and entry hover tooltips until the pointer next moves over the collection.
+    pub fn suppress_hover(&mut self) -> bool {
+        std::mem::replace(&mut self.hover_live, false)
     }
 
     /// Takes the selection's current state as the one the live status line reads out.
@@ -287,11 +367,21 @@ impl CollectionState {
             && let Some(position) = self.pending.take()
         {
             let changed = self.apply_position(scope, source, &position, rule, tx);
+            if self.rest_reload_held.is_some() || self.rest_moved_in_pending {
+                self.rest_reload_stage.set(ReloadRestStage::Waiting);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
             self.note_unless_banding(source);
             return changed;
         }
         let changed = self.selection.sync(source, rule);
-        if let Some(index) = self.selection.cursor_index(source) {
+        if self.pending.is_none() && (self.rest_reload_held.is_some() || self.rest_moved_in_pending)
+        {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        if self.pending.is_none()
+            && let Some(index) = self.selection.cursor_index(source)
+        {
             tx.keep_on_screen(line_path(scope, source, index, self.per_line.get()));
         }
         self.note_unless_banding(source);
@@ -320,7 +410,7 @@ impl CollectionState {
             return false;
         }
         let map = self.line_map(len);
-        let top = map.line_of(index) as f32 * h;
+        let top = self.line_top(&map, map.line_of(index));
         let offset = self.scroll.get();
         let covered = if map.groups().is_some() { h } else { 0.0 };
         top >= offset + covered && top + h <= offset + self.viewport.h
@@ -376,14 +466,26 @@ impl CollectionState {
         tx.scroll_to_instant(viewport_path(scope), 0.0, target);
     }
 
+    /// Where line `line` starts in the scrolled content.
+    fn line_top(&self, map: &LineMap, line: usize) -> f32 {
+        map.top_pad(self.top_pad) + line as f32 * self.row_height
+    }
+
     fn reveal_offset(&self, len: usize, index: usize) -> Option<f32> {
         let h = self.row_height;
         let map = self.line_map(len);
-        let top = map.line_of(index) as f32 * h;
+        let line = map.line_of(index);
+        let top = self.line_top(&map, line);
         let offset = self.scroll.get();
         let covered = if map.groups().is_some() { h } else { 0.0 };
         if top < offset + covered {
-            Some((top - covered).max(0.0))
+            // The first line scrolls the pad above it back into view too.
+            let above = if line == 0 {
+                map.top_pad(self.top_pad)
+            } else {
+                0.0
+            };
+            Some((top - covered - above).max(0.0))
         } else if top + h > offset + self.viewport.h {
             Some(top + h - self.viewport.h)
         } else {
@@ -419,7 +521,19 @@ impl CollectionState {
         self.deferred = None;
         self.origin_press = None;
         self.keyboard = false;
-        self.hover_live = true;
+        // Entries loaded beneath a stationary pointer must not highlight or pop tooltips until it moves.
+        self.hover_live = false;
+        self.rest_reload_pruned.set(None);
+        self.rest_moved_in_pending = false;
+        if position.is_some() && listing == Listing::Loading {
+            self.rest_reload_stage.set(ReloadRestStage::Waiting);
+        } else if self.rest_reload_held.is_some() {
+            // A non-reload navigation must flush any previously deferred reload leave promptly.
+            self.rest_reload_stage.set(ReloadRestStage::ReadyToFlush);
+            tx.wake_after(std::time::Duration::ZERO);
+        } else {
+            self.rest_reload_stage.set(ReloadRestStage::Waiting);
+        }
         let changed = match position {
             Some(position) if listing == Listing::Loading => {
                 self.pending = Some(position.clone());
@@ -447,7 +561,39 @@ impl CollectionState {
 
     /// Drops a restore that waits for its listing.
     pub fn cancel_restore(&mut self) {
+        if self.pending.take().is_some() {
+            self.rest_reload_stage.set(ReloadRestStage::Waiting);
+        }
+    }
+
+    pub(super) fn clear_pending_restore(&mut self, tx: &mut Tx) {
         self.pending = None;
+        if self.rest_reload_held.is_some() || self.rest_moved_in_pending {
+            self.rest_reload_stage.set(ReloadRestStage::Waiting);
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+    }
+
+    pub(super) fn note_rest_build(&self, src: &dyn EntrySource) {
+        if self.pending.is_some() {
+            if let Some(id) = self.rest_under
+                && self.rest_reload_held != Some(id)
+                && src.index_of(id).is_none()
+            {
+                self.rest_reload_pruned.set(Some(id));
+            }
+            return;
+        }
+        self.rest_reload_pruned.set(None);
+        if (self.rest_reload_held.is_some() || self.rest_moved_in_pending)
+            && matches!(
+                self.rest_reload_stage.get(),
+                ReloadRestStage::Waiting | ReloadRestStage::WaitingForBuild
+            )
+        {
+            self.rest_reload_stage
+                .set(ReloadRestStage::Built { until: None });
+        }
     }
 
     /// Ends the pointer's gesture: the press held, the click run and a rename a click left pending.

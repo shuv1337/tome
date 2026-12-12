@@ -303,6 +303,7 @@ fn instance_bounds_contain_exact_drawn_pixels_across_all_kinds() {
         ("dashed", Instance { params: [3.0, KIND_DASHED, 0.5, 1.0], uv: [6.0, 4.0, 0.0, 0.0], ..base(Kind::Dashed, [40.0, 40.0, 80.0, 60.0]) }, true),
         ("radial", Instance { params: [0.0, KIND_RADIAL, 1.0, 1.0], uv: [40.0, 30.0, 40.0, 30.0], ..base(Kind::Radial, [40.0, 40.0, 80.0, 60.0]) }, true),
         ("linear_angle", Instance { params: [0.0, KIND_RADIAL, 1.0, 1.0], uv: [0.01, 0.005, 0.0, 0.0], ..base(Kind::Radial, [40.0, 40.0, 80.0, 60.0]) }, true),
+        ("conic", Instance { params: [0.0, KIND_RADIAL, 1.0, 1.0], uv: [40.0, 30.0, -1.0, 0.5], ..base(Kind::Radial, [40.0, 40.0, 80.0, 60.0]) }, true),
         ("layer_plain", Instance::begin_layer([40.0, 50.0, 80.0, 60.0], NO_CLIP, LayerSpec::default()), false),
         ("layer_turned", Instance::begin_layer([60.0, 60.0, 80.0, 40.0], NO_CLIP, LayerSpec::default()).turned(0.6, [100.0, 80.0]), false),
         ("layer_end", Instance::end_layer(), false),
@@ -535,25 +536,31 @@ fn from_f32_and_bounds_handle_edge_floats_and_nans() {
 }
 
 #[test]
-fn kind_runs_matches_reference_across_valid_none_and_out_of_bounds_spans() {
-    let reference = |kinds: &[Option<Kind>], span: std::ops::Range<u32>| -> Vec<std::ops::Range<u32>> {
+fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans() {
+    use super::draw::{RunKind, RunPipeline, pipeline_runs};
+    let reference = |kinds: &[RunKind], span: std::ops::Range<u32>, pinned: [bool; 3], lcd: bool| -> Vec<(std::ops::Range<u32>, RunPipeline)> {
+        let slot = |at: u32| kinds.get(at as usize).copied().unwrap_or(RunKind::Unknown).pipeline(pinned, lcd);
         let mut at = span.start;
         let mut out = Vec::new();
         while at < span.end {
-            let kind = kinds.get(at as usize).copied();
+            let first = slot(at);
             let start = at;
-            while at < span.end && kinds.get(at as usize).copied() == kind { at += 1; }
-            out.push(start..at);
+            while at < span.end && slot(at) == first { at += 1; }
+            out.push((start..at, first));
         }
         out
     };
     let kinds = [
-        Some(Kind::Rect), Some(Kind::Rect), Some(Kind::Glyph), None, None,
-        Some(Kind::Shadow), Some(Kind::Rect), None,
+        RunKind::Rect, RunKind::Rect, RunKind::GrayGlyph, RunKind::LcdGlyph, RunKind::Unknown,
+        RunKind::Shadow, RunKind::Other, RunKind::Rect, RunKind::Unknown,
     ];
-    for span in [0..0, 0..1, 0..8, 2..6, 3..5, 6..12, 8..12, 10..10] {
-        let got: Vec<_> = kind_runs(&kinds, span.clone()).collect();
-        assert_eq!(got, reference(&kinds, span.clone()), "span {span:?}");
+    for lcd in [false, true] {
+        for pinned in [[true, true, true], [true, true, false], [true, false, false], [false, false, false]] {
+            for span in [0..0, 0..1, 0..9, 2..7, 3..6, 7..13, 9..13, 11..11] {
+                let got: Vec<_> = pipeline_runs(&kinds, span.clone(), pinned, lcd).collect();
+                assert_eq!(got, reference(&kinds, span.clone(), pinned, lcd), "lcd={lcd} pinned={pinned:?} span={span:?}");
+            }
+        }
     }
 }
 
@@ -792,10 +799,8 @@ fn gpu_spring_opacity_folding_matches_cpu_across_all_kinds() {
             );
 
             if srgb_blend {
-                let half = cpu_boot::HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
                 let scene = cpu_boot::Scene::new(&cpu_folded, &atlas, &images, (w, h), clear)
-                    .srgb_blend(true)
-                    .half_rounding(half);
+                    .srgb_blend(true);
                 let mut boot = vec![0u8; (w * h * 4) as usize];
                 cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut boot, w, h), 1).expect("cpu_boot paints");
                 let d = cpu_boot::drift(
@@ -839,6 +844,7 @@ fn shader_consts_and_clip_radii_invariants() {
     assert_eq!(sc::IMAGE_FLAG_PREMULTIPLIED, 1);
     assert_eq!(sc::IMAGE_FLAG_TINT, 2);
     assert_eq!(sc::IMAGE_FLAG_NEAREST, 4);
+    assert_eq!(sc::IMAGE_FLAG_DISPLAY_P3, 8);
     assert_eq!(sc::IMAGE_WRAP_EXTEND, 2);
     assert_eq!(sc::IMAGE_WRAP_REPEAT, 3);
     assert_eq!(sc::IMAGE_WRAP_MIRROR, 4);

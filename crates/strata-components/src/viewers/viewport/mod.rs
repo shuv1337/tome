@@ -232,7 +232,15 @@ impl<'a, S: 'static> Viewport<'a, S> {
         match placed {
             Some((frame_size, content, level)) => {
                 let drawn = zoom::drawn_size(content, level, scale);
-                let visible = [drawn[0].min(frame_size[0]), drawn[1].min(frame_size[1])];
+                let exact_pixels = pixels.filter(|px| aspect_matches(content, px));
+                let backdrop_drawn = match (pixels, exact_pixels) {
+                    (Some(px), None) => fitted_size(drawn, px, scale),
+                    _ => drawn,
+                };
+                let visible = [
+                    backdrop_drawn[0].min(frame_size[0]),
+                    backdrop_drawn[1].min(frame_size[1]),
+                ];
                 if transparent && visible[0] > 0.0 && visible[1] > 0.0 {
                     frame = frame.child(checkerboard(format!("{key}-checker"), visible, look).pin(
                         Some((frame_size[0] - visible[0]) / 2.0),
@@ -257,7 +265,14 @@ impl<'a, S: 'static> Viewport<'a, S> {
                     .size(drawn[0], drawn[1])
                     .live_offset(&st.live_pan);
                 if let Some(px) = pixels {
-                    body = body.pixels_fit(px, SurfaceFit::Fit);
+                    // When the uploaded texture matches `content`'s aspect ratio, fill `body`'s
+                    // already-aspect-sized box directly so device-pixel rounding on a narrow axis
+                    // cannot trigger `SurfaceFit::Fit` letterboxing along the tall axis.
+                    body = if exact_pixels.is_some() {
+                        body.pixels(px)
+                    } else {
+                        body.pixels_fit(px, SurfaceFit::Fit)
+                    };
                 }
                 if let Some(overlay) = overlay {
                     body = body.child(
@@ -273,7 +288,7 @@ impl<'a, S: 'static> Viewport<'a, S> {
                     frame = frame.a11y_value((labels.level)(level));
                 }
             }
-            None if matches!(st.mode(), Mode::Fit | Mode::ScaleDown) => {
+            None if st.mode().is_fit() => {
                 if let (Some(px), Some(content)) = (pixels, st.content()) {
                     let mut stand_in = el()
                         .key(format!("{key}-content"))
@@ -281,8 +296,11 @@ impl<'a, S: 'static> Viewport<'a, S> {
                         .w_full()
                         .h_full()
                         .pixels_fit(px, SurfaceFit::Fit);
-                    if st.mode() == Mode::ScaleDown {
-                        stand_in = stand_in.max_w(content[0] / scale).max_h(content[1] / scale);
+                    if let Some(cap) = st.mode().fit_cap() {
+                        let scale = scale.max(f32::EPSILON);
+                        stand_in = stand_in
+                            .max_w(content[0] * cap / scale)
+                            .max_h(content[1] * cap / scale);
                     }
                     frame = frame.child(stand_in);
                 }
@@ -335,6 +353,33 @@ impl<'a, S: 'static> Viewport<'a, S> {
         }
         frame
     }
+}
+
+/// Whether `pixels` has positive dimensions matching `content`'s aspect ratio within rounding.
+fn aspect_matches(content: [f32; 2], pixels: &Pixels) -> bool {
+    let (pw, ph) = pixels.size();
+    if pw == 0 || ph == 0 || content[0] <= 0.0 || content[1] <= 0.0 {
+        return false;
+    }
+    let content_aspect = content[0] / content[1];
+    let pixel_aspect = pw as f32 / ph as f32;
+    (pixel_aspect - content_aspect).abs() <= content_aspect * 0.02
+}
+
+/// Largest device-pixel-floored size inside `bounds` preserving `pixels`'s aspect ratio.
+fn fitted_size(bounds: [f32; 2], pixels: &Pixels, scale: f32) -> [f32; 2] {
+    let (pw, ph) = pixels.size();
+    if pw == 0 || ph == 0 || bounds[0] <= 0.0 || bounds[1] <= 0.0 {
+        return bounds;
+    }
+    let s = scale.max(f32::EPSILON);
+    let (bw, bh) = ((bounds[0] * s).floor() / s, (bounds[1] * s).floor() / s);
+    if bw <= 0.0 || bh <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let (iw, ih) = (pw as f32, ph as f32);
+    let k = (bw / iw).min(bh / ih);
+    [((iw * k) * s).floor() / s, ((ih * k) * s).floor() / s]
 }
 
 fn emit<S>(f: &Option<ZoomFn<S>>, s: &mut S, report: Option<ZoomReport>, tx: &mut Tx) {

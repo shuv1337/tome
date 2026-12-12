@@ -6,7 +6,7 @@ use rune::Tx;
 use strata_components::preview_drawer::HeaderInfo;
 use strata_core::model::{FileEntry, MetadataValue};
 
-use super::{load, preview_target, viewer::Viewer};
+use super::{layout, load, preview_target, viewer::Viewer};
 use crate::{App, filter, shell};
 
 const FOCUS_PREVIEW_DELAY: Duration = Duration::from_millis(75);
@@ -32,9 +32,23 @@ pub(super) fn in_band(app: &App) -> bool {
     }
 }
 
+pub(super) fn ended_band(app: &App, depth: usize) -> bool {
+    if app.filter.pane.shows() {
+        return app.filter.pane.ended_band();
+    }
+    if browsing_columns(app) {
+        app.columns.ended_band(depth)
+    } else if browsing_icons(app) {
+        app.icons.single.ended_band()
+    } else {
+        app.list.single.ended_band()
+    }
+}
+
 pub(super) fn selected_entry(app: &App) -> (Option<usize>, Option<FileEntry>) {
-    if let Some((depth, entry)) = filter::targets::preview_result(app) {
-        return (Some(depth), Some(entry));
+    if let Some(depth) = filter::targets::showing_depth(app) {
+        let entry = filter::targets::focused_or_selected(app).map(|(_, entry)| entry);
+        return (Some(depth), entry);
     }
     if let Some((depth, _, entry)) = app.browser.focused_item() {
         return (Some(depth), Some(entry));
@@ -56,8 +70,8 @@ pub(super) fn toggle_panel(
     tx: &mut Tx,
 ) {
     let active = app.preview.enabled || app.preview.reserves_column_space(app);
-    app.preview.reserve_columns = !active;
     if active {
+        app.preview.reserve_columns = false;
         app.preview.dismissed = true;
         close(app, tx);
     } else {
@@ -70,6 +84,7 @@ pub(super) fn toggle(app: &mut App, entry: Option<FileEntry>, depth: Option<usiz
         close(app, tx);
         return;
     }
+    let had_slot = app.preview.drawer.is_open() || app.preview.reserves_column_space(app);
     app.preview.reserve_columns = true;
     app.preview.dismissed = false;
     app.preview.enabled = true;
@@ -79,6 +94,10 @@ pub(super) fn toggle(app: &mut App, entry: Option<FileEntry>, depth: Option<usiz
     } else {
         app.preview.child_pane = folder && browsing_columns(app);
         clear_target(app, tx);
+        if !had_slot && browsing_columns(app) {
+            app.columns.narrow_to_cap(&app.look, tx);
+            app.columns.reveal_active(&app.look, tx);
+        }
     }
 }
 
@@ -96,8 +115,9 @@ fn refresh_entry_metadata(app: &mut App, entry: FileEntry) {
     app.preview.current = Some(entry.clone());
     if let Some((source, _)) = &mut app.preview.header_source {
         *source = entry;
-        super::refresh_header(app);
+        let _ = super::refresh_header(app);
     }
+    super::refresh_listing(app);
 }
 
 pub(super) fn evict_current(app: &App) {
@@ -120,12 +140,22 @@ pub(super) fn show(app: &mut App, entry: FileEntry, depth: Option<usize>, tx: &m
     if other_file {
         evict_current(app);
         app.preview.drawer.reset_find();
+        match &app.preview.viewer {
+            Viewer::Media(media) if media.is_audio() => {
+                app.preview.outgoing_audio_art = media.state.art().cloned();
+            }
+            Viewer::Empty | Viewer::Loading => {}
+            _ => app.preview.outgoing_audio_art = None,
+        }
         app.preview.viewer.stop();
         app.preview.viewer = Viewer::Empty;
         app.preview.content_focus = super::ContentFocus::None;
     }
     app.preview.reload_on_tab_shown = false;
     cancel_focus_timer(app);
+    if app.preview.handed_off.as_ref() != Some(&entry.location) {
+        app.preview.handed_off = None;
+    }
     app.preview.click_opening = None;
     let was_open = app.preview.drawer.is_open();
     let already_showing = app
@@ -142,7 +172,9 @@ pub(super) fn show(app: &mut App, entry: FileEntry, depth: Option<usize>, tx: &m
     app.preview.enabled = true;
     sync_reservation(app);
     app.preview.drawer.open(&app.look, tx);
+    layout::sync_column_width_cap_cached(app);
     if !was_open && browsing_columns(app) {
+        app.columns.narrow_to_cap(&app.look, tx);
         app.columns.reveal_active(&app.look, tx);
     }
     if !was_open || !already_showing {
@@ -169,6 +201,8 @@ pub(super) fn show_after_focus_change(
         refresh_entry_metadata(app, entry);
         return;
     }
+    app.preview.released_from = None;
+    app.preview.loader.focus_archive_on_ready = false;
     if !app.preview.drawer.is_open() {
         show(app, entry, depth, tx);
         return;
@@ -241,17 +275,23 @@ pub(super) fn clear_target(app: &mut App, tx: &mut Tx) {
     cancel_focus_timer(app);
     evict_current(app);
     app.preview.reload_on_tab_shown = false;
+    app.preview.released_from = None;
     app.preview.loader.focus_archive_on_ready = false;
+    app.preview.loader.reset_held_retry();
     app.preview.loader.cancel();
     app.preview.raw.clear();
     app.preview.drawer.reset_find();
     app.preview.current = None;
     app.preview.current_depth = None;
     app.preview.header_source = None;
+    if app.preview.dates.disarm() {
+        tx.wake_after(Duration::ZERO);
+    }
     app.preview.content_focus = super::ContentFocus::None;
     super::clear_focus_handoff(app);
     app.preview.viewer.stop();
     app.preview.viewer = Viewer::Empty;
+    app.preview.outgoing_audio_art = None;
     app.preview.header = HeaderInfo::default();
     sync_reservation(app);
     if app.preview.reserves_empty_preview(app) {
@@ -274,4 +314,5 @@ pub(super) fn close(app: &mut App, tx: &mut Tx) {
 pub(super) fn sync_reservation(app: &mut App) {
     let reserved = app.preview.reserves_column_space(app);
     app.preview.drawer.reserve(reserved);
+    layout::sync_column_width_cap_cached(app);
 }

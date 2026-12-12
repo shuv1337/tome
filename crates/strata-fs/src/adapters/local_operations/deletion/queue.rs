@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use std::{cell::Cell, ffi::OsString, io, os::fd::OwnedFd, sync::Arc};
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    io,
+    os::fd::OwnedFd,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::{
     super::{
@@ -9,6 +16,7 @@ use super::{
         native_fs::{Recorded, os_error_detail},
         work_queue::{Group, Job, WorkQueue},
     },
+    error::LocalDeleteError,
     pinned::{LocalDeleteStep, ensure_local_delete_target_unchanged, open_local_delete_target},
 };
 
@@ -20,14 +28,35 @@ pub(in crate::adapters::local_operations) struct PinnedEntry {
 }
 
 pub(in crate::adapters::local_operations) struct LocalDeleteGuard {
+    ancestor: Option<Arc<LocalDeleteGuard>>,
     parent: Arc<OwnedFd>,
     name: OsString,
     handle: Arc<OwnedFd>,
+    relative: Arc<Path>,
 }
 
 impl LocalDeleteGuard {
     fn ensure_unchanged(&self) -> Result<(), String> {
-        ensure_local_delete_target_unchanged(self.parent.as_ref(), &self.name, self.handle.as_ref())
+        let mut current = Some(self);
+        while let Some(guard) = current {
+            ensure_local_delete_target_unchanged(
+                guard.parent.as_ref(),
+                &guard.name,
+                guard.handle.as_ref(),
+            )?;
+            current = guard.ancestor.as_deref();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LocalDeleteGuard {
+    fn drop(&mut self) {
+        // Unwind iteratively so deep directory trees cannot overflow the stack on drop.
+        let mut current = self.ancestor.take();
+        while let Some(mut inner) = current.and_then(Arc::into_inner) {
+            current = inner.ancestor.take();
+        }
     }
 }
 
@@ -46,22 +75,22 @@ pub(in crate::adapters::local_operations) enum LocalDeleteJob {
 }
 
 impl Job for LocalDeleteJob {
-    type Error = String;
+    type Error = LocalDeleteError;
 
     fn run(self, queue: &LocalDeleteQueue) {
         process_local_delete_job(queue, self);
     }
 
-    fn cancelled() -> String {
-        "Delete cancelled".to_owned()
+    fn cancelled() -> Self::Error {
+        LocalDeleteError::Cancelled
     }
 
-    fn panicked() -> String {
-        "Delete worker panicked".to_owned()
+    fn panicked() -> Self::Error {
+        "Delete worker panicked".to_owned().into()
     }
 
-    fn not_started(error: io::Error) -> String {
-        format!("Could not start delete worker: {error}")
+    fn not_started(error: io::Error) -> Self::Error {
+        format!("Could not start delete worker: {error}").into()
     }
 }
 
@@ -123,7 +152,7 @@ impl EntryDeletion {
         }
     }
 
-    fn open_target(&self) -> Result<LocalDeleteStep, String> {
+    fn open_target(&self) -> Result<LocalDeleteStep, LocalDeleteError> {
         let in_deleted_folder = self.guard.is_some();
         if let Some(guard) = &self.guard {
             guard.ensure_unchanged()?;
@@ -134,13 +163,24 @@ impl EntryDeletion {
             self.expected,
             in_deleted_folder,
         )
+        .map_err(|error| error.at(self.child_path()))
+    }
+
+    fn child_path(&self) -> Option<PathBuf> {
+        Some(self.guard.as_ref()?.relative.join(&self.name))
     }
 
     fn descend(self, queue: &LocalDeleteQueue, handle: Arc<OwnedFd>, children: Vec<OsString>) {
-        let removal = DirectoryRemoval {
+        let relative = self.child_path().unwrap_or_default();
+        let guard = Arc::new(LocalDeleteGuard {
+            ancestor: self.guard,
             parent: self.parent,
             name: self.name,
             handle,
+            relative: Arc::from(relative),
+        });
+        let removal = DirectoryRemoval {
+            guard: guard.clone(),
             completion: self.completion,
             deadline: self.deadline,
         };
@@ -148,12 +188,7 @@ impl EntryDeletion {
             remove_local_delete_directory(queue, removal);
             return;
         }
-        let guard = Arc::new(LocalDeleteGuard {
-            parent: removal.parent.clone(),
-            name: removal.name.clone(),
-            handle: removal.handle.clone(),
-        });
-        let parent = removal.handle.clone();
+        let parent = guard.handle.clone();
         let deadline = removal.deadline.clone();
         let group = Group::new(children.len(), LocalDeleteJob::RemoveDirectory(removal));
         for child in children {
@@ -170,16 +205,14 @@ impl EntryDeletion {
 }
 
 pub(in crate::adapters::local_operations) struct DirectoryRemoval {
-    parent: Arc<OwnedFd>,
-    name: OsString,
-    handle: Arc<OwnedFd>,
+    guard: Arc<LocalDeleteGuard>,
     completion: Option<Arc<Group<LocalDeleteJob>>>,
     deadline: Deadline,
 }
 
 impl DirectoryRemoval {
     fn ensure_unchanged(&self) -> Result<(), String> {
-        ensure_local_delete_target_unchanged(self.parent.as_ref(), &self.name, self.handle.as_ref())
+        self.guard.ensure_unchanged()
     }
 }
 
@@ -188,7 +221,7 @@ fn remove_local_delete_directory(queue: &LocalDeleteQueue, removal: DirectoryRem
         return;
     }
     if let Err(error) = removal.ensure_unchanged() {
-        queue.fail(error);
+        queue.fail(error.into());
         return;
     }
     let changed = Cell::new(None);
@@ -198,7 +231,7 @@ fn remove_local_delete_directory(queue: &LocalDeleteQueue, removal: DirectoryRem
             .map_err(|error| changed.set(Some(error)))
             .is_ok()
     };
-    let folder = Entry::new(removal.parent.as_ref(), &removal.name);
+    let folder = Entry::new(removal.guard.parent.as_ref(), &removal.guard.name);
     let deadline = &removal.deadline;
     match leftovers::remove_folder(fs(), folder, deadline, &|| queue.is_stopped(), &unchanged) {
         Ok(()) => {
@@ -206,28 +239,26 @@ fn remove_local_delete_directory(queue: &LocalDeleteQueue, removal: DirectoryRem
             queue.complete(removal.completion);
         }
         Err(Refused::Stopped(_)) => {}
-        Err(Refused::Changed(_)) => queue.fail(changed.take().unwrap_or_default()),
-        Err(refused) => refuse_directory(queue, folder, &removal.name, refused),
+        Err(Refused::Changed(_)) => queue.fail(changed.take().unwrap_or_default().into()),
+        Err(refused) => refuse_directory(queue, folder, &removal, refused),
     }
 }
 
 fn refuse_directory(
     queue: &LocalDeleteQueue,
     folder: Entry<'_>,
-    name: &OsString,
+    removal: &DirectoryRemoval,
     refused: Refused,
 ) {
     let open = matches!(refused, Refused::StillOpen(_));
     let still_open = open.then(|| leftovers::still_open(fs(), folder)).flatten();
-    let error = rust_i18n::t!(
-        "Could not delete “%{name}”: %{error}",
-        name = name.to_string_lossy(),
-        error = still_open.map_or_else(
-            || os_error_detail(refused.errno()),
-            crate::services::error_detail
-        )
-    )
-    .into_owned();
+    let reason = still_open.map_or_else(
+        || os_error_detail(refused.errno()),
+        crate::services::error_detail,
+    );
+    let relative = (!removal.guard.relative.as_os_str().is_empty())
+        .then(|| removal.guard.relative.to_path_buf());
+    let error = LocalDeleteError::refused(&removal.guard.name, reason).at(relative);
     // A folder kept only by open files leaves its parent in place but nothing else, so
     // what the delete removes does not depend on which worker reached it first.
     if open {

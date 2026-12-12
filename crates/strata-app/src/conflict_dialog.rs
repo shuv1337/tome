@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::{ffi::OsStr, path::Path, rc::Rc};
+use std::{collections::VecDeque, ffi::OsStr, path::Path, rc::Rc};
 
-use rune::El;
-use rune_kit::Checkbox;
-use strata_components::dialog::{Focus, MESSAGE_WIDTH, StrataDialog, Tone};
+use rune::{El, Tx};
+use strata_components::{
+    controls::form_check::FormCheck,
+    dialog::{Focus, MESSAGE_WIDTH, StrataDialog, Tone},
+};
 use strata_core::{i18n::tr, model::Location};
 use strata_fs::{adapters::TransferTargetCollision, services::TransferConflict};
 use strata_kit::icons::IconName;
@@ -13,7 +15,8 @@ use crate::{
     App,
     commands::Holds,
     shell,
-    slots::{Frame, Later, Part, Place, Scope, Setup},
+    slots::{Frame, Later, Part, Place, Scope, Setup, TabKey},
+    transfer,
 };
 
 #[cfg(test)]
@@ -25,6 +28,7 @@ pub(crate) enum ConflictChoice {
     Merge,
     Skip,
     KeepBoth,
+    Discard,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -39,6 +43,7 @@ pub(crate) struct ConflictActions {
     pub(crate) replace: bool,
     pub(crate) keep_both: bool,
     pub(crate) merge: bool,
+    pub(crate) discard: bool,
     pub(crate) focus: ConflictFocus,
 }
 
@@ -110,7 +115,15 @@ fn compact_native_path(path: &Path) -> String {
 
 type OnChoice = Rc<dyn Fn(&mut App, ConflictChoice, bool)>;
 
+struct Queued {
+    origin_tab: Option<TabKey>,
+    icon: IconName,
+    prompt: ConflictPrompt,
+    on_choice: OnChoice,
+}
+
 struct Shown {
+    origin_tab: Option<TabKey>,
     icon: IconName,
     prompt: ConflictPrompt,
     apply_to_all: bool,
@@ -121,19 +134,25 @@ struct Shown {
 pub(crate) struct ConflictDialog {
     later: Later<App>,
     shown: Option<Shown>,
+    queued: VecDeque<Queued>,
     open: bool,
+    in_callback: bool,
+    pending_callback: bool,
     opened: u64,
 }
 
 impl Part for ConflictDialog {
     const PLACE: Place<App> = Place::Dialogs(build);
-    const SCOPE: Scope = Scope::Tab;
+    const SCOPE: Scope = Scope::Window;
 
     fn new(setup: &Setup<'_>) -> Self {
         Self {
             later: setup.later.clone(),
             shown: None,
+            queued: VecDeque::new(),
             open: false,
+            in_callback: false,
+            pending_callback: false,
             opened: 0,
         }
     }
@@ -145,13 +164,63 @@ impl Part for ConflictDialog {
     }
 }
 
+fn should_queue(dialog: &ConflictDialog) -> bool {
+    dialog.open || (!dialog.in_callback && (dialog.pending_callback || !dialog.queued.is_empty()))
+}
+
+fn open_prompt(dialog: &mut ConflictDialog, item: Queued) {
+    dialog.opened += 1;
+    let generation = dialog.opened;
+    dialog.shown = Some(Shown {
+        origin_tab: item.origin_tab,
+        icon: item.icon,
+        prompt: item.prompt,
+        apply_to_all: false,
+        generation,
+        on_choice: Some(item.on_choice),
+    });
+    dialog.open = true;
+}
+
+fn open_next(app: &mut App) -> bool {
+    let dialog = &mut app.conflict_dialog;
+    if dialog.open || dialog.pending_callback {
+        return false;
+    }
+    let Some(next) = dialog.queued.pop_front() else {
+        return false;
+    };
+    open_prompt(dialog, next);
+    true
+}
+
 /// Opens a conflict prompt; cancelling abandons the operation without calling `on_choice`.
 pub(crate) fn prompt(
     app: &mut App,
     prompt: ConflictPrompt,
     on_choice: impl Fn(&mut App, ConflictChoice, bool) + 'static,
 ) {
-    prompt_with_icon(app, IconName::Copy, prompt, on_choice);
+    prompt_for_tab(app, shell::tabs::shown_tab(app), prompt, on_choice);
+}
+
+/// Opens a conflict prompt owned by `origin_tab`, so it survives closing unrelated tabs
+/// and is dismissed if `origin_tab` itself closes.
+pub(crate) fn prompt_for_tab(
+    app: &mut App,
+    origin_tab: TabKey,
+    prompt: ConflictPrompt,
+    on_choice: impl Fn(&mut App, ConflictChoice, bool) + 'static,
+) {
+    enqueue_prompt(
+        app,
+        origin_tab,
+        Queued {
+            origin_tab: Some(origin_tab),
+            icon: IconName::Copy,
+            prompt,
+            on_choice: Rc::new(on_choice),
+        },
+    );
 }
 
 pub(crate) fn prompt_with_icon(
@@ -160,27 +229,80 @@ pub(crate) fn prompt_with_icon(
     prompt: ConflictPrompt,
     on_choice: impl Fn(&mut App, ConflictChoice, bool) + 'static,
 ) {
+    let origin_tab = shell::tabs::shown_tab(app);
+    enqueue_prompt(
+        app,
+        origin_tab,
+        Queued {
+            origin_tab: Some(origin_tab),
+            icon,
+            prompt,
+            on_choice: Rc::new(on_choice),
+        },
+    );
+}
+
+fn enqueue_prompt(app: &mut App, origin_tab: TabKey, item: Queued) {
+    if shell::tabs::tab_browser(app, origin_tab).is_none() {
+        return;
+    }
     let dialog = &mut app.conflict_dialog;
-    dialog.opened += 1;
-    let generation = dialog.opened;
-    dialog.shown = Some(Shown {
-        icon,
-        prompt,
-        apply_to_all: false,
-        generation,
-        on_choice: Some(Rc::new(on_choice)),
-    });
-    dialog.open = true;
+    if should_queue(dialog) {
+        dialog.queued.push_back(item);
+        if !dialog.open && !dialog.pending_callback {
+            let later = dialog.later.clone();
+            later.then(|app, _| open_next(app));
+        }
+        return;
+    }
+    open_prompt(dialog, item);
+}
+
+/// Drops queued or open conflict prompts belonging to a closing tab.
+pub(crate) fn on_tab_closed(app: &mut App, tab: TabKey) {
+    app.conflict_dialog
+        .queued
+        .retain(|item| item.origin_tab != Some(tab));
+    if app.conflict_dialog.open
+        && app
+            .conflict_dialog
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.origin_tab == Some(tab))
+    {
+        dismiss(app);
+    }
+}
+
+pub(crate) fn is_open(app: &App) -> bool {
+    app.conflict_dialog.open
 }
 
 #[cfg(test)]
-pub(crate) fn is_open(app: &App) -> bool {
-    app.conflict_dialog.open
+pub(crate) fn shown_name_of_open(app: &App) -> Option<&str> {
+    app.conflict_dialog
+        .open
+        .then(|| {
+            app.conflict_dialog
+                .shown
+                .as_ref()
+                .map(|s| s.prompt.name.as_str())
+        })
+        .flatten()
 }
 
 fn toggle_apply_all(app: &mut App) {
     if let Some(shown) = app.conflict_dialog.shown.as_mut() {
         shown.apply_to_all = !shown.apply_to_all;
+    }
+}
+
+fn advance_or_refocus(app: &mut App) {
+    if app.conflict_dialog.open || open_next(app) {
+        return;
+    }
+    if !shell::modal_open(app) {
+        app.browser.focus_active();
     }
 }
 
@@ -194,9 +316,16 @@ fn dismiss(app: &mut App) {
     }
     let later = app.conflict_dialog.later.clone();
     later.then(|app, _| {
-        app.browser.focus_active();
+        advance_or_refocus(app);
         true
     });
+}
+
+struct ChoiceCallback {
+    origin_tab: Option<TabKey>,
+    on_choice: OnChoice,
+    choice: ConflictChoice,
+    apply_to_all: bool,
 }
 
 fn choose(app: &mut App, choice: ConflictChoice) {
@@ -210,15 +339,38 @@ fn choose(app: &mut App, choice: ConflictChoice) {
     let Some(on_choice) = shown.on_choice.take() else {
         return;
     };
-    let apply_to_all = shown.apply_to_all;
+    let callback = ChoiceCallback {
+        origin_tab: shown.origin_tab,
+        on_choice,
+        choice,
+        apply_to_all: shown.apply_to_all,
+    };
+    app.conflict_dialog.pending_callback = true;
     let later = app.conflict_dialog.later.clone();
     later.then(move |app, _| {
-        on_choice(app, choice, apply_to_all);
-        if !app.conflict_dialog.open {
-            app.browser.focus_active();
-        }
+        run_choice_callback(app, callback);
         true
     });
+}
+
+fn run_choice_callback(app: &mut App, callback: ChoiceCallback) {
+    let alive = callback
+        .origin_tab
+        .is_none_or(|tab| shell::tabs::tab_browser(app, tab).is_some());
+    if alive {
+        app.conflict_dialog.in_callback = true;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (callback.on_choice)(app, callback.choice, callback.apply_to_all);
+        }));
+        app.conflict_dialog.in_callback = false;
+        app.conflict_dialog.pending_callback = false;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    } else {
+        app.conflict_dialog.pending_callback = false;
+    }
+    advance_or_refocus(app);
 }
 
 /// A prompt without Replace starts on Keep Both, or on Cancel when it offers neither.
@@ -237,6 +389,11 @@ fn add_actions(mut dialog: StrataDialog<App>, prompt: &ConflictPrompt) -> Strata
     dialog = dialog.action("cancel", tr("Cancel"), dismiss);
     if prompt.skip_visible {
         dialog = dialog.action("skip", tr("Skip"), |app| choose(app, ConflictChoice::Skip));
+    }
+    if prompt.actions.discard {
+        dialog = dialog.action("discard", tr("Discard"), |app| {
+            choose(app, ConflictChoice::Discard)
+        });
     }
     if prompt.actions.keep_both {
         dialog = dialog.action("keep-both", tr("Keep Both"), |app| {
@@ -259,19 +416,18 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     let shown = state.shown.as_ref()?;
     let prompt = &shown.prompt;
     let key = format!("conflict-{}", shown.generation);
+    let stacked = transfer::dialog_open(app);
     let mut dialog = StrataDialog::new(key.clone(), tr("File already exists"), dismiss)
         .open(state.open)
+        .stacked(stacked)
         .subtitle(prompt.name.clone())
         .icon(shown.icon)
-        .tone(Tone::Danger);
-    for paragraph in prompt.explanation.split("\n\n") {
-        dialog = dialog.message(paragraph);
-    }
+        .tone(Tone::Danger)
+        .message(prompt.explanation.clone());
     if prompt.apply_to_all_visible {
-        let checkbox = Checkbox::new(shown.apply_to_all)
-            .label(tr("Apply to All"))
-            .on_toggle(toggle_apply_all)
-            .build(&app.look.kit)
+        let checkbox = FormCheck::new(shown.apply_to_all, tr("Apply to All"))
+            .on_toggle_tx(|app: &mut App, _: &mut Tx| toggle_apply_all(app))
+            .build(&app.look)
             .key(format!("{key}-apply-all"));
         dialog = dialog.child(checkbox);
     }

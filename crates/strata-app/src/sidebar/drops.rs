@@ -7,22 +7,34 @@ use strata_components::{
     contract::dnd::{DropAction, DropOffer, Dropped},
     sidebar::{Gap, ItemId, Landing, PinVerdict},
 };
-use strata_core::{i18n::tr, model::Location};
-use strata_fs::{
-    adapters::{bookmarks, directory_validation::folder_names},
-    services::io_error_message,
-};
+use strata_core::model::Location;
+use strata_fs::adapters::{bookmarks, directory_validation::folder_names};
 
 use super::{KEY, places::Environment, reorder};
-use crate::{
-    App, dnd,
-    error_dialog::{self, Error},
-    shell,
-};
+use crate::{App, dnd, shell};
 
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) type ForeignPinCache = Option<(u64, Option<Vec<(Location, String)>>)>;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum ForeignPinCache {
+    #[default]
+    Idle,
+    Probing(u64),
+    Ready(u64, Option<Vec<(Location, String)>>),
+}
+
+impl ForeignPinCache {
+    fn started_for(&self, serial: u64) -> bool {
+        matches!(self, Self::Probing(s) | Self::Ready(s, _) if *s == serial)
+    }
+
+    fn ready_for(&self, serial: u64) -> Option<Option<Vec<(Location, String)>>> {
+        match self {
+            Self::Ready(s, cached) if *s == serial => Some(cached.clone()),
+            _ => None,
+        }
+    }
+}
 
 pub(super) fn drop_action(
     app: &App,
@@ -56,29 +68,34 @@ pub(super) fn drop_into(app: &mut App, item: &ItemId, dropped: Dropped, tx: &mut
     dnd::commit_file_drop(app, destination, &dropped, tx);
 }
 
-pub(super) fn pin_hover(app: &mut App, serial: u64, uris: Option<Vec<String>>, local: bool) {
-    if local {
-        return;
-    }
-    if app
-        .sidebar
-        .state
-        .pin_check
-        .foreign
-        .as_ref()
-        .is_some_and(|(s, _)| *s == serial)
-    {
+pub(super) struct PinHover {
+    pub(super) serial: u64,
+    pub(super) uris: Option<Vec<String>>,
+    pub(super) local: bool,
+}
+
+pub(super) fn pin_hover(app: &mut App, hover: PinHover, tx: &mut Tx) {
+    let PinHover {
+        serial,
+        uris,
+        local,
+    } = hover;
+    if local || app.sidebar.foreign_pins.started_for(serial) {
         return;
     }
     let Some(uris) = uris else {
+        app.sidebar.foreign_pins = ForeignPinCache::Idle;
         app.sidebar.state.pin_check.foreign = Some((serial, PinVerdict::Checking));
         return;
     };
-    let Some(locations) = valid_pin_locations(&uris) else {
-        app.sidebar.foreign_pins = Some((serial, None));
+    let local_only = app.browser.is_chooser_mode();
+    let Some(locations) = valid_pin_locations(&uris, local_only) else {
+        app.sidebar.foreign_pins = ForeignPinCache::Ready(serial, None);
         app.sidebar.state.pin_check.foreign = Some((serial, PinVerdict::Refused));
+        dnd::repick(app, tx);
         return;
     };
+    app.sidebar.foreign_pins = ForeignPinCache::Probing(serial);
     app.sidebar.state.pin_check.foreign = Some((serial, PinVerdict::Checking));
     let later = app.sidebar.later.clone();
     glib::MainContext::default().spawn_local(async move {
@@ -87,12 +104,15 @@ pub(super) fn pin_hover(app: &mut App, serial: u64, uris: Option<Vec<String>>, l
             .ok()
             .flatten();
         later.then(move |app, tx| {
+            if app.sidebar.foreign_pins != ForeignPinCache::Probing(serial) {
+                return false;
+            }
             let verdict = if checked.is_some() {
                 PinVerdict::Folders
             } else {
                 PinVerdict::Refused
             };
-            app.sidebar.foreign_pins = Some((serial, checked));
+            app.sidebar.foreign_pins = ForeignPinCache::Ready(serial, checked);
             app.sidebar.state.pin_check.foreign = Some((serial, verdict));
             dnd::repick(app, tx);
             true
@@ -115,17 +135,22 @@ pub(super) fn pin_drop(app: &mut App, gap: Gap, dropped: Dropped, _tx: &mut Tx) 
 }
 
 fn known_pin_folders(app: &App, dropped: &Dropped) -> Option<Option<Vec<(Location, String)>>> {
+    let local_only = app.browser.is_chooser_mode();
     if dropped.offer.local {
-        return Some(dnd::local_pin_folders(app).map(<[(Location, String)]>::to_vec));
+        let folders = dnd::local_pin_folders(app)
+            .filter(|folders| pinnable_folders(folders, local_only))
+            .map(<[(Location, String)]>::to_vec);
+        return Some(folders);
     }
-    let (serial, cached) = app.sidebar.foreign_pins.clone()?;
-    (serial == dropped.offer.serial).then_some(cached)
+    let cached = app.sidebar.foreign_pins.ready_for(dropped.offer.serial)?;
+    let cached = cached.filter(|folders| pinnable_folders(folders, local_only));
+    Some(cached)
 }
 
 /// Checks a foreign drop's folders, then pins them between `around`'s two pins.
 fn validate_and_pin(app: &App, dropped: &Dropped, around: (Option<Location>, Option<Location>)) {
     let uris = dropped.data.uris();
-    let Some(locations) = valid_pin_locations(&uris) else {
+    let Some(locations) = valid_pin_locations(&uris, app.browser.is_chooser_mode()) else {
         return;
     };
     let later = app.sidebar.later.clone();
@@ -143,10 +168,20 @@ fn validate_and_pin(app: &App, dropped: &Dropped, around: (Option<Location>, Opt
     });
 }
 
-fn valid_pin_locations(uris: &[String]) -> Option<Vec<Location>> {
+fn pinnable_folders(folders: &[(Location, String)], local_only: bool) -> bool {
+    !folders.is_empty()
+        && folders
+            .iter()
+            .all(|(location, _)| dnd::can_pin_location(location, local_only))
+}
+
+fn valid_pin_locations(uris: &[String], local_only: bool) -> Option<Vec<Location>> {
     let locations = dnd::locations_from_uris(uris)?;
-    (locations.len() == uris.len() && locations.iter().all(dnd::can_pin_location))
-        .then_some(locations)
+    (locations.len() == uris.len()
+        && locations
+            .iter()
+            .all(|location| dnd::can_pin_location(location, local_only)))
+    .then_some(locations)
 }
 
 fn shown_pin_locations(app: &App) -> Vec<Location> {
@@ -184,26 +219,14 @@ fn save_pinned_folders(
     folders: Vec<(Location, String)>,
     (after, before): (Option<Location>, Option<Location>),
 ) {
-    let later = app.sidebar.later.clone();
     let edit = move |contents: &[u8]| {
-        let env = Environment::current();
+        let env = Environment::directories();
         let mut places = bookmarks::parse_pinned_places(contents);
         let at = reorder::pin_gap_index(&places, (after.as_ref(), before.as_ref()))?;
         pin_locations_at(&mut places, &folders, at, &env)
             .then(|| bookmarks::serialize_pinned_places(&places).into_bytes())
     };
-    glib::MainContext::default().spawn_local(async move {
-        if let Err(error) = bookmarks::update(edit).await {
-            let message = io_error_message(&error);
-            later.then(move |app, _| {
-                error_dialog::show(
-                    app,
-                    Error::new(tr("Unable to update pinned folders"), message),
-                );
-                true
-            });
-        }
-    });
+    super::update_bookmarks_or_report(app.sidebar.later.clone(), edit);
 }
 
 pub(super) fn row_drag_start(app: &mut App, item: &ItemId) {
@@ -238,3 +261,6 @@ pub(crate) fn spring_open(app: &mut App, item: &ItemId, tx: &mut Tx) {
     shell::settle(app, tx);
     tx.focus(row.item.key(KEY), false);
 }
+
+#[cfg(test)]
+mod tests;

@@ -129,6 +129,7 @@ pub enum JobsIntent {
 #[derive(Clone, Debug, Default)]
 pub struct JobsState {
     open: bool,
+    opened_from_trigger: bool,
     expanded: BTreeSet<JobId>,
     now: f64,
     /// When the next elapsed second starts for an active row, while the list is open.
@@ -149,12 +150,21 @@ impl JobsState {
 
     pub fn open(&mut self, tx: &mut Tx) {
         self.open = true;
+        self.opened_from_trigger = false;
+        self.stale = true;
+        tx.wake_after(Duration::ZERO);
+    }
+
+    fn open_from_trigger(&mut self, tx: &mut Tx) {
+        self.open = true;
+        self.opened_from_trigger = true;
         self.stale = true;
         tx.wake_after(Duration::ZERO);
     }
 
     pub fn close(&mut self) {
         self.open = false;
+        self.opened_from_trigger = false;
         self.due = None;
     }
 
@@ -273,12 +283,13 @@ impl<S: 'static> Jobs<S> {
             .hover(k.alpha(accent, BUTTON_HOVER_ALPHA))
             .press(k.alpha(accent, BUTTON_CHECKED_ALPHA))
             .focus_ring(BUTTON_RING, -BUTTON_RING, accent)
+            .press_on_return()
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 let st = get_mut(s);
                 if st.open {
                     st.close();
                 } else {
-                    st.open(tx);
+                    st.open_from_trigger(tx);
                 }
             })
             .child(
@@ -393,32 +404,40 @@ impl<S: 'static> Jobs<S> {
                     .py(space.lg),
             );
         }
-        col()
-            .key(format!("{key}-list"))
-            .role("dialog")
-            .label(words.title.clone())
-            .w(LIST_WIDTH)
-            .max_w(LIST_WIDTH)
-            .max_h(LIST_MAX_HEIGHT)
-            .min_h(0.0)
-            .focus_return(match (&self.fallback, rows.is_empty()) {
-                (Some(f), true) => f.clone(),
-                _ => key.clone(),
-            })
-            // Escape and a press outside hide it, as Minimize does; no job is cancelled.
-            .modal(true, move |s: &mut S| get_mut(s).close())
-            .modal_wheel_outside(true)
-            .child(header)
-            .child(
-                col()
-                    .w_full()
-                    .shrink()
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(list),
-            )
+        crate::key_preview::attach_modal_key_preview(
+            col()
+                .key(format!("{key}-list"))
+                .role("dialog")
+                .label(words.title.clone())
+                .directional_focus()
+                .w(LIST_WIDTH)
+                .max_w(LIST_WIDTH)
+                .max_h(LIST_MAX_HEIGHT)
+                .min_h(0.0)
+                .focus_return(
+                    match (
+                        &self.fallback,
+                        rows.is_empty() || !state.opened_from_trigger,
+                    ) {
+                        (Some(f), true) => f.clone(),
+                        _ => key.clone(),
+                    },
+                )
+                // Escape and a press outside hide it, as Minimize does; no job is cancelled.
+                .modal(true, move |s: &mut S| get_mut(s).close())
+                .modal_wheel_outside(true)
+                .child(header)
+                .child(
+                    col()
+                        .w_full()
+                        .shrink()
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(list),
+                ),
+        )
     }
 
     fn row(&self, r: &JobRow, index: usize, state: &JobsState, look: &Look) -> El {
@@ -438,6 +457,7 @@ impl<S: 'static> Jobs<S> {
             .items_center()
             .child(
                 rune::text(r.name.clone())
+                    .key(format!("{key}-name"))
                     .font(TextStyle {
                         weight: 700.0,
                         ..k.ty.ui
@@ -514,8 +534,11 @@ impl<S: 'static> Jobs<S> {
         let meta = text::meta(r, words);
         let mut content = col().grow(1.0).min_w(0.0).gap(space.sm).child(head).child(
             rune::text(meta.clone())
+                .key(format!("{key}-meta"))
                 .font(small)
                 .color(c.text_muted)
+                .w_full()
+                .min_w(0.0)
                 .truncate()
                 .a11y_hidden(),
         );
@@ -538,6 +561,7 @@ impl<S: 'static> Jobs<S> {
             .items_start()
             .px(space.xl)
             .py(space.lg)
+            .clip_soft(0.0)
             .child(bezel(look, r.icon))
             .child(content);
         if index > 0 {
@@ -574,7 +598,7 @@ fn details(r: &JobRow, key: &str, words: &JobsWords, look: &Look) -> El {
         .key(format!("{key}-output"))
         .font(k.ty.mono)
         .color(c.text_base)
-        .wrap()
+        .wrap_anywhere()
         .w_full()
         .selectable(true)
         .selection_color(k.selection());
@@ -595,7 +619,7 @@ fn details(r: &JobRow, key: &str, words: &JobsWords, look: &Look) -> El {
                 .key(format!("{key}-created"))
                 .font(k.ty.small)
                 .color(c.text_muted)
-                .wrap()
+                .wrap_anywhere()
                 .w_full(),
         );
     }

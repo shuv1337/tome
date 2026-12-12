@@ -1,5 +1,6 @@
 [graph]
 all-features = true
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [advisories]
 ignore = [
@@ -20,6 +21,7 @@ ignore = [
   { id = "RUSTSEC-2026-0371", reason = "zbus 5 is required transitively by rune / accesskit_unix" },
   { id = "RUSTSEC-2026-0372", reason = "zbus 5 is required transitively by rune / accesskit_unix" },
   { id = "RUSTSEC-2025-0141", reason = "bincode 1 is syntect's syntax dump format on the Rune side; unmaintained, no known vulnerability, and its authors call 1.3.3 complete" },
+  { id = "RUSTSEC-2024-0320", reason = "yaml-rust is syntect's yaml-load dependency; unmaintained, no known vulnerability, and only parses Strata's trusted compile-time bundled .sublime-syntax assets, never untrusted user input" },
 ]
 
 [licenses]
@@ -53,19 +55,10 @@ allow = ["BSD-2-Clause"]
 name = "mutate_once"
 allow = ["BSD-2-Clause"]
 
-# Rune's clipboard dependency (arboard) names these for Windows only; no Linux build links them.
+# Bundled zstd legacy-format decoders; their notice is in THIRD_PARTY_LICENSES.md.
 [[licenses.exceptions]]
-name = "clipboard-win"
-allow = ["BSL-1.0"]
-
-[[licenses.exceptions]]
-name = "error-code"
-allow = ["BSL-1.0"]
-
-# Rune names this for wasm32 only (spell/web.rs); no Linux build compiles or links it.
-[[licenses.exceptions]]
-name = "spellbook"
-allow = ["MPL-2.0"]
+name = "zstd-sys"
+allow = ["BSD-2-Clause"]
 
 [bans]
 multiple-versions = "warn"
@@ -73,7 +66,8 @@ wildcards = "deny"
 highlight = "simplest-path"
 
 # The crate layering. Each entry names the only crates that may depend directly on one:
-# GTK, GDK, SourceView and GStreamer are retired and banned workspace-wide; a shared crate
+# GTK, GDK, SourceView and GStreamer are retired and banned workspace-wide; gdk-pixbuf is
+# restricted to strata-preview (sandboxed preview/thumbnail helpers only); a shared crate
 # is used only by the layers above it (core, then preview, then fs, then desktop); the Rune
 # crates (platform, kit, components, gallery) use Rune and never the shared crates;
 # strata-app is the one crate that joins both sides, and only the root `strata` binary uses
@@ -86,18 +80,20 @@ deny = [
   { crate = "sourceview5" },
   { crate = "gstreamer" },
   { crate = "gstreamer-app" },
+  { crate = "gdk-pixbuf", wrappers = ["strata-preview"] },
   { crate = "strata-core", wrappers = ["strata-app", "strata-desktop", "strata-fs", "strata-preview"] },
   { crate = "strata-preview", wrappers = ["strata-app", "strata-desktop", "strata-fs"] },
   { crate = "strata-fs", wrappers = ["strata-app", "strata-desktop"] },
   { crate = "strata-desktop", wrappers = ["strata-app"] },
   { crate = "strata-qa", wrappers = ["strata", "strata-app"] },
-  { crate = "rune", wrappers = ["rune-kit", "strata-app", "strata-components", "strata-gallery", "strata-kit", "strata-platform"] },
+  { crate = "rune", wrappers = ["rune-headless", "rune-kit", "strata-app", "strata-components", "strata-gallery", "strata-kit", "strata-platform"] },
   { crate = "rune-fx", wrappers = ["strata-app"] },
   { crate = "rune-kit", wrappers = ["strata-app", "strata-components", "strata-gallery", "strata-kit"] },
   { crate = "strata-platform", wrappers = ["strata-app", "strata-gallery"] },
   { crate = "strata-kit", wrappers = ["strata-app", "strata-components", "strata-gallery"] },
   { crate = "strata-components", wrappers = ["strata-app", "strata-gallery"] },
   { crate = "strata-app", wrappers = ["strata"] },
+  { crate = "strata-test-support", wrappers = ["strata-app", "strata-core", "strata-desktop", "strata-fs", "strata-preview"] },
   { crate = "strata-test-peer", wrappers = ["strata", "strata-gallery", "strata-platform"] },
 ]
 
@@ -105,5 +101,5 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Rune is pinned by git rev until it is on crates.io (docs/rune/plan.md §8).
+# Rune is pinned by git rev until it is on crates.io.
 allow-git = ["https://github.com/anomalyco/rune"]

@@ -8,11 +8,9 @@ use strata_components::{
     contract::{EntryId, EntrySource},
     thumbnails::{Step, ThumbnailStore, icon_slot},
 };
-use strata_kit::look::Look;
+use strata_kit::{look::Look, slots::collection::row_icon_box};
 
 use crate::{App, columns::thumbs::Synced, shell, slots::Later, thumbnails::Viewer};
-
-const ROW_THUMBNAIL: f32 = 18.0;
 
 pub(super) struct Thumbs {
     viewer: Viewer,
@@ -44,8 +42,15 @@ impl Thumbs {
         }
     }
 
-    fn step(&self, look: &Look) -> Step {
-        Step::for_tile(look, ROW_THUMBNAIL, self.scale.get())
+    /// GTK's 1.384615 rem list file icon: 18 points at 13 point text.
+    pub(super) fn icon_points(look: &Look) -> f32 {
+        strata_kit::slots::list::icon_size(look)
+            .max(row_icon_box(look, look.row.list))
+            .min(look.row.list)
+    }
+
+    pub(super) fn step(&self, look: &Look) -> Step {
+        Step::for_tile(look, Self::icon_points(look), self.scale.get())
     }
 
     /// Whether List is currently deferring thumbnail handles mid-thumb-drag.
@@ -54,7 +59,7 @@ impl Thumbs {
     }
 
     pub(super) fn icon(&self, look: &Look) -> Slot<App> {
-        icon_slot(shell::thumbnails, self.step(look), ROW_THUMBNAIL)
+        icon_slot(shell::thumbnails, self.step(look), Self::icon_points(look))
             .dragging(|app: &App| {
                 !app.filter.pane.shows()
                     && app.list.thumbs.is_deferring(app.list.table.is_dragging())
@@ -65,10 +70,13 @@ impl Thumbs {
             )
             .into()
     }
+    pub(super) fn cancel(&mut self, tickets: &[strata_components::thumbnails::Ticket]) {
+        self.viewer.cancel(tickets);
+    }
 }
 
 /// Where entry `id` of the folder shown is in the browser.
-fn locate(app: &App, id: EntryId) -> Option<(usize, usize)> {
+pub(crate) fn locate(app: &App, id: EntryId) -> Option<(usize, usize)> {
     let pane = &app.list.single.pane;
     let depth = pane.depth()?;
     Some((depth, pane.position(depth, id)?))
@@ -125,3 +133,6 @@ pub(super) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     pruned
 }
+
+#[cfg(test)]
+mod tests;

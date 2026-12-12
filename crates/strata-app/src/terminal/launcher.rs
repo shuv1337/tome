@@ -15,6 +15,9 @@ use strata_fs::services::{UNEXPECTED_SYSTEM_ERROR, io_error_detail};
 use crate::{App, slots::Later};
 
 pub(super) const PREFERRED_LAUNCHER: &str = "xdg-terminal-exec";
+const X_TERMINAL_EMULATOR: &str = "x-terminal-emulator";
+pub(crate) const OMARCHY_PRESENTATION_LAUNCHER: &str =
+    "omarchy-launch-floating-terminal-with-presentation";
 
 const GHOSTTY: &str = "ghostty";
 
@@ -46,6 +49,12 @@ const KNOWN_TERMINALS: &[KnownTerminal] = &[
         leading: &[],
         directory: DirectoryStyle::Joined("--dir="),
         exec: ExecStyle::Separator,
+    },
+    KnownTerminal {
+        program: X_TERMINAL_EMULATOR,
+        leading: &[],
+        directory: DirectoryStyle::Inherited,
+        exec: ExecStyle::Flag("-e"),
     },
     KnownTerminal {
         program: "konsole",
@@ -113,6 +122,12 @@ const KNOWN_TERMINALS: &[KnownTerminal] = &[
         directory: DirectoryStyle::Inherited,
         exec: ExecStyle::Flag("-e"),
     },
+    KnownTerminal {
+        program: "st",
+        leading: &[],
+        directory: DirectoryStyle::Inherited,
+        exec: ExecStyle::Flag("-e"),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,34 +136,46 @@ pub(crate) struct Emulator {
     leading: Vec<OsString>,
     directory: DirectoryStyle,
     exec: ExecStyle,
+    search_path: Option<OsString>,
 }
 
 impl Emulator {
-    pub(crate) fn resolve() -> Option<Self> {
+    pub(crate) fn resolve(preferred: Option<&OsStr>) -> Option<Self> {
         Self::resolve_with(
             std::env::var_os("PATH").as_deref(),
             std::env::var_os("TERMINAL").as_deref(),
+            preferred,
         )
     }
 
+    /// Resolution order: the preferred command line, `$TERMINAL`, the first
+    /// known terminal on `PATH`. A preference always resolves, even to a
+    /// program that is missing, so its launch error names what the user chose
+    /// instead of silently opening another terminal.
     pub(crate) fn resolve_with(
         path_var: Option<&OsStr>,
         terminal_var: Option<&OsStr>,
+        preferred: Option<&OsStr>,
     ) -> Option<Self> {
+        if let Some(chosen) = preferred.and_then(|text| chosen_terminal(path_var, text)) {
+            return Some(chosen);
+        }
         if let Some(explicit) = explicit_terminal(path_var, terminal_var) {
             return Some(explicit);
         }
         KNOWN_TERMINALS.iter().find_map(|known| {
-            find_on_path(path_var, known.program).map(|program| Self::known(program, known))
+            find_on_path(path_var, known.program)
+                .map(|program| Self::known(program, known, path_var))
         })
     }
 
-    fn known(program: OsString, known: &KnownTerminal) -> Self {
+    fn known(program: OsString, known: &KnownTerminal, path_var: Option<&OsStr>) -> Self {
         Self {
             program,
             leading: known.leading.iter().map(OsString::from).collect(),
             directory: known.directory,
             exec: known.exec,
+            search_path: path_var.map(OsStr::to_owned),
         }
     }
 
@@ -168,9 +195,16 @@ impl Emulator {
         command
     }
 
+    /// Ghostty itself when xdg-terminal-exec would start it from its stock
+    /// entry, which a running single-instance Ghostty takes over without the
+    /// folder.
+    pub(crate) fn for_directories(self) -> Self {
+        self.launcher_ghostty().unwrap_or(self)
+    }
+
     pub(crate) fn directory_command(&self, path: &Path) -> Command {
-        let action =
-            (self.is_ghostty() && ghostty_has_new_window(&self.program)).then_some("+new-window");
+        let action = (self.is_named(GHOSTTY) && ghostty_has_new_window(&self.program))
+            .then_some("+new-window");
         let mut command = self.base(action);
         command.current_dir(path);
         match self.directory {
@@ -202,8 +236,40 @@ impl Emulator {
         command
     }
 
-    fn is_ghostty(&self) -> bool {
-        Path::new(&self.program).file_name() == Some(OsStr::new(GHOSTTY))
+    fn is_named(&self, name: &str) -> bool {
+        Path::new(&self.program).file_name() == Some(OsStr::new(name))
+    }
+
+    fn launcher_ghostty(&self) -> Option<Self> {
+        let plain_launcher = self.is_named(PREFERRED_LAUNCHER) && self.leading.is_empty();
+        if !plain_launcher || !launcher_prints_command(&self.program) {
+            return None;
+        }
+        let launch = self.launcher_command()?;
+        if !is_stock_ghostty_launch(&launch) {
+            return None;
+        }
+        let known = KNOWN_TERMINALS
+            .iter()
+            .find(|known| known.program == GHOSTTY)?;
+        let program = find_on_path(self.search_path.as_deref(), &launch[0])?;
+        ghostty_has_new_window(&program)
+            .then(|| Self::known(program, known, self.search_path.as_deref()))
+    }
+
+    fn launcher_command(&self) -> Option<Vec<String>> {
+        let mut command = Command::new(&self.program);
+        command
+            .arg("--print-cmd")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        strata_fs::child_environment::restore_command(&mut command);
+        let output = command.output().ok()?;
+        let launch = String::from_utf8(output.stdout).ok()?;
+        output
+            .status
+            .success()
+            .then(|| launch.lines().map(str::to_owned).collect())
     }
 
     pub(crate) fn launch_failure(&self, error: &std::io::Error) -> String {
@@ -224,10 +290,27 @@ impl Emulator {
     }
 }
 
+/// Omarchy's own launcher for its maintenance commands: a floating terminal
+/// that keeps the output open until a key is pressed, even after a failure.
+pub(crate) fn omarchy_presentation_command(
+    path_var: Option<&OsStr>,
+    command: &str,
+) -> Option<Command> {
+    let launcher = find_on_path(path_var, OMARCHY_PRESENTATION_LAUNCHER)?;
+    let mut launch = Command::new(launcher);
+    launch
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    strata_fs::child_environment::restore_command(&mut launch);
+    Some(launch)
+}
+
 pub(crate) fn no_terminal_message() -> String {
     let fallbacks = KNOWN_TERMINALS
         .iter()
-        .skip(1)
+        .filter(|known| known.program != PREFERRED_LAUNCHER && known.program != X_TERMINAL_EMULATOR)
         .map(|known| known.program)
         .collect::<Vec<_>>()
         .join(", ");
@@ -283,6 +366,43 @@ pub(super) fn spawn_reaped_receiver(
     answered
 }
 
+pub(crate) fn preferred_command(terminal: &str, custom_command: &str) -> Option<OsString> {
+    match terminal {
+        "custom" => {
+            let command = custom_command.trim();
+            (!command.is_empty()).then(|| OsString::from(command))
+        }
+        "auto" | "" => None,
+        program => Some(OsString::from(program)),
+    }
+}
+
+pub(crate) fn installed_known(path_var: Option<&OsStr>) -> Vec<&'static str> {
+    KNOWN_TERMINALS
+        .iter()
+        .filter(|known| find_on_path(path_var, known.program).is_some())
+        .map(|known| known.program)
+        .collect()
+}
+
+/// The user's choice, parsed like `$TERMINAL`. Text that shell parsing
+/// rejects still resolves, to the text itself, so the launch error names it.
+fn chosen_terminal(path_var: Option<&OsStr>, text: &OsStr) -> Option<Emulator> {
+    let trimmed = text.to_str()?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        explicit_terminal(path_var, Some(text)).unwrap_or_else(|| Emulator {
+            program: OsString::from(trimmed),
+            leading: Vec::new(),
+            directory: DirectoryStyle::Inherited,
+            exec: ExecStyle::Flag("-e"),
+            search_path: path_var.map(OsStr::to_owned),
+        }),
+    )
+}
+
 fn explicit_terminal(path_var: Option<&OsStr>, terminal_var: Option<&OsStr>) -> Option<Emulator> {
     let text = terminal_var.and_then(OsStr::to_str)?;
     let mut words = glib::shell_parse_argv(text).ok()?.into_iter();
@@ -297,6 +417,7 @@ fn explicit_terminal(path_var: Option<&OsStr>, terminal_var: Option<&OsStr>) -> 
         .chain(words)
         .collect();
     Some(Emulator {
+        search_path: path_var.map(OsStr::to_owned),
         program: find_on_path(path_var, program.to_str()?).unwrap_or(program),
         leading,
         directory: known
@@ -324,6 +445,29 @@ fn ghostty_has_new_window(program: &OsStr) -> bool {
         });
     probed.push((program.to_owned(), supported));
     supported
+}
+
+/// Releases before 0.13 discard unknown options and would open a terminal
+/// instead of printing, so only a launcher that names the option is asked.
+fn launcher_prints_command(program: &OsStr) -> bool {
+    const OPTION: &[u8] = b"--print-cmd";
+    std::fs::read(program).is_ok_and(|launcher| {
+        launcher
+            .windows(OPTION.len())
+            .any(|window| window == OPTION)
+    })
+}
+
+/// Ghostty's own desktop entry passes at most the single-instance flag; custom
+/// entries and sandboxed launches keep the launcher.
+fn is_stock_ghostty_launch(launch: &[String]) -> bool {
+    let Some((program, options)) = launch.split_first() else {
+        return false;
+    };
+    Path::new(program).file_name() == Some(OsStr::new(GHOSTTY))
+        && options
+            .iter()
+            .all(|option| option == "--gtk-single-instance=true")
 }
 
 fn ghostty_version_has_new_window(version_output: &str) -> bool {

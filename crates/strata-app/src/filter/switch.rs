@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 
 use rune::Tx;
-use strata_components::collection::selection::Position;
+use strata_components::{collection::selection::Position, filter_bar::filter::Shows};
 
 use super::{HitsUpdate, OpenIn, place::Where, route};
-use crate::{App, listing::Column};
+use crate::{
+    App,
+    listing::{Column, RowFilter},
+    shell,
+};
 
 /// The view shown changed: the filter follows it into the folder it shows, or closes.
 pub(super) fn follow(app: &mut App, tx: &mut Tx) {
+    app.filter.descent = None;
     let Some(open) = app.filter.open_in.clone() else {
         app.filter.state.edit.focused = false;
         return;
@@ -17,6 +22,10 @@ pub(super) fn follow(app: &mut App, tx: &mut Tx) {
     };
     let field = app.filter.state.field_focused();
     let carried = take(app, open.place, open.depth);
+    let in_place = app.filter.state.shows() == Shows::InPlace;
+    if in_place {
+        open.place.set_in_place_filter(app, open.depth, None, tx);
+    }
     let kept = app.filter.state.is_open()
         && app.browser.active_depth() == Some(open.depth)
         && place.targeted(app) == Some(open.depth)
@@ -40,6 +49,13 @@ pub(super) fn follow(app: &mut App, tx: &mut Tx) {
     if let Some((hits, position)) = carried {
         next.show_hits(app, HitsUpdate::plain(hits, false), tx);
         restore(app, place, next.depth, &position);
+        crate::preview::refresh_listing(app);
+    } else if in_place {
+        let filter = RowFilter::new(app.filter.state.text(), app.filter.state.tenxer());
+        if next.place.set_in_place_filter(app, next.depth, filter, tx) {
+            shell::publish(app);
+            crate::preview::refresh_listing(app);
+        }
     }
     refocus(app, place, field, tx);
 }
@@ -73,6 +89,7 @@ fn refocus(app: &mut App, place: Where, field: bool, tx: &mut Tx) {
 }
 
 pub(super) fn tab_hidden(app: &mut App, tx: &mut Tx) {
+    app.filter.descent = None;
     let Some(open) = app.filter.open_in.as_ref() else {
         return;
     };

@@ -4,7 +4,6 @@
 use super::pending::{self, Effect, Event, Landing, Scope, Target};
 use super::{horiz_dist, pill_ranges, snap_out_of_pill};
 use crate::edit::CaretMove;
-use crate::runtime::selectable::phase;
 use crate::runtime::selectable::virtual_selection::EndRef;
 use crate::runtime::{AppDriver, Commit, RuntimeCore, Tx, scroll_edge};
 
@@ -46,13 +45,18 @@ impl RuntimeCore {
         out
     }
 
-    /// Mounted selectable text nodes belonging to `host` inside row `row_key` of `list_path`.
-    fn mounted_row_texts(&self, host: usize, list_path: &str, row_key: &str) -> Vec<usize> {
-        let Some(list_node) = self.live(list_path) else {
-            return Vec::new();
-        };
+    /// Mounted direct row node for `row_key` inside virtual list `list_path`, if live.
+    pub(super) fn mounted_row_node(&self, list_path: &str, row_key: &str) -> Option<usize> {
+        let list_node = self.live(list_path)?;
         let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
-        let Some(row_node) = self.tree.direct_child_by_path(list_node, self.tree.nodes.len(), &row_path) else {
+        self.tree
+            .direct_child_by_path(list_node, self.tree.nodes.len(), &row_path)
+            .filter(|&r| !self.subtree_exiting(r))
+    }
+
+    /// Mounted selectable text nodes belonging to `host` inside row `row_key` of `list_path`.
+    pub(super) fn mounted_row_texts(&self, host: usize, list_path: &str, row_key: &str) -> Vec<usize> {
+        let Some(row_node) = self.mounted_row_node(list_path, row_key) else {
             return Vec::new();
         };
         let row_end = self.tree.subtree_end(row_node);
@@ -430,7 +434,7 @@ impl RuntimeCore {
             Scope::ActiveSelection => {
                 self.selection_holder_end()?;
                 self.live(&target.host_path)
-                    .filter(|&h| self.tree.nodes[h].selection_group || self.is_selectable(h))
+                    .filter(|&h| self.tree.nodes[h].selection_group() || self.is_selectable(h))
             }
         }
     }
@@ -515,7 +519,7 @@ impl RuntimeCore {
         }
     }
 
-    fn scroll_and_mount_virtual_row(
+    pub(super) fn scroll_and_mount_virtual_row(
         &mut self,
         app: &mut dyn AppDriver,
         list_path: &str,
@@ -634,7 +638,7 @@ impl RuntimeCore {
             Landing::Start => (first, 0, parley::Affinity::Downstream),
             Landing::End => (last, self.content_of(last).len(), parley::Affinity::Downstream),
             Landing::WordForward => {
-                let byte = if cfg!(target_os = "macos")
+                let byte = if cfg!(any(target_os = "macos", target_os = "ios"))
                     && let Some(spec) = self.tree.nodes[first].text.as_ref()
                 {
                     let pills = pill_ranges(spec);
@@ -704,27 +708,6 @@ impl RuntimeCore {
             }
         };
 
-        let dest_path = self.tree.nodes[dest_node].path.clone();
-        let dest_content = self.content_of(dest_node).to_owned();
-        let dest_byte = dest_content.floor_char_boundary(dest_byte.min(dest_content.len()));
-
-        if target.shift && let Some(anchor_end) = self.selection_holder_end() {
-            let far = (EndRef::Mounted(dest_node) != anchor_end).then(|| phase::Far::new(dest_path, dest_content));
-            self.select_step(phase::Event::SetFocus { focus: dest_byte, far });
-            #[cfg(any(target_os = "linux", test))]
-            if self.has_nonempty_selection() {
-                self.primary_selection_changed();
-            }
-        } else {
-            self.select_step(phase::Event::Select(phase::Selection::new(
-                dest_path,
-                dest_content,
-                (dest_byte, dest_byte),
-                (dest_byte, dest_byte),
-            )));
-        }
-        self.edit.selectable.goal_x = target.goal_x;
-        self.edit.selectable.affinity = dest_aff;
-        self.edit.caret_follow = true;
+        self.land_caret(dest_node, dest_byte, dest_aff, target.goal_x, target.shift.then(|| self.selection_holder_end()).flatten());
     }
 }

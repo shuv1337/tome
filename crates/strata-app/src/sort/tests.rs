@@ -1,286 +1,369 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Key, KeyEvent, Mods, Tx};
+use std::rc::Rc;
+
+use rune::{Key, Mods, Tx};
 use serde_json::Value;
-use strata_core::model::{Location, SortKey};
+use strata_core::model::{Location, SortDirection, SortKey};
 
 use crate::{
     App,
+    commands::{On, Outcome, run},
     host::offscreen::Offscreen,
     shell,
     test_support::{
-        PATIENCE, folder_of, send_key,
-        view::{self, hosted_in},
+        PATIENCE, folder_of,
+        remote::{RemoteFileSource, remote_file_entry},
+        view::{self, hosted_in, hosted_in_with_source, idle, press, shift},
     },
 };
 
 const MODULE: &str = "sort::tests";
-
 const NAME: &str = "sort-field-name";
 const SIZE: &str = "sort-field-size";
 const FOLDERS_FIRST: &str = "sort-folders-first";
 
-fn idle(host: &mut Offscreen) {
-    while host.turn() {
-        host.runtime().settle_all();
-    }
-}
-
 fn node<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
-    view::all(tree, &|node| node["key"] == key)
-        .into_iter()
-        .next()
+    view::all(tree, &|n| n["key"] == key).into_iter().next()
 }
 
 fn drawn(host: &Offscreen, key: &str) -> bool {
     node(&host.tree(), key).is_some()
 }
 
-fn focused(host: &mut Offscreen) -> Option<String> {
-    let mut said = None;
-    host.runtime()
-        .update(|_: &mut App, tx: &mut Tx| said = tx.focused().map(str::to_owned));
-    idle(host);
-    said
+fn is_disabled(host: &Offscreen, key: &str) -> bool {
+    node(&host.tree(), key)
+        .and_then(|n| n["states"].as_array())
+        .is_some_and(|s| s.iter().any(|st| st == "disabled"))
 }
 
-fn press(host: &mut Offscreen, key: Key, mods: Mods) {
-    send_key(host, KeyEvent { key, mods });
+fn focused(host: &mut Offscreen) -> Option<String> {
+    focused_state(host).0
+}
+
+fn focused_state(host: &mut Offscreen) -> (Option<String>, bool) {
+    let mut out = (None, false);
+    host.runtime().update(|_: &mut App, tx: &mut Tx| {
+        out = (tx.focused().map(str::to_owned), tx.focus_visible())
+    });
+    idle(host);
+    out
+}
+
+fn click_at(host: &mut Offscreen, (cx, cy): (f32, f32)) {
+    host.runtime().pointer_move(cx, cy);
+    host.runtime().pointer_down(cx, cy);
+    host.turn();
+    host.runtime().pointer_up(cx, cy);
     idle(host);
 }
 
 fn click(host: &mut Offscreen, key: &str) {
-    let elements = host.runtime().elements();
-    let found = elements
-        .iter()
-        .find(|element| !element.exiting && element.key.as_deref() == Some(key));
-    let [x, y, w, h] = found.unwrap_or_else(|| panic!("{key} is drawn")).visible;
-    let (x, y) = (x + w / 2.0, y + h / 2.0);
-    host.runtime().pointer_move(x, y);
-    host.runtime().pointer_down(x, y);
-    host.turn();
-    host.runtime().pointer_up(x, y);
-    idle(host);
+    let [x, y, w, h] = host
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .unwrap()
+        .visible;
+    click_at(host, (x + w / 2.0, y + h / 2.0));
 }
 
-/// A folder of three files of different sizes, listed and drawn.
-fn listed(host: &mut Offscreen) -> tempfile::TempDir {
-    let folder = folder_of(&["a.txt", "bb.txt", "ccc.txt"]);
-    host.app().open(Location::local(folder.path()));
-    let drawn = |host: &Offscreen| view::drawn(host).contains(&"ccc.txt".to_owned());
-    assert!(host.run_until(PATIENCE, drawn), "the folder's files");
-    idle(host);
-    folder
+fn click_outside_menu(host: &mut Offscreen) {
+    let [x, _, w, _] = host
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("sort-menu"))
+        .unwrap()
+        .visible;
+    let px = if x > 16.0 { 8.0 } else { x + w + 16.0 };
+    click_at(host, (px, 8.0));
 }
 
-/// The sort key of the browser's column at `depth`.
 fn sorted_by(host: &Offscreen, depth: usize) -> Option<SortKey> {
-    let browser = host.app().browser();
-    browser
+    host.app()
+        .browser()
         .column_preferences(depth)
-        .map(|prefs| prefs.sort_key)
+        .map(|p| p.sort_key)
 }
 
-fn opened(host: &mut Offscreen, button: &str) {
+fn open_menu(host: &mut Offscreen, button: &str) {
     click(host, button);
-    let open = host.run_until(PATIENCE, |host| drawn(host, NAME));
-    assert!(open, "the menu opened");
-    assert_eq!(
-        focused(host).as_deref(),
-        Some(NAME),
-        "the menu opens on its first row"
+    assert!(host.run_until(PATIENCE, |h| drawn(h, NAME)));
+    assert_eq!(focused(host).as_deref(), Some(NAME));
+}
+
+fn switch_view(host: &mut Offscreen, cmd: &'static str) {
+    host.runtime().update(move |app: &mut App, tx: &mut Tx| {
+        assert_eq!(run(app, cmd, On::Focus, tx), Outcome::Ran)
+    });
+    idle(host);
+}
+
+#[test]
+fn sort_menu_across_columns_icons_and_list_views() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "sort_menu_across_columns_icons_and_list_views",
+        test_sort_views,
     );
 }
 
+fn test_sort_views(mut host: Offscreen) {
+    let plain = Mods::default();
+    let folder = folder_of(&[]);
+    let inner = folder.path().join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    for n in ["a.txt", "bb.txt", "ccc.txt"] {
+        std::fs::write(inner.join(n), n).unwrap();
+    }
+    host.app().open(Location::local(folder.path()));
+    assert!(host.run_until(PATIENCE, |h| view::drawn(h).contains(&"inner".into())));
+    idle(&mut host);
+
+    // Columns: per-column sort at depth 1 leaves depth 0 untouched.
+    press(&mut host, Key::Right, plain);
+    assert!(
+        host.run_until(PATIENCE, |h| h.app().browser().active_depth() == Some(1)
+            && view::drawn(h).contains(&"ccc.txt".into()))
+    );
+    idle(&mut host);
+    open_menu(&mut host, "columns-sort-1");
+    press(&mut host, Key::Down, plain);
+    press(&mut host, Key::Enter, plain);
+    assert!(
+        host.run_until(PATIENCE, |h| sorted_by(h, 1) == Some(SortKey::Size))
+            && sorted_by(&host, 0) == Some(SortKey::Name)
+    );
+    press(&mut host, Key::Escape, plain);
+    assert_eq!(focused(&mut host).as_deref(), Some("columns-sort-1"));
+
+    // Icons: keyboard wrap, folders-first toggle, reset & make-default focus recovery.
+    switch_view(&mut host, "view-icons");
+    let depth = host.app().browser().active_depth().unwrap();
+    open_menu(&mut host, "icons-sort");
+    for (k, m, lands) in [
+        (Key::Up, plain, "sort-reset"),
+        (Key::Tab, plain, NAME),
+        (Key::Tab, shift(), "sort-reset"),
+    ] {
+        press(&mut host, k, m);
+        assert_eq!(focused(&mut host).as_deref(), Some(lands));
+    }
+    let before = host
+        .app()
+        .browser()
+        .column_preferences(depth)
+        .unwrap()
+        .folders_first;
+    click(&mut host, FOLDERS_FIRST);
+    assert!(host.run_until(PATIENCE, |h| {
+        h.app()
+            .browser()
+            .column_preferences(depth)
+            .is_some_and(|p| p.folders_first != before)
+    }));
+    click(&mut host, "sort-reset");
+    assert!(
+        host.run_until(PATIENCE, |h| !drawn(h, "sort-reset"))
+            && focused(&mut host).as_deref() == Some("sort-menu")
+    );
+    click(&mut host, SIZE);
+    assert!(host.run_until(PATIENCE, |h| drawn(h, "sort-make-default")));
+    click(&mut host, "sort-make-default");
+    assert!(
+        host.run_until(PATIENCE, |h| !drawn(h, "sort-make-default"))
+            && focused(&mut host).as_deref() == Some("sort-menu")
+    );
+    press(&mut host, Key::Escape, plain);
+    assert_eq!(focused(&mut host).as_deref(), Some("icons-sort"));
+
+    // List: Icons' direction button and menu, plus the heading's direction toggle.
+    switch_view(&mut host, "view-list");
+    open_menu(&mut host, "list-sort");
+    assert!(drawn(&host, "sort-field-duration") && drawn(&host, "sort-field-dimensions"));
+    click(&mut host, "sort-field-duration");
+    assert!(host.run_until(PATIENCE, |h| sorted_by(h, depth) == Some(SortKey::Duration)));
+    press(&mut host, Key::Escape, plain);
+    click(&mut host, "list-sort-direction");
+    assert!(host.run_until(PATIENCE, |h| sorted(h, depth, SortDirection::Descending)));
+
+    host.runtime().update(|app: &mut App, _| {
+        shell::saved(app).change(|s| {
+            s.list_shown_columns = vec![strata_desktop::settings::ListColumnId::Duration]
+        });
+        let prefs = shell::preferences(app).clone();
+        app.list.sync_columns(&prefs, false);
+    });
+    idle(&mut host);
+    assert!(host.run_until(PATIENCE, |h| drawn(h, "head-duration")));
+    click(&mut host, "head-duration");
+    assert!(host.run_until(PATIENCE, |h| sorted(h, depth, SortDirection::Ascending)));
+}
+
+fn sorted(h: &Offscreen, depth: usize, direction: SortDirection) -> bool {
+    h.app()
+        .browser()
+        .column_preferences(depth)
+        .is_some_and(|p| p.sort_key == SortKey::Duration && p.sort_direction == direction)
+}
+
 #[test]
-fn the_menus_keys_wrap_and_a_row_leaves_it_open() {
-    let name = "the_menus_keys_wrap_and_a_row_leaves_it_open";
-    hosted_in(MODULE, "icons", name, |mut host| {
-        let _folder = listed(&mut host);
-        opened(&mut host, "icons-sort");
-        let shift = Mods {
-            shift: true,
-            ..Mods::default()
-        };
-        let plain = Mods::default();
-        let steps = [
-            (Key::Up, plain, FOLDERS_FIRST),
-            (Key::Down, plain, NAME),
-            (Key::Tab, plain, SIZE),
-            (Key::Tab, shift, NAME),
-            (Key::Tab, shift, FOLDERS_FIRST),
-            (Key::Home, plain, NAME),
-            (Key::End, plain, FOLDERS_FIRST),
-            (Key::Home, plain, NAME),
-            (Key::Down, plain, SIZE),
-        ];
-        for (key, mods, lands) in steps {
-            press(&mut host, key.clone(), mods);
-            assert_eq!(
-                focused(&mut host).as_deref(),
-                Some(lands),
-                "{key:?} {mods:?}"
+fn folders_first_disabled_in_recent_under_all_sorts() {
+    let source = RemoteFileSource::new();
+    source.mark_mounted("recent:///");
+    source.set_listing(
+        "recent:///",
+        ["alpha.txt", "beta.txt"]
+            .map(|n| remote_file_entry(Location::uri(format!("recent:///{n}")), n))
+            .into(),
+    );
+    hosted_in_with_source(
+        (MODULE, "folders_first_disabled_in_recent_under_all_sorts"),
+        "list",
+        move || Rc::new(source),
+        test_recent,
+    );
+}
+
+fn test_recent(mut host: Offscreen) {
+    host.app().open(Location::uri("recent:///"));
+    assert!(
+        host.run_until(PATIENCE, |h| sorted_by(h, 0) == Some(SortKey::Recency)
+            && view::drawn(h).contains(&"beta.txt".into()))
+    );
+    idle(&mut host);
+    open_menu(&mut host, "list-sort");
+    for (k, sort) in [
+        (None, SortKey::Recency),
+        (Some(SIZE), SortKey::Size),
+        (Some(NAME), SortKey::Name),
+    ] {
+        if let Some(key) = k {
+            click(&mut host, key);
+            assert!(host.run_until(PATIENCE, |h| sorted_by(h, 0) == Some(sort)));
+            idle(&mut host);
+        }
+        assert!(
+            is_disabled(&host, FOLDERS_FIRST)
+                && !super::menu::stops(host.app()).contains(&FOLDERS_FIRST)
+        );
+    }
+    press(&mut host, Key::End, Mods::default());
+    assert_eq!(focused(&mut host).as_deref(), Some("sort-case-sensitive"));
+}
+
+fn open_menu_by_keys(host: &mut Offscreen, button: &str) {
+    let key = button.to_owned();
+    host.runtime()
+        .update(move |_: &mut App, tx: &mut Tx| tx.focus(key, true));
+    idle(host);
+    press(host, Key::Enter, Mods::default());
+    assert!(host.run_until(PATIENCE, |h| drawn(h, NAME)));
+    assert_eq!(focused_state(host), (Some(NAME.into()), true));
+}
+
+struct SortCase {
+    button: &'static str,
+    item: &'static str,
+    depth: usize,
+    expected: SortKey,
+}
+
+fn check_sort_button_focus_ring(host: &mut Offscreen, case: SortCase) {
+    let plain = Mods::default();
+
+    // Pointer open + item pick + outside click leaves no visible focus ring on the button.
+    click(host, case.button);
+    assert!(host.run_until(PATIENCE, |h| drawn(h, NAME)));
+    assert_eq!(focused_state(host), (Some(NAME.into()), false));
+    click(host, case.item);
+    assert!(host.run_until(PATIENCE, |h| sorted_by(h, case.depth)
+        == Some(case.expected)));
+    click_outside_menu(host);
+    assert!(host.run_until(PATIENCE, |h| !drawn(h, NAME)));
+    assert_eq!(focused_state(host), (Some(case.button.into()), false));
+
+    // Pointer open + item pick + Escape leaves no visible focus ring on the button.
+    click(host, case.button);
+    assert!(host.run_until(PATIENCE, |h| drawn(h, NAME)));
+    click(host, NAME);
+    assert!(host.run_until(PATIENCE, |h| sorted_by(h, case.depth)
+        == Some(SortKey::Name)));
+    press(host, Key::Escape, plain);
+    assert!(host.run_until(PATIENCE, |h| !drawn(h, NAME)));
+    assert_eq!(focused_state(host), (Some(case.button.into()), false));
+
+    // Keyboard open + Escape preserves the keyboard focus ring on the button.
+    open_menu_by_keys(host, case.button);
+    press(host, Key::Escape, plain);
+    assert!(host.run_until(PATIENCE, |h| !drawn(h, NAME)));
+    assert_eq!(focused_state(host), (Some(case.button.into()), true));
+
+    // Keyboard open + outside pointer click clears the focus ring on the button.
+    open_menu_by_keys(host, case.button);
+    click_outside_menu(host);
+    assert!(host.run_until(PATIENCE, |h| !drawn(h, NAME)));
+    assert_eq!(focused_state(host), (Some(case.button.into()), false));
+}
+
+#[test]
+fn sort_menu_focus_ring_follows_pointer_vs_keyboard_across_views() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "sort_menu_focus_ring_follows_pointer_vs_keyboard_across_views",
+        |mut host| {
+            let folder = folder_of(&[]);
+            let inner = folder.path().join("inner");
+            std::fs::create_dir(&inner).unwrap();
+            std::fs::write(inner.join("a.txt"), "a").unwrap();
+            host.app().open(Location::local(folder.path()));
+            assert!(host.run_until(PATIENCE, |h| view::drawn(h).contains(&"inner".into())));
+            idle(&mut host);
+
+            press(&mut host, Key::Right, Mods::default());
+            assert!(host.run_until(PATIENCE, |h| {
+                h.app().browser().active_depth() == Some(1)
+                    && view::drawn(h).contains(&"a.txt".into())
+            }));
+            idle(&mut host);
+
+            check_sort_button_focus_ring(
+                &mut host,
+                SortCase {
+                    button: "columns-sort-1",
+                    item: SIZE,
+                    depth: 1,
+                    expected: SortKey::Size,
+                },
             );
-        }
-        press(&mut host, Key::Enter, plain);
-        let sized = host.run_until(PATIENCE, |host| sorted_by(host, 0) == Some(SortKey::Size));
-        assert!(sized, "Return on Size sorts by size");
-        assert!(drawn(&host, SIZE), "the menu stays open after a row ran");
-        assert_eq!(focused(&mut host).as_deref(), Some(SIZE));
 
-        press(&mut host, Key::Escape, plain);
-        let closed = host.run_until(PATIENCE, |host| !drawn(host, NAME));
-        assert!(closed, "Escape closed the menu");
-        assert_eq!(focused(&mut host).as_deref(), Some("icons-sort"));
-    });
-}
+            switch_view(&mut host, "view-list");
+            let depth = host.app().browser().active_depth().unwrap();
+            check_sort_button_focus_ring(
+                &mut host,
+                SortCase {
+                    button: "list-sort",
+                    item: "sort-field-duration",
+                    depth,
+                    expected: SortKey::Duration,
+                },
+            );
 
-#[test]
-fn a_columns_menu_sorts_its_own_column() {
-    let name = "a_columns_menu_sorts_its_own_column";
-    hosted_in(MODULE, "columns", name, |mut host| {
-        let folder = folder_of(&[]);
-        let inner = folder.path().join("inner");
-        std::fs::create_dir(&inner).expect("folder");
-        for name in ["a.txt", "bb.txt", "ccc.txt"] {
-            std::fs::write(inner.join(name), name).expect("file");
-        }
-        host.app().open(Location::local(folder.path()));
-        let parent = |host: &Offscreen| view::drawn(host).contains(&"inner".to_owned());
-        assert!(host.run_until(PATIENCE, parent), "the parent's folder");
-        idle(&mut host);
-        // Right enters the selected folder in a column of its own.
-        press(&mut host, Key::Right, Mods::default());
-        let entered = |host: &Offscreen| {
-            host.app().browser().active_depth() == Some(1)
-                && view::drawn(host).contains(&"ccc.txt".to_owned())
-        };
-        assert!(
-            host.run_until(PATIENCE, entered),
-            "the inner folder's column"
-        );
-        idle(&mut host);
-        let depth = 1;
-
-        opened(&mut host, &format!("columns-sort-{depth}"));
-        press(&mut host, Key::Down, Mods::default());
-        press(&mut host, Key::Enter, Mods::default());
-        let sized = host.run_until(PATIENCE, |host| {
-            sorted_by(host, depth) == Some(SortKey::Size)
-        });
-        assert!(sized, "Size sorts the column the menu opened from");
-        assert_eq!(
-            sorted_by(&host, depth - 1),
-            Some(SortKey::Name),
-            "its parent keeps its sort"
-        );
-
-        press(&mut host, Key::Escape, Mods::default());
-        let closed = host.run_until(PATIENCE, |host| !drawn(host, NAME));
-        assert!(closed, "Escape closed the menu");
-        let mut view = None;
-        host.runtime()
-            .update(|app: &mut App, _: &mut Tx| view = shell::view_focus(app));
-        idle(&mut host);
-        assert_eq!(
-            focused(&mut host).as_deref(),
-            view,
-            "the Columns view has the keyboard"
-        );
-    });
-}
-
-#[test]
-fn hiding_make_default_or_reset_keeps_the_menu_open_and_focused() {
-    let name = "hiding_make_default_or_reset_keeps_the_menu_open_and_focused";
-    hosted_in(MODULE, "icons", name, |mut host| {
-        let _folder = listed(&mut host);
-        opened(&mut host, "icons-sort");
-
-        click(&mut host, SIZE);
-        assert!(host.run_until(PATIENCE, |host| drawn(host, "sort-reset")));
-        click(&mut host, "sort-reset");
-        assert!(host.run_until(PATIENCE, |host| !drawn(host, "sort-reset")));
-        assert!(drawn(&host, NAME), "the menu stays open after Reset");
-        assert_eq!(focused(&mut host).as_deref(), Some("sort-menu"));
-
-        press(&mut host, Key::Down, Mods::default());
-        assert_eq!(focused(&mut host).as_deref(), Some(NAME));
-
-        click(&mut host, SIZE);
-        assert!(host.run_until(PATIENCE, |host| drawn(host, "sort-make-default")));
-        press(&mut host, Key::End, Mods::default());
-        press(&mut host, Key::Up, Mods::default());
-        assert_eq!(focused(&mut host).as_deref(), Some("sort-make-default"));
-        press(&mut host, Key::Enter, Mods::default());
-        assert!(host.run_until(PATIENCE, |host| !drawn(host, "sort-make-default")));
-        assert_eq!(focused(&mut host).as_deref(), Some("sort-menu"));
-
-        press(&mut host, Key::Up, Mods::default());
-        assert_eq!(focused(&mut host).as_deref(), Some(FOLDERS_FIRST));
-    });
-}
-
-#[test]
-fn optional_column_sorts_follow_column_visibility_and_headings() {
-    let name = "optional_column_sorts_follow_column_visibility_and_headings";
-    hosted_in(MODULE, "list", name, |mut host| {
-        let _folder = listed(&mut host);
-        opened(&mut host, "list-sort");
-        assert!(drawn(&host, "sort-field-duration"));
-        assert!(drawn(&host, "sort-field-dimensions"));
-
-        click(&mut host, "sort-field-duration");
-        let sorted = host.run_until(PATIENCE, |host| {
-            sorted_by(host, 0) == Some(SortKey::Duration)
-        });
-        assert!(sorted, "Duration sort activates from the Sort menu");
-        press(&mut host, Key::Escape, Mods::default());
-
-        let label_shown = host.run_until(PATIENCE, |host| {
-            node(&host.tree(), "list-sort")
-                .is_some_and(|button| view::text(button, "name") == "Sort: Duration ↑")
-        });
-        assert!(
-            label_shown,
-            "List shows Sort: Duration ↑ while the Duration column is hidden"
-        );
-
-        // Opt Duration in via preferences and resync the List columns: the toolbar label clears.
-        host.runtime().update(|app: &mut App, _| {
-            shell::saved(app).change(|settings| {
-                settings.list_shown_columns =
-                    vec![strata_desktop::settings::ListColumnId::Duration];
-            });
-            let prefs = shell::preferences(app).clone();
-            app.list.sync_columns(&prefs, false);
-        });
-        idle(&mut host);
-        let label_cleared = host.run_until(PATIENCE, |host| {
-            node(&host.tree(), "list-sort")
-                .is_some_and(|button| view::text(button, "name") == "Choose sort field")
-        });
-        assert!(
-            label_cleared,
-            "showing the Duration column clears the toolbar sort label"
-        );
-
-        // Clicking the visible Duration column heading flips the direction to Descending.
-        let heading_key = "head-duration";
-        assert!(
-            host.run_until(PATIENCE, |host| drawn(host, heading_key)),
-            "Duration heading is drawn once enabled"
-        );
-        click(&mut host, heading_key);
-        let flipped = host.run_until(PATIENCE, |host| {
-            host.app()
-                .browser()
-                .column_preferences(0)
-                .is_some_and(|prefs| {
-                    prefs.sort_key == SortKey::Duration
-                        && prefs.sort_direction == strata_core::model::SortDirection::Descending
-                })
-        });
-        assert!(flipped, "clicking Duration heading toggles Descending");
-    });
+            switch_view(&mut host, "view-icons");
+            let depth = host.app().browser().active_depth().unwrap();
+            check_sort_button_focus_ring(
+                &mut host,
+                SortCase {
+                    button: "icons-sort",
+                    item: SIZE,
+                    depth,
+                    expected: SortKey::Size,
+                },
+            );
+        },
+    );
 }

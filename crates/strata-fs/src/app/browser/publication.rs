@@ -24,7 +24,10 @@ pub(super) enum PublishTerminal {
         truncated: bool,
         retry_metadata: bool,
     },
-    SortingFinished,
+    SortingFinished {
+        generation: Option<u64>,
+        background: bool,
+    },
 }
 
 pub(super) struct PublicationPlan {
@@ -34,6 +37,16 @@ pub(super) struct PublicationPlan {
     pub(super) positions: Vec<usize>,
     pub(super) take_focus: bool,
     pub(super) terminal: PublishTerminal,
+}
+
+impl PublicationPlan {
+    fn is_background_load(&self) -> bool {
+        !self.take_focus
+            && match self.terminal {
+                PublishTerminal::LoadFinished { .. } => true,
+                PublishTerminal::SortingFinished { background, .. } => background,
+            }
+    }
 }
 
 /// Progress is separate from the captured selection and terminal payload.
@@ -46,7 +59,14 @@ pub(super) struct StagedPublish {
 
 impl StagedPublish {
     fn finishes_sorting(&self) -> bool {
-        matches!(self.plan.terminal, PublishTerminal::SortingFinished)
+        matches!(self.plan.terminal, PublishTerminal::SortingFinished { .. })
+    }
+
+    fn sorting_generation(&self) -> Option<u64> {
+        match self.plan.terminal {
+            PublishTerminal::SortingFinished { generation, .. } => generation,
+            PublishTerminal::LoadFinished { .. } => None,
+        }
     }
 
     fn next_chunk(&self, available: usize) -> (usize, usize) {
@@ -126,13 +146,21 @@ impl Browser {
     }
 
     fn complete_publication(self: &Rc<Self>, depth: usize, plan: PublicationPlan) {
+        let background = plan.is_background_load();
         if let Some(focused) = plan.focused {
-            self.emit(BrowserEvent::SelectionSetChanged {
-                depth,
-                selection: SelectionUpdate::Positions(plan.positions),
-                focused,
-                take_focus: plan.take_focus,
-            });
+            let emit = || {
+                self.emit(BrowserEvent::SelectionSetChanged {
+                    depth,
+                    selection: SelectionUpdate::Positions(plan.positions),
+                    focused,
+                    take_focus: plan.take_focus,
+                });
+            };
+            if background {
+                self.publish_background_load(emit);
+            } else {
+                emit();
+            }
         }
         match plan.terminal {
             PublishTerminal::LoadFinished {
@@ -145,8 +173,14 @@ impl Browser {
                 if retry_metadata {
                     self.ensure_sorted_after_load(depth);
                 }
+                self.check_unlisted_open_child(depth);
             }
-            PublishTerminal::SortingFinished => self.finish_sorting(depth),
+            PublishTerminal::SortingFinished { generation, .. } => {
+                if let Some(generation) = generation {
+                    self.clear_pending_sort(depth, generation);
+                }
+                self.finish_sorting(depth);
+            }
         }
         tracing::debug!(
             depth,
@@ -182,14 +216,8 @@ impl Browser {
 
     pub(super) fn drop_staged_publish(&self, depth: usize) {
         let staged = self.staged_publishes.borrow_mut().remove(&depth);
-        if staged.as_ref().is_some_and(StagedPublish::finishes_sorting)
-            && self.pending_sort_applied.get()
-            && self
-                .pending_sort
-                .get()
-                .is_some_and(|(_, pending_depth)| pending_depth == depth)
-        {
-            self.pending_sort.set(None);
+        if let Some(generation) = staged.as_ref().and_then(StagedPublish::sorting_generation) {
+            self.clear_pending_sort(depth, generation);
             self.finish_sorting(depth);
         }
     }

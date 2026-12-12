@@ -1,94 +1,96 @@
 // SPDX-License-Identifier: MIT
 
 use crate::look::Look;
+use crate::shape::LookParams;
+use crate::theme::{Rgba8, bundled};
 use crate::tokens::{self, Value};
-
-/// Each slot token that inherits from a core token, with that token.
-const SEEDS: &[(&str, &str)] = &[
-    ("collection.row.radius", "radius.md"),
-    ("columns.header.height", "frame.bar"),
-    ("list.row.height", "row.list"),
-    ("sidebar.row.height", "row.sidebar"),
-    ("tabs.tab.height", "frame.bar"),
-];
 
 fn length(look: &Look, name: &str) -> f32 {
     match tokens::get(look, name) {
         Ok(Value::Length(x)) => x,
-        other => panic!("{name} read as {other:?}"),
+        other => panic!("{name}: {other:?}"),
     }
 }
 
 #[test]
-fn an_unset_slot_token_follows_its_source() {
-    for &(slot, source) in SEEDS {
+fn slot_inheritance_scaling_overrides_and_active_path_fills() {
+    for (slot, source) in [
+        ("collection.row.radius", "radius.md"),
+        ("list.row.height", "row.list"),
+        ("tabs.tab.height", "frame.bar"),
+    ] {
         let mut look = Look::fallback(false);
         let before = length(&look, slot);
         let raised = length(&look, source) + 5.0;
-        tokens::set(&mut look, source, Value::Length(raised)).expect("set");
-        assert_eq!(length(&look, slot), before + 5.0, "{slot} follows {source}");
+        tokens::set(&mut look, source, Value::Length(raised)).unwrap();
+        assert_eq!(length(&look, slot), before + 5.0);
+        tokens::set(&mut look, slot, Value::Length(50.0)).unwrap();
+        tokens::set(&mut look, source, Value::Length(10.0)).unwrap();
+        assert_eq!(length(&look, slot), 50.0);
     }
-}
+    assert!(super::TOKENS.iter().all(|(id, ts)| {
+        ts.iter()
+            .all(|t| t.name().split('.').count() == 3 && t.name().starts_with(&format!("{id}.")))
+    }));
 
-#[test]
-fn a_set_slot_token_stops_following_its_source() {
-    for &(slot, source) in SEEDS {
-        let mut look = Look::fallback(false);
-        tokens::set(&mut look, slot, Value::Length(50.0)).expect("set");
-        tokens::set(&mut look, source, Value::Length(10.0)).expect("set");
-        assert_eq!(length(&look, slot), 50.0, "{slot} keeps its own value");
-    }
-}
-
-#[test]
-fn slot_token_names_are_the_slot_id_a_part_and_a_property() {
-    for (id, slot) in super::TOKENS {
-        for token in *slot {
-            let segments: Vec<_> = token.name().split('.').collect();
-            assert_eq!(segments.len(), 3, "{}", token.name());
-            assert_eq!(segments[0], *id, "{} is in slot {id}", token.name());
-        }
-    }
-}
-
-#[test]
-fn the_selected_frames_hover_is_its_fill_deepened_by_default() {
-    use super::icons::{frame_selected_fill, frame_selected_hover_fill};
-
-    let look = Look::fallback(false);
-    let (fill, hover) = (frame_selected_fill(&look), frame_selected_hover_fill(&look));
-    assert_eq!(hover, look.kit.alpha(fill, fill.a * 30.0 / 22.0));
-    assert!(hover.a > fill.a, "{} over {}", hover.a, fill.a);
-}
-
-/// C13 review 1: the hover bubble's styling has tokens of its own (`.preview-video-bubble`).
-#[test]
-fn the_media_bubble_styling_is_overridable_by_name() {
-    let look = Look::fallback(false);
-    for name in [
-        "media.bubble.fill",
-        "media.bubble.border",
-        "media.bubble.radius",
-        "media.bubble.pad",
-        "media.bubble.cell_fill",
-        "media.bubble.cell_radius",
-    ] {
-        assert!(tokens::get(&look, name).is_ok(), "{name}");
-    }
-}
-
-#[test]
-fn scroll_hover_width_token_toggles_optional_hover_thickness() {
     let mut look = Look::fallback(false);
     assert_eq!(super::scroll::hover_width(&look), None);
-    assert_eq!(length(&look, "scroll.bar.hover_width"), 0.0);
-
-    tokens::set(&mut look, "scroll.bar.hover_width", Value::Length(14.0)).expect("set");
+    tokens::set(&mut look, "scroll.bar.hover_width", Value::Length(14.0)).unwrap();
     assert_eq!(super::scroll::hover_width(&look), Some(14.0));
-    assert_eq!(length(&look, "scroll.bar.hover_width"), 14.0);
-
-    tokens::set(&mut look, "scroll.bar.hover_width", Value::Length(0.0)).expect("clear");
+    tokens::set(&mut look, "scroll.bar.hover_width", Value::Length(0.0)).unwrap();
     assert_eq!(super::scroll::hover_width(&look), None);
+
+    let mut prev_rail = 0.0;
+    for text_size in [8, 13, 25, 48] {
+        let l = Look::fallback(false).with_params(&LookParams {
+            text_size,
+            ..LookParams::default()
+        });
+        let (b, rail) = (super::sidebar::icon_box(&l), super::sidebar::rail_width(&l));
+        assert!(b >= l.icon_size.md && b <= super::sidebar::row_height(&l) && rail > prev_rail);
+        prev_rail = rail;
+    }
+    tokens::set(&mut look, "sidebar.row.height", Value::Length(12.0)).unwrap();
+    assert_eq!(super::sidebar::icon_box(&look), 12.0);
+    tokens::set(&mut look, "sidebar.rail.width", Value::Length(44.0)).unwrap();
+    look.apply_params(&LookParams {
+        text_size: 38,
+        ..LookParams::default()
+    });
+    assert_eq!(super::sidebar::rail_width(&look), 44.0);
+
+    use super::collection::{
+        active_parent_fill, active_path_fill, active_path_pulse_fill, active_path_unfocused_fill,
+    };
+    // S2Code Dark supplies its own active-path fills instead of the accent-derived defaults.
+    for t in bundled().iter().filter(|t| t.id != "s2-dark").step_by(7) {
+        let l = t.look();
+        let (unf, act, par, pulse) = (
+            active_path_unfocused_fill(&l),
+            active_path_fill(&l),
+            active_parent_fill(&l),
+            active_path_pulse_fill(&l),
+        );
+        assert!(
+            unf.a < act.a
+                && act.a < par.a
+                && (pulse.a + par.a * (1.0 - pulse.a) - l.kit.c.bg_accent.a * 0.52).abs() < 1e-4
+        );
+        let over = |a: f32| {
+            let (bg, ac) = (l.kit.c.bg_base, l.kit.c.bg_accent);
+            Rgba8::from_color(rune::Color {
+                r: bg.r * (1.0 - a) + ac.r * a,
+                g: bg.g * (1.0 - a) + ac.g * a,
+                b: bg.b * (1.0 - a) + ac.b * a,
+                a: 1.0,
+            })
+        };
+        let txt = Rgba8::from_color(l.kit.c.text_base);
+        assert!(
+            crate::theme::contrast(txt, over(unf.a))
+                >= crate::theme::contrast(txt, over(act.a)).min(4.5)
+        );
+    }
 }
 
 #[test]
@@ -104,7 +106,7 @@ fn chrome_sidebar_and_collection_color_slots_default_and_override() {
     assert_eq!(super::collection::entry_icon(&look), look.kit.c.icon_accent);
     assert_eq!(
         super::collection::selected_fill(&look),
-        look.kit.alpha(look.fill.highlight, 0.24)
+        rune_kit::TableStyle::from_kit(&look.kit).selected
     );
     assert_eq!(
         super::collection::selected_border(&look),

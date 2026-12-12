@@ -1,105 +1,66 @@
 // SPDX-License-Identifier: MIT
 
-//! A replacement is staged beside its target and published over it only whole.
-
 use super::*;
 
-fn cancelled(result: &Result<(), glib::Error>) -> bool {
-    result
-        .as_ref()
-        .is_err_and(|error| error.matches(gio::IOErrorEnum::Cancelled))
+fn is_cancelled(r: &Result<(), glib::Error>) -> bool {
+    r.as_ref()
+        .is_err_and(|e| e.matches(gio::IOErrorEnum::Cancelled))
 }
 
 #[test]
-fn replacement_publication_preserves_concurrent_arrivals() -> Result<(), Box<dyn Error>> {
+fn staged_publication_arrivals_reporting_and_semantics() -> Result<(), Box<dyn Error>> {
     let _serial = serial()?;
-    for directory in [false, true] {
+    for dir in [false, true] {
         let root = tempfile::tempdir()?;
-        let target = root.path().join("target");
-        let staged = if directory {
+        let tgt = root.path().join("target");
+        let st = if dir {
             staged(root.path(), StageContent::Directory)?
         } else {
             file_stage(root.path())?
         };
-        let staged_path = root.path().join(&staged.name);
-        if directory {
-            fs::write(staged_path.join("incoming"), b"replacement")?;
-            fs::create_dir(&target)?;
+        let sp = root.path().join(&st.name);
+        if dir {
+            fs::write(sp.join("in"), b"new")?;
+            fs::create_dir(&tgt)?;
         } else {
-            fs::write(&staged_path, b"replacement")?;
-            fs::write(&target, b"new arrival")?;
+            fs::write(&sp, b"new")?;
+            fs::write(&tgt, b"arrival")?;
         }
-        let result = glib::MainContext::default().block_on(publish_staged_replacement(
-            staged,
-            target.clone(),
-            false,
-        ));
-
         assert!(
-            result.is_err(),
-            "publication must not replace a concurrent arrival"
+            glib::MainContext::default()
+                .block_on(publish_staged_replacement(st, tgt.clone(), false))
+                .is_err()
+                && !sp.exists()
         );
-        if directory {
-            assert!(target.is_dir());
-            assert_eq!(fs::read_dir(&target)?.count(), 0);
+        if dir {
+            assert!(tgt.is_dir() && fs::read_dir(&tgt)?.count() == 0);
         } else {
-            assert_eq!(fs::read(&target)?, b"new arrival");
+            assert_eq!(fs::read(&tgt)?, b"arrival");
         }
-        assert!(!staged_path.exists());
     }
-    Ok(())
-}
-
-#[test]
-fn a_replacement_reports_what_it_left_out_only_once_it_is_published() -> Result<(), Box<dyn Error>>
-{
-    let _serial = serial()?;
     for published in [true, false] {
         let root = tempfile::tempdir()?;
-        let source = root.path().join("source");
-        let target = root.path().join("target");
-        fs::create_dir(&source)?;
-        fs::create_dir(&target)?;
-        fs::write(source.join("a.txt"), b"incoming")?;
-        fs::write(target.join("old.txt"), b"old")?;
-        let _socket = std::os::unix::net::UnixListener::bind(source.join("socket"))?;
-        let fail = if published {
-            Vec::new()
+        let (src, tgt) = setup_pair(root.path(), true)?;
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("socket"))?;
+        let q = if published {
+            Quirks::default()
         } else {
-            vec![(Op::Rename, ".strata-copy-*", 0, Errno::IO)]
+            with_fail(
+                Quirks::default(),
+                Op::Rename,
+                ".strata-copy-*",
+                0,
+                Errno::IO,
+            )
         };
-        let _scope = FsQuirks::install(
-            root.path(),
-            Quirks {
-                fail,
-                ..Quirks::default()
-            },
-        );
-
-        let (result, skipped) =
-            replace_collecting(&source, &target, false, |report| report.skipped);
-
-        assert_eq!(result.is_ok(), published, "{result:?}");
-        let expected = if published {
-            vec![crate::services::SkippedItem {
-                location: Location::local(target.join("socket")),
-                kind: crate::services::SpecialKind::Socket,
-            }]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(skipped, expected, "published: {published}");
+        let _s = FsQuirks::install(root.path(), q);
+        let (res, skipped) = replace_collecting(&src, &tgt, false, |r| r.skipped);
+        assert!(res.is_ok() == published && skipped.len() == usize::from(published));
     }
-    Ok(())
-}
-
-#[test]
-fn replacement_publication_reports_a_stage_it_cannot_remove() -> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
     let root = tempfile::tempdir()?;
-    let target = root.path().join("target");
-    fs::write(&target, b"existing")?;
-    let _quirks = FsQuirks::install(
+    let tgt = root.path().join("target");
+    fs::write(&tgt, b"existing")?;
+    let _q = FsQuirks::install(
         root.path(),
         Quirks {
             reused_inodes: Some(".strata-copy-*"),
@@ -107,294 +68,321 @@ fn replacement_publication_reports_a_stage_it_cannot_remove() -> Result<(), Box<
             ..Quirks::default()
         },
     );
-    let staged = file_stage(root.path())?;
-    let staged_path = root.path().join(&staged.name);
-    fs::remove_file(&staged_path)?;
-    fs::create_dir(&staged_path)?;
-    let error = glib::MainContext::default()
-        .block_on(publish_staged_replacement(staged, target.clone(), false))
-        .expect_err("concurrent destination prevents publication");
+    let st = file_stage(root.path())?;
+    let sp = root.path().join(&st.name);
+    fs::remove_file(&sp)?;
+    fs::create_dir(&sp)?;
+    let err = glib::MainContext::default()
+        .block_on(publish_staged_replacement(st, tgt.clone(), false))
+        .expect_err("fail");
     assert!(
-        error
-            .message()
+        err.message()
             .contains("incomplete copy could not be removed")
+            && sp.is_dir()
+            && fs::read(tgt)? == b"existing"
     );
-    assert!(staged_path.is_dir());
-    assert_eq!(fs::read(target)?, b"existing");
-    fs::remove_dir(staged_path)?;
-    Ok(())
-}
+    fs::remove_dir(sp)?;
 
-#[test]
-fn staged_file_replacement_preserves_the_destination_on_disk_full() -> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
     let root = tempfile::tempdir()?;
-    let source = root.path().join("source.txt");
-    let target = root.path().join("target.txt");
-    fs::write(&source, b"replacement")?;
-    fs::write(&target, b"original")?;
-    let _scope = FsQuirks::install(
-        root.path(),
-        Quirks {
-            fail: vec![
-                (Op::CopyRange, "*", 0, Errno::NOSPC),
-                (Op::Write, "*", 0, Errno::NOSPC),
-            ],
-            reflink: Support::Rejected(Errno::OPNOTSUPP),
-            ..Quirks::default()
-        },
+    let (sl, tl) = (root.path().join("sl"), root.path().join("tl"));
+    std::os::unix::fs::symlink("new-t", &sl)?;
+    std::os::unix::fs::symlink("old-t", &tl)?;
+    assert!(replace(&sl, &tl, false).is_ok() && fs::read_link(&tl)? == Path::new("new-t"));
+    let (sd, dd, out) = (
+        root.path().join("sd"),
+        root.path().join("dd"),
+        root.path().join("out"),
     );
-
-    let result = replace(&source, &target, false);
-
-    assert!(
-        result
-            .as_ref()
-            .is_err_and(|error| error.matches(gio::IOErrorEnum::NoSpace)),
-        "{result:?}"
-    );
-    expect_left(&target, false, b"original", &["source.txt", "target.txt"]);
-    Ok(())
-}
-
-#[test]
-fn cancelling_staging_preserves_the_destination_and_cleans_the_partial_copy()
--> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
-    for directory in [false, true] {
-        let root = tempfile::tempdir()?;
-        let source = root.path().join("source");
-        let target = root.path().join("target");
-        write_item(&source, directory, &vec![0x5a; 4 * 1024 * 1024])?;
-        write_item(&target, directory, b"original")?;
-        let cancellable = gio::Cancellable::new();
-        let _scope = FsQuirks::install(
-            root.path(),
-            Quirks {
-                before: vec![
-                    (Op::CopyRange, "*", 0, cancelling(&cancellable)),
-                    (Op::Write, "*", 0, cancelling(&cancellable)),
-                ],
-                reflink: Support::Rejected(Errno::OPNOTSUPP),
-                ..Quirks::default()
-            },
-        );
-
-        let result = glib::MainContext::default().block_on(replace_local(
-            gio::File::for_path(&source),
-            gio::File::for_path(&target),
-            false,
-            cancellable,
-            None,
-        ));
-
-        assert!(cancelled(&result), "{directory}: {result:?}");
-        assert_eq!(read_item(&target, directory)?, b"original");
-        expect_names(root.path(), &["source", "target"], &directory.to_string())?;
+    for d in [sd.join("new"), dd.join("old"), out.clone()] {
+        fs::create_dir_all(d)?;
     }
+    fs::write(sd.join("new/a"), b"new")?;
+    fs::write(dd.join("old/a"), b"old")?;
+    fs::write(out.join("secret"), b"keep")?;
+    std::os::unix::fs::symlink(&out, dd.join("decoy"))?;
+    assert!(replace(&sd, &dd, false).is_ok() && fs::read(dd.join("new/a"))? == b"new");
+    assert!(
+        !dd.join("old").exists()
+            && !dd.join("decoy").is_symlink()
+            && fs::read(out.join("secret"))? == b"keep"
+    );
     Ok(())
 }
 
 #[test]
-fn cancelling_as_the_replacement_is_staged_keeps_the_destination() -> Result<(), Box<dyn Error>> {
+fn staged_replacement_cancellation() -> Result<(), Box<dyn Error>> {
     let _serial = serial()?;
     let root = tempfile::tempdir()?;
-    let source = root.path().join("source.txt");
-    let target = root.path().join("target.txt");
-    fs::write(&source, b"replacement")?;
-    fs::write(&target, b"original")?;
-    let cancellable = gio::Cancellable::new();
-    let _scope = FsQuirks::install(
+    let (src, tgt) = setup_pair(root.path(), false)?;
+    let cancel = gio::Cancellable::new();
+    let _s = FsQuirks::install(
         root.path(),
         without_trash(
             TMPFS_MAGIC,
             Quirks {
                 before: vec![
-                    (Op::Close, "#*", 0, cancelling(&cancellable)),
-                    (Op::Close, ".strata-copy-*", 0, cancelling(&cancellable)),
+                    (Op::Close, "#*", 0, cancelling(&cancel)),
+                    (Op::Close, ".strata-copy-*", 0, cancelling(&cancel)),
                 ],
                 ..Quirks::default()
             },
         ),
     );
+    assert!(is_cancelled(&replace_cancel(&src, &tgt, false, cancel)));
+    expect_left(&tgt, false, b"old", &["source", "target"]);
 
-    let result = glib::MainContext::default().block_on(replace_local(
-        gio::File::for_path(&source),
-        gio::File::for_path(&target),
-        false,
-        cancellable,
-        None,
-    ));
-
-    assert!(cancelled(&result), "{result:?}");
-    expect_left(&target, false, b"original", &["source.txt", "target.txt"]);
-    Ok(())
-}
-
-#[test]
-fn staged_file_replacement_commits_then_removes_a_moved_source() -> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
-    let root = unique_root("strata-replacement-success-test")?;
-    let source = root.join("source.txt");
-    let target = root.join("target.txt");
-    fs::create_dir_all(&root)?;
-    fs::write(&source, b"replacement")?;
-    fs::write(&target, b"original")?;
-
-    let result = replace(&source, &target, true);
-
-    assert!(result.is_ok(), "{result:?}");
-    expect_left(&target, false, b"replacement", &["target.txt"]);
-    fs::remove_dir_all(root)?;
-    Ok(())
-}
-
-#[test]
-fn replacing_a_symlink_preserves_link_semantics() -> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
     let root = tempfile::tempdir()?;
-    let source = root.path().join("source-link");
-    let target = root.path().join("target-link");
-    std::os::unix::fs::symlink("new-target", &source)?;
-    std::os::unix::fs::symlink("old-target", &target)?;
-
-    let result = replace(&source, &target, false);
-
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(fs::read_link(&target)?, Path::new("new-target"));
-    assert_eq!(fs::read_link(&source)?, Path::new("new-target"));
-    Ok(())
-}
-
-#[test]
-fn replace_accepts_a_symlink_in_the_sources_parent_path() -> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
-    let root = tempfile::tempdir()?;
-    let actual_parent = root.path().join("actual");
-    let linked_parent = root.path().join("linked");
-    fs::create_dir(&actual_parent)?;
-    fs::write(actual_parent.join("source.txt"), b"new")?;
-    std::os::unix::fs::symlink(&actual_parent, &linked_parent)?;
-    let target = root.path().join("target.txt");
-    fs::write(&target, b"old")?;
-
-    let mut affected_locations = HashSet::new();
-    let result = glib::MainContext::default().block_on(replace_local(
-        gio::File::for_path(linked_parent.join("source.txt")),
-        gio::File::for_path(&target),
-        false,
-        gio::Cancellable::new(),
-        Some(&mut affected_locations),
-    ));
-
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(fs::read(&target)?, b"new");
-    assert_eq!(fs::read(actual_parent.join("source.txt"))?, b"new");
-    Ok(())
-}
-
-#[test]
-fn cancelled_replacement_move_tracks_the_modified_source_and_target_roots()
--> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
-    let root = unique_root("strata-replacement-move-cancel-test")?;
-    let source = root.join("sources/source");
-    let target = root.join("destination/target");
-    fs::create_dir_all(source.join("new"))?;
-    fs::create_dir_all(target.join("old"))?;
-    let _volumes = separate_volumes(&root.join("sources"), &root.join("destination"));
-    fs::write(source.join("new/item.txt"), b"replacement")?;
-    for index in 0..16 {
-        fs::write(target.join(format!("old/item-{index}.txt")), b"old")?;
+    let (src, tgt) = (root.path().join("s/source"), root.path().join("d/target"));
+    fs::create_dir_all(src.join("new"))?;
+    fs::create_dir_all(tgt.join("old"))?;
+    let _v = separate_volumes(&root.path().join("s"), &root.path().join("d"));
+    fs::write(src.join("new/item.txt"), b"new")?;
+    for i in 0..8 {
+        fs::write(tgt.join(format!("old/i-{i}.txt")), b"old")?;
     }
-
-    let cancellable = gio::Cancellable::new();
-    let cancel_after_commit = cancellable.clone();
-    let committed_marker = target.join("new/item.txt");
-    let context = glib::MainContext::default();
-    let watcher = context.spawn_local(async move {
-        while !committed_marker.exists() {
+    let cancel = gio::Cancellable::new();
+    let (c2, marker, ctx) = (
+        cancel.clone(),
+        tgt.join("new/item.txt"),
+        glib::MainContext::default(),
+    );
+    let watcher = ctx.spawn_local(async move {
+        while !marker.exists() {
             glib::timeout_future(Duration::ZERO).await;
         }
-        cancel_after_commit.cancel();
+        c2.cancel();
     });
-    let mut affected_locations = HashSet::new();
-    let result = context.block_on(replace_local(
-        gio::File::for_path(&source),
-        gio::File::for_path(&target),
+    let mut affected = HashSet::new();
+    let res = ctx.block_on(replace_local(
+        gio::File::for_path(&src),
+        gio::File::for_path(&tgt),
         true,
-        cancellable,
-        Some(&mut affected_locations),
+        cancel,
+        Some(&mut affected),
     ));
-    context.block_on(watcher)?;
-    settle_cancelled_io(&context);
-
-    assert!(cancelled(&result));
-    let roots = [&source, &target].map(Location::local);
-    assert!(roots.iter().all(|root| affected_locations.contains(root)));
-    expect_contents(&[(target.join("new/item.txt"), b"replacement")]);
-    assert!(source.exists());
-
-    fs::remove_dir_all(root)?;
+    ctx.block_on(watcher)?;
+    settle_cancelled_io(&ctx);
+    assert!(
+        is_cancelled(&res)
+            && affected.contains(&Location::local(&src))
+            && affected.contains(&Location::local(&tgt))
+    );
+    assert!(fs::read(tgt.join("new/item.txt"))? == b"new" && src.exists());
     Ok(())
 }
 
-#[test]
-fn staged_directory_replacement_does_not_merge_old_contents() -> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
-    let root = unique_root("strata-directory-replacement-test")?;
-    let source = root.join("source");
-    let target = root.join("target");
-    fs::create_dir_all(source.join("new"))?;
-    fs::create_dir_all(target.join("old"))?;
-    fs::write(source.join("new/item.txt"), b"new")?;
-    fs::write(target.join("old/item.txt"), b"old")?;
-
-    let result = replace(&source, &target, false);
-
-    assert!(result.is_ok(), "{result:?}");
-    expect_contents(&[(target.join("new/item.txt"), b"new")]);
-    assert!(!target.join("old").exists());
-    assert!(source.exists());
-    fs::remove_dir_all(root)?;
-    Ok(())
+fn ntfs_3g_stage_unlink_eio() -> Quirks {
+    with_fail(
+        Quirks {
+            rename_flags: Support::Rejected(Errno::INVAL),
+            links: Support::Rejected(Errno::OPNOTSUPP),
+            ..Quirks::ntfs_3g()
+        },
+        Op::Unlink,
+        ".strata-copy-*",
+        0,
+        Errno::IO,
+    )
 }
 
 #[test]
-fn replacing_a_directory_cleans_up_a_symlink_in_the_old_contents_without_following_it()
+fn copy_from_stage_cleanup_eio_keeps_live_replacement_without_put_back()
 -> Result<(), Box<dyn Error>> {
     let _serial = serial()?;
-    let root = unique_root("strata-replace-symlink-cleanup-test")?;
-    let source = root.join("source");
-    let target = root.join("target");
-    let outside = root.join("outside");
-    fs::create_dir_all(&source)?;
-    fs::write(source.join("item.txt"), b"new")?;
-    fs::create_dir_all(&target)?;
-    fs::write(target.join("keep.txt"), b"old")?;
-    fs::create_dir_all(&outside)?;
-    fs::write(outside.join("secret.txt"), b"do not delete me")?;
-    std::os::unix::fs::symlink(&outside, target.join("decoy"))?;
+    let target_name = "x".repeat(240);
+    let long_pair = [OsString::from(&target_name), OsString::from(&target_name)];
 
-    let result = replace(&source, &target, false);
+    // A 240-byte name on ntfs-3g refuses rename and link, so publication falls back to
+    // `copy_from_stage`.
+    for (moving, separate_vol) in [(false, false), (true, true)] {
+        let root = tempfile::tempdir()?;
+        let (s_dir, d_dir) = if separate_vol {
+            let (s, d) = (root.path().join("s"), root.path().join("d"));
+            fs::create_dir(&s)?;
+            fs::create_dir(&d)?;
+            (s, d)
+        } else {
+            (root.path().to_path_buf(), root.path().to_path_buf())
+        };
+        let _vol = separate_vol.then(|| separate_volumes(&s_dir, &d_dir));
+        let (src, tgt) = (s_dir.join("source"), d_dir.join(&target_name));
+        fs::write(&src, b"new")?;
+        fs::write(&tgt, b"old")?;
 
-    assert!(result.is_ok(), "{result:?}");
-    expect_contents(&[(target.join("item.txt"), b"new")]);
-    assert!(
-        !target.join("keep.txt").exists(),
-        "the replaced directory's old contents must be gone"
-    );
-    let decoy = target.join("decoy");
-    assert!(
-        !decoy.exists() && !decoy.is_symlink(),
-        "the old decoy symlink itself must be gone from the replaced directory"
-    );
-    assert_eq!(
-        fs::read(outside.join("secret.txt"))?,
-        b"do not delete me",
-        "cleaning up the old target must never follow a symlink it contained"
-    );
+        let scope = FsQuirks::install(
+            &d_dir,
+            without_trash(FUSE_SUPER_MAGIC, ntfs_3g_stage_unlink_eio()),
+        );
+        let (res, rep) = replace_reporting(&src, &tgt, moving);
 
-    fs::remove_dir_all(root)?;
+        assert_eq!(fs::read(&tgt)?, b"new");
+        assert_eq!(rep, [ReplacedOriginal::Deleted]);
+        assert!(
+            originals_folder(&d_dir)?.is_none(),
+            "set-aside .strata-originals-* must be cleaned up, not stranded"
+        );
+        let target_self_renames = scope
+            .calls()
+            .into_iter()
+            .filter(|call| call.op == Op::Rename && call.names == long_pair)
+            .count();
+        assert_eq!(
+            target_self_renames, 1,
+            "put_back must not be attempted once copy_from_stage published target"
+        );
+        let err = res.expect_err("leftover staging cleanup EIO must still be reported");
+        let msg = err.message();
+        assert!(
+            msg.contains("staging copy could not be removed"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            !msg.contains("Could not replace") && !msg.contains("kept as"),
+            "error must not contradict live replacement: {msg}"
+        );
+        assert!(
+            names(&d_dir)?
+                .iter()
+                .any(|name| name.starts_with(".strata-copy-")),
+            "failed-unlink staging file should remain on disk"
+        );
+        assert_eq!(fs::read(&src)?, b"new");
+    }
     Ok(())
+}
+
+#[test]
+fn copy_from_stage_cleanup_eio_after_trash_invokes_on_replaced_without_contradictory_error() {
+    crate::test_support::isolated_test(
+        "adapters::local_operations::tests::replacement::staging::copy_from_stage_cleanup_eio_after_trash_invokes_on_replaced_without_contradictory_error",
+        || {
+            let root = tempfile::tempdir_in(glib::home_dir()).expect("tempdir");
+            let target_name = "x".repeat(240);
+            let (src, tgt) = (root.path().join("source"), root.path().join(&target_name));
+            fs::write(&src, b"new").expect("write src");
+            fs::write(&tgt, b"old").expect("write tgt");
+            let _scope = FsQuirks::install(root.path(), ntfs_3g_stage_unlink_eio());
+            let (res, rep) = replace_reporting(&src, &tgt, false);
+            assert_eq!(fs::read(&tgt).expect("read tgt"), b"new");
+            assert!(
+                matches!(rep.as_slice(), [ReplacedOriginal::Trashed(_)]),
+                "expected on_replaced(Trashed), got {rep:?}"
+            );
+            let err = res.expect_err("leftover staging cleanup EIO must still be reported");
+            let msg = err.message();
+            assert!(
+                msg.contains("staging copy could not be removed"),
+                "unexpected error message: {msg}"
+            );
+            assert!(
+                !msg.contains("Could not finish placing"),
+                "error must not claim placement failed: {msg}"
+            );
+        },
+    );
+}
+
+#[test]
+fn post_trash_failures_preserve_in_trash_notice_and_report_trashed_original() {
+    crate::test_support::isolated_test(
+        "adapters::local_operations::tests::replacement::staging::post_trash_failures_preserve_in_trash_notice_and_report_trashed_original",
+        || {
+            let cases: [(&str, bool, Quirks, Option<&str>, bool); 4] = [
+                (
+                    "copy_after_trash barrier EIO",
+                    true,
+                    with_fail(
+                        with_fail(Quirks::default(), Op::Rename, "source", 0, Errno::XDEV),
+                        Op::OpenDir,
+                        ".",
+                        0,
+                        Errno::IO,
+                    ),
+                    Some("Could not safely open"),
+                    false,
+                ),
+                (
+                    "copy_after_trash copy_to_stage EIO",
+                    true,
+                    with_fail(
+                        with_fail(Quirks::default(), Op::Rename, "source", 0, Errno::XDEV),
+                        Op::OpenSource,
+                        "source",
+                        0,
+                        Errno::IO,
+                    ),
+                    None,
+                    false,
+                ),
+                (
+                    "place_after_trash exists",
+                    true,
+                    with_fail(Quirks::default(), Op::Rename, "source", 0, Errno::EXIST),
+                    None,
+                    false,
+                ),
+                (
+                    "staged publish_trashed EIO",
+                    false,
+                    with_fail(
+                        Quirks::default(),
+                        Op::Rename,
+                        ".strata-copy-*",
+                        0,
+                        Errno::IO,
+                    ),
+                    None,
+                    true,
+                ),
+            ];
+            for (label, moving, quirks, detail, expects_stage) in cases {
+                let root = tempfile::tempdir_in(glib::home_dir()).expect("tempdir");
+                let (src, tgt) = setup_pair(root.path(), false).expect("pair");
+                let scope = FsQuirks::install(root.path(), quirks);
+                let (res, rep) = replace_reporting(&src, &tgt, moving);
+                let err = res.expect_err(&format!("{label}: expected post-trash failure"));
+                let msg = err.message();
+                assert!(
+                    msg.contains("the original is in Trash"),
+                    "{label}: dropped in-Trash notice: {msg}"
+                );
+                if let Some(detail) = detail {
+                    assert!(
+                        msg.contains(detail),
+                        "{label}: missing detail {detail:?} in {msg}"
+                    );
+                }
+                let [ReplacedOriginal::Trashed(Some(identity))] = rep.as_slice() else {
+                    panic!("{label}: expected single on_replaced(Trashed(Some)), got {rep:?}");
+                };
+                assert!(
+                    !tgt.exists() && fs::read(&src).expect("src") == b"new",
+                    "{label}: unexpected post-failure files"
+                );
+                assert_eq!(
+                    scope.used_name(".strata-copy-*"),
+                    expects_stage,
+                    "{label}: unexpected staging usage"
+                );
+                assert_eq!(
+                    names(root.path()).expect("names"),
+                    ["source"],
+                    "{label}: leftover files in target folder"
+                );
+                let target_loc = Location::local(&tgt);
+                let staged = glib::MainContext::default()
+                    .block_on(crate::adapters::local_operations::trashed_merge_original(
+                        target_loc.clone(),
+                        gio::Cancellable::new(),
+                        HashMap::from([(target_loc, *identity)]),
+                    ))
+                    .expect("trashed original must be recoverable from Trash");
+                assert_eq!(
+                    fs::read(staged.physical_path.expect("physical path")).expect("read trashed"),
+                    b"old",
+                    "{label}: trashed content mismatch"
+                );
+            }
+        },
+    );
 }

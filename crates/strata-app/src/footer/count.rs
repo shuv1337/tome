@@ -2,9 +2,12 @@
 
 use std::{collections::HashSet, rc::Rc};
 
-use strata_components::footer::{
-    Count, CountWords, DETAILED_SELECTION, FilterCounts, Listing, Selected, SelectionDetails,
-    SingleSelection, summary,
+use strata_components::{
+    collection::element::Announcement,
+    footer::{
+        Count, CountWords, DETAILED_SELECTION, FilterCounts, Listing, Selected, SelectionDetails,
+        SingleSelection, summary,
+    },
 };
 use strata_core::{
     i18n::{count, file_size, integer, list, tr},
@@ -193,18 +196,25 @@ fn single_entry(
         return None;
     };
     let entry = browser.entry_at(depth, *position)?;
+    Some(single_selection(entry, show_modified))
+}
+
+pub(super) fn single_selection(entry: FileEntry, show_modified: bool) -> SingleSelection {
     let is_directory = entry.is_directory();
     let size = match entry.size {
         MetadataValue::Known(bytes) => Some(bytes),
         _ => None,
     };
-    let modified = show_modified.then(|| strata_core::util::modified_date(&entry));
-    Some(SingleSelection {
+    let modified = (show_modified
+        && matches!(entry.modified_unix_seconds, MetadataValue::Known(_)))
+    .then(|| strata_core::util::modified_date(&entry))
+    .filter(|date| !date.is_empty() && date != "—");
+    SingleSelection {
         name: entry.display_name,
         is_directory,
         size,
         modified,
-    })
+    }
 }
 
 /// The selection's kinds and the selected files' known sizes.
@@ -279,5 +289,15 @@ fn words() -> CountWords {
             rust_i18n::t!(" (%{size} known; size incomplete)", size = size).into_owned()
         }),
         size_unavailable: tr(" (size unavailable)"),
+    }
+}
+
+/// Localized live-region announcement for multi-item selection changes in file listings.
+pub(crate) fn selection_announcement(a: &Announcement) -> String {
+    if a.selected > 1 {
+        let items = count("items", a.selected);
+        rust_i18n::t!("%{items} selected", items = items).into_owned()
+    } else {
+        String::new()
     }
 }

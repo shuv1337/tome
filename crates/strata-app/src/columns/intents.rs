@@ -12,13 +12,13 @@ use strata_components::{
     },
     columns::ColumnsIntent,
     contract::{
-        EntryId, Point,
+        Direction, EntryId, Point,
         dnd::{DropAction, DropHover, DropOffer, DropZone, Dropped, URI_LIST},
     },
 };
 use strata_core::model::{FileEntry, Location};
 
-use super::Input;
+use super::{Input, StripHover};
 use crate::{
     App,
     commands::{self, On},
@@ -52,7 +52,13 @@ impl App {
             Activation::Key => self.browser.activate(depth, position),
             _ => {
                 crate::preview::note_click_opening(self, depth, position);
-                self.browser.activate(depth, position);
+                if let Some(hold) = self.columns.location_hold.take() {
+                    shell::tabs::navigate_held_location(self, hold, depth, tx, |app| {
+                        app.browser.activate(depth, position);
+                    });
+                } else {
+                    self.browser.activate(depth, position);
+                }
             }
         }
     }
@@ -142,6 +148,9 @@ impl App {
 
     fn collection(&mut self, depth: usize, intent: Intent, tx: &mut Tx) {
         if let Intent::BeginDrag { ids, .. } = intent {
+            if let Some(hold) = self.columns.location_hold.take() {
+                shell::tabs::release_pressed_location_hold(self, hold, tx);
+            }
             let entries: Vec<_> = ids
                 .into_iter()
                 .filter_map(|id| self.entry_at((depth, id)))
@@ -158,6 +167,11 @@ impl App {
                 crate::chooser::clicked_entry_in_chooser(self);
                 self.clicked(depth, id);
             }
+            Intent::BlankPress => crate::preview::dismiss_for_blank_press(self, tx),
+            Intent::Reclicked { id } => {
+                let entry = self.entry_at((depth, id));
+                crate::preview::follow_reclick(self, depth, entry, tx);
+            }
             Intent::OpenInNew { id, window } => self.open_in_new((depth, id), window, tx),
             Intent::Reveal { id } => self.reveal((depth, id), tx),
             // A slow second click on the entry.
@@ -173,17 +187,42 @@ impl App {
             Intent::Other(other) if other.downcast_ref::<NothingToSelect>().is_some() => {
                 crate::tenxer::flash_nothing_to_select(self, tx);
             }
+            Intent::Edge(Direction::Up) if !filter::edge_up(self, depth, tx) => {
+                crate::pane_header::focus_column_from_listing(self, depth, tx);
+            }
             _ => {}
         }
     }
 }
 
 pub(super) fn heard(app: &mut App, intent: ColumnsIntent, tx: &mut Tx) {
+    if let ColumnsIntent::FolderPressStarted { depth, id } = intent {
+        if !app.columns.shows_hits(depth) {
+            app.columns.location_hold = Some(shell::tabs::hold_location(app));
+            if let Some(position) = app.columns.position(depth, id) {
+                crate::preview::note_press_opening(app, depth, position);
+            }
+        }
+        return;
+    }
+    if matches!(intent, ColumnsIntent::FolderPressEnded) {
+        if let Some(hold) = app.columns.location_hold.take() {
+            app.columns.publish(&app.browser, Some(Input::Pointer));
+            shell::tabs::release_pressed_location_hold(app, hold, tx);
+            crate::preview::clear_press_opening(app);
+            shell::settle(app, tx);
+        }
+        return;
+    }
     let input = match tx.by_keys() {
-        true => Input::Keys {
-            extending: tx.mods().shift,
-            rested: matches!(intent, ColumnsIntent::Cursor { .. }),
-        },
+        true => {
+            app.columns.clear_location_hold();
+            shell::tabs::cancel_location_hold(app, tx);
+            Input::Keys {
+                extending: tx.mods().shift,
+                rested: matches!(intent, ColumnsIntent::Cursor { .. }),
+            }
+        }
         false => Input::Pointer,
     };
     app.columns
@@ -192,19 +231,26 @@ pub(super) fn heard(app: &mut App, intent: ColumnsIntent, tx: &mut Tx) {
     match intent {
         ColumnsIntent::Collection { depth, intent } => app.collection(depth, intent, tx),
         ColumnsIntent::EnterFolder { depth, id } if app.columns.shows_hits(depth) => {
-            filter::open_hit(app, depth, id);
+            filter::open_hit(app, depth, id, tx);
         }
         ColumnsIntent::EnterFolder { depth, id } => app.enter(depth, id),
         ColumnsIntent::CloseFrom(depth) => app.browser.close_column(depth),
         // The user picked among a filter's results: Enter follows the pick from now on.
         ColumnsIntent::Cursor { depth, .. } | ColumnsIntent::Selection { depth }
-            if app.columns.shows_hits(depth) =>
+            if app.columns.shows_hits(depth) || filter::shows_in_place(app, depth) =>
         {
             filter::picked(app);
         }
         // Published above, and with it the active column a key moved the keyboard to.
         ColumnsIntent::Cursor { .. } | ColumnsIntent::Selection { .. } => {}
-        ColumnsIntent::Active { .. } => crate::preview::follow_active_column(app, tx),
+        ColumnsIntent::Active { depth } => {
+            // A press's selection handover can focus the pressed column in the browser
+            // while the view's active column stays put, so `publish` never re-points it.
+            if app.browser.active_depth() != Some(depth) {
+                app.browser.set_active_column(depth);
+            }
+            crate::preview::follow_active_column(app, tx);
+        }
         ColumnsIntent::HeaderMenu { depth, anchor } => {
             let folder = Request {
                 depth,
@@ -287,15 +333,36 @@ fn strip_dropped(app: &mut App, dropped: Dropped, tx: &mut Tx) {
     }
 }
 
+fn offer_has_uris(offer: &DropOffer) -> bool {
+    offer.uris.is_some() || offer.offers(URI_LIST)
+}
+
 fn strip_hover(app: &mut App, hover: DropHover, offer: &DropOffer, tx: &mut Tx) {
-    app.columns.strip_refused = (hover == DropHover::Rejecting).then(|| offer.offers(URI_LIST));
-    if hover == DropHover::Left {
-        strip_over(app, None, tx);
+    let uri_list = offer_has_uris(offer);
+    app.columns.strip_hover = match hover {
+        DropHover::Left => StripHover::Idle,
+        DropHover::Accepting => StripHover::Accepting { uri_list },
+        DropHover::Rejecting => StripHover::Rejecting { uri_list },
+    };
+    match app.columns.strip_hover {
+        StripHover::Idle
+        | StripHover::Accepting { uri_list: false }
+        | StripHover::Rejecting { uri_list: false } => {
+            strip_over(app, None, tx);
+        }
+        StripHover::Rejecting { uri_list: true } => {
+            for depth in 0..app.columns.state.len() {
+                if let Some(col) = app.columns.state.column_mut(depth) {
+                    col.collection.set_drop_over(None);
+                }
+            }
+        }
+        StripHover::Accepting { uri_list: true } => {}
     }
 }
 
 fn strip_move(app: &mut App, point: PointerEvent, tx: &mut Tx) {
-    if app.columns.strip_refused != Some(false) {
+    if app.columns.strip_hover.uri_list() {
         strip_over(app, Some(Point::new(point.window_x, point.window_y)), tx);
     } else {
         tx.live_only();
@@ -303,8 +370,12 @@ fn strip_move(app: &mut App, point: PointerEvent, tx: &mut Tx) {
 }
 
 fn strip_over(app: &mut App, at: Option<Point>, tx: &mut Tx) {
+    let accepted = matches!(
+        app.columns.strip_hover,
+        StripHover::Accepting { uri_list: true }
+    );
     let target = at
-        .filter(|_| app.columns.strip_refused.is_none())
+        .filter(|_| accepted)
         .and_then(|window| super::view(app).drop_target_at(app, window));
     let mut wake = app.columns.state.drag_over(at);
     for depth in 0..app.columns.state.len() {
@@ -339,9 +410,9 @@ pub(crate) fn spring_open(app: &mut App, depth: usize, id: EntryId, tx: &mut Tx)
     shell::settle(app, tx);
 }
 
-pub(super) fn clicked_open(app: &mut App, (depth, id): At) {
+pub(super) fn clicked_open(app: &mut App, (depth, id): At, tx: &mut Tx) {
     if app.columns.shows_hits(depth) {
-        filter::open_hit(app, depth, id);
+        filter::open_hit(app, depth, id, tx);
         return;
     }
     if let Some(position) = app.columns.position(depth, id) {

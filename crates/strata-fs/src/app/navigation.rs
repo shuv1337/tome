@@ -108,6 +108,7 @@ pub struct ColumnState {
     request_id: RequestId,
     select_first_on_load: bool,
     preferred_on_load: Option<Location>,
+    preferred_fallback_position: Option<usize>,
     open_child_on_load: Option<Location>,
     reload_cursor: Option<usize>,
     // Auto-selection must not redirect paste into the first folder.
@@ -153,6 +154,7 @@ pub struct NavigationState {
     preferences: ViewPreferences,
     folder_sorts: Option<FolderSortResolver>,
     selection_commit: bool,
+    selection_revision: u64,
     selectionless_removals: HashSet<Location>,
     preserve_fill_on_removal: bool,
     visual: Option<VisualRange>,
@@ -207,6 +209,14 @@ impl NavigationState {
 
     pub fn can_delete_at(&self, depth: usize) -> Option<bool> {
         self.columns.get(depth)?.can_delete
+    }
+
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
+    pub(super) fn bump_selection_revision(&mut self) {
+        self.selection_revision = self.selection_revision.wrapping_add(1);
     }
 
     pub fn begin_peek(
@@ -312,6 +322,10 @@ impl NavigationState {
     pub fn active_child_position(&self, depth: usize) -> Option<usize> {
         let child = &self.columns.get(depth + 1)?.location;
         self.columns.get(depth)?.location_position(child)
+    }
+
+    pub fn location_position(&self, depth: usize, location: &Location) -> Option<usize> {
+        self.columns.get(depth)?.location_position(location)
     }
 
     pub fn cursor_entry(&self, depth: usize) -> Option<FileEntry> {

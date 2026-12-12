@@ -218,9 +218,29 @@ fn listed_entry(
     Some(entry_from_info(child, info))
 }
 
+fn entry_display_name(native: bool, native_name: &OsStr, info: &gio::FileInfo) -> String {
+    if native && !native_name.is_empty() {
+        native_name.to_string_lossy().into_owned()
+    } else {
+        info.display_name().to_string()
+    }
+}
+
+/// The info's file type, or `Unknown` when GIO answered without one, as it does for an entry
+/// whose stat was refused for permission.
+pub(super) fn info_file_type(info: &gio::FileInfo) -> gio::FileType {
+    if info.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_TYPE) {
+        info.file_type()
+    } else {
+        gio::FileType::Unknown
+    }
+}
+
 fn entry_from_info(location: Location, info: gio::FileInfo) -> FileEntry {
+    let native = location.native_path().is_some();
+    let file_type = info_file_type(&info);
     let location = if matches!(
-        info.file_type(),
+        file_type,
         gio::FileType::Shortcut | gio::FileType::Mountable
     ) {
         info.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI)
@@ -229,8 +249,13 @@ fn entry_from_info(location: Location, info: gio::FileInfo) -> FileEntry {
     } else {
         location
     };
-    let native_name = info.name().into_os_string();
-    let kind = match (info.file_type(), info_is_symlink(&info)) {
+    let native_name = if info.has_attribute(gio::FILE_ATTRIBUTE_STANDARD_NAME) {
+        info.name().into_os_string()
+    } else {
+        OsString::new()
+    };
+    let display_name = entry_display_name(native, &native_name, &info);
+    let kind = match (file_type, info_is_symlink(&info)) {
         (gio::FileType::Directory, true) => EntryKind::DirectorySymbolicLink,
         (gio::FileType::Regular, true) => EntryKind::FileSymbolicLink,
         // GVfs browse entries must use directory navigation, including mount-and-retry,
@@ -267,7 +292,7 @@ fn entry_from_info(location: Location, info: gio::FileInfo) -> FileEntry {
         thumbnail_path: trash_thumbnail_path(&location, &info),
         location,
         native_name,
-        display_name: info.display_name().to_string(),
+        display_name,
         kind,
         size,
         modified_unix_seconds,
@@ -496,8 +521,8 @@ impl FileSource for LocalFileSource {
         crate::model::administrator_access_available()
     }
 
-    fn supports_metadata_fill(&self, _location: &Location) -> bool {
-        true
+    fn supports_metadata_fill(&self, location: &Location) -> bool {
+        !location.is_administrator()
     }
 
     fn fill_metadata(

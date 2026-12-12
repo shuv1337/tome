@@ -107,7 +107,9 @@ impl Member for Fake {
     fn file_dialog_open(&self) -> bool { false }
     fn resolve_file_dialog(&mut self, _: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> { Ok(()) }
     fn resolve_file_dialog_files(&mut self, _: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> { Ok(()) }
-    fn render(&mut self, _: &Gpu, _: &Slot, _: (u32, u32), _: f64, _: f64, _: Instant) {}
+    fn user_presence_open(&self) -> bool { false }
+    fn resolve_user_presence(&mut self, _: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError> { Ok(()) }
+    fn render(&mut self, _: &Gpu, _: &Slot, _: (u32, u32), _: f64, _: f64, _: Instant) -> Result<(), String> { Ok(()) }
     fn flush_interaction(&mut self) {}
     fn backdrop_dark(&self) -> Option<bool> { None }
     fn tree(&self, _: f64) -> serde_json::Value { serde_json::Value::Null }
@@ -121,7 +123,10 @@ fn two_windows() -> (Desk, Log) {
     let members: Vec<Box<dyn Member>> = (0..2)
         .map(|i| Box::new(Fake { i, frame: [i as f32 * 100.0, 0.0, 100.0, 100.0], visible: true, log: log.clone() }) as Box<dyn Member>)
         .collect();
-    let desk = Desk { members, z: vec![0, 1], focus: Focus::of(Some(1), true), pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0 };
+    let desk = Desk {
+        members, opened_on_frame: vec![None; 2], z: vec![0, 1], focus: Focus::of(Some(1), true),
+        pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0, script_prefs: Default::default(),
+    };
     (desk, log)
 }
 
@@ -318,6 +323,199 @@ fn virtual_desktop_window_follows_fit_content_height_and_resize_window() {
 }
 
 #[test]
+fn bottom_anchored_fit_content_height_keeps_bottom_edge_fixed_across_spring_and_retarget() {
+    use crate::{App, AppSpec, El, ResizeAnchor, WindowOptions, WindowSpec, col, el};
+    fn view(rows: &usize, _: &mut crate::Cx<usize>) -> El {
+        col().key("root").w_full()
+            .children((0..*rows).map(|i| el().key(format!("row{i}")).size(100.0, 40.0)))
+            .child(el().key("query").size(100.0, 50.0))
+    }
+    let app = App::new(AppSpec::new("launcher", (400.0, 300.0), || 1usize, view))
+        .window_options(WindowOptions { position: Some((200, 700)), ..Default::default() })
+        .fit_content_height()
+        .resize_anchor(ResizeAnchor::Bottom);
+    let mut w = Window::new(WindowSpec::from_app("launcher", app), None, &Args::default(), true, true, 1.0);
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    w.start(&desktop);
+    assert_eq!(w.frame(), [200.0, 700.0, 400.0, 90.0]);
+    let pinned_bottom = w.frame()[1] + w.frame()[3];
+    assert_eq!(pinned_bottom, 790.0);
+
+    w.advance(0.0);
+    // Grow from 1 row (90 pt) to 5 rows (250 pt) on a spring: every intermediate frame must keep bottom == 790.
+    w.rt_mut::<usize>().update(|rows, tx| { *rows = 5; tx.animated(); });
+    let mut saw_mid = false;
+    for step in 0..15 {
+        w.advance(1.0 / 60.0);
+        let f = w.frame();
+        if f[3] > 90.0 && f[3] < 250.0 { saw_mid = true; }
+        assert!(((f[1] + f[3]) - pinned_bottom).abs() < 1e-3, "step {step} drifted bottom: {f:?}");
+    }
+    assert!(saw_mid, "expected animated intermediate height before retarget");
+
+    // Retarget mid-flight to 2 rows (130 pt): bottom still stays pinned at 790 through settle.
+    w.rt_mut::<usize>().update(|rows, tx| { *rows = 2; tx.animated(); });
+    for step in 0..120 {
+        w.advance(1.0 / 60.0);
+        let f = w.frame();
+        assert!(((f[1] + f[3]) - pinned_bottom).abs() < 1e-3, "retarget step {step} drifted bottom: {f:?}");
+    }
+    assert_eq!(w.frame(), [200.0, 660.0, 400.0, 130.0]);
+
+    // Switching anchor dynamically with Tx::set_resize_anchor in the same turn as resize_window_instant applies immediately.
+    w.rt_mut::<usize>().update(|_, tx| {
+        tx.set_resize_anchor(ResizeAnchor::TopRight);
+        tx.resize_window_instant((300.0, 130.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame(), [300.0, 660.0, 300.0, 130.0], "TopRight kept right edge at 600 and top at 660");
+}
+
+#[test]
+fn virtual_desktop_window_applies_size_limits_before_resize_and_persists_across_reopen() {
+    use crate::{App, AppSpec, WindowOptions, WindowSpec, el};
+    let handle = crate::WindowHandle::new("device");
+    let mut spec = AppSpec::new("device", (420.0, 560.0), || (), |_, _| el().size(100.0, 100.0));
+    spec.min_size = Some((420.0, 560.0));
+    let app = App::new(spec)
+        .keep_running()
+        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() });
+    let mut w = Window::new(WindowSpec::from_app("device", app), Some(handle.clone()), &Args::default(), true, true, 1.0);
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    w.start(&desktop);
+    w.advance(0.0);
+    assert_eq!(w.frame()[2..4], [420.0, 560.0]);
+
+    // Before lowering limits, resize_window_instant clamps to AppSpec::min_size (420x560).
+    w.rt_mut::<()>().update(|_, tx| tx.resize_window_instant((200.0, 240.0)));
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [420.0, 560.0], "open-time floor must clamp resize before limits change");
+
+    // Lowering limits and resizing in the SAME turn reaches 200x240 immediately.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(Some((200.0, 240.0)), None);
+        tx.resize_window_instant((200.0, 240.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [200.0, 240.0], "same-turn set_window_size_limits must apply before resize clamp");
+
+    // Raising min and setting max clamps both directions.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(Some((300.0, 320.0)), Some((500.0, 600.0)));
+        tx.resize_window_instant((800.0, 900.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [500.0, 600.0], "max limit must cap resize");
+
+    // Clearing both limits (None, None) removes the floor instead of reverting to 420x560.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(None, None);
+        tx.resize_window_instant((120.0, 140.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [120.0, 140.0], "clearing limits removes both floor and ceiling");
+
+    // WindowHandle::set_size_limits queues before WindowHandle::resize_instant and persists across close/reopen.
+    handle.set_size_limits(Some((260.0, 280.0)), Some((400.0, 420.0)));
+    handle.resize_instant((100.0, 100.0));
+    let _ = w.drain(&desktop, 0.1);
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [260.0, 280.0], "WindowHandle::set_size_limits must apply before resize");
+
+    handle.close();
+    let _ = w.drain(&desktop, 0.2);
+    assert!(!w.visible());
+    handle.open();
+    handle.resize_instant((100.0, 100.0));
+    let _ = w.drain(&desktop, 0.3);
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert!(w.visible());
+    assert_eq!(w.frame()[2..4], [260.0, 280.0], "runtime size limits must persist across close and reopen");
+}
+
+#[test]
+fn virtual_desktop_centered_opens_at_center_window_position_without_moving_default() {
+    use crate::{App, AppSpec, WindowSpec, col, el};
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    let display = desktop.primary().frame.map(|v| v as f32);
+
+    // Default unpositioned window keeps VirtualDesktop::open_at geometric centering.
+    let plain = App::new(AppSpec::new("plain", (600.0, 400.0), || (), |_, _| el()));
+    let mut w_plain = Window::new(WindowSpec::from_app("plain", plain), None, &Args::default(), true, true, 1.0);
+    w_plain.start(&desktop);
+    assert_eq!(w_plain.frame(), desktop.open_at(None, (600.0, 400.0)));
+
+    // App::centered() opens at frame::target(..., center: true, ...), matching Tx::center_window()
+    // so calling center_window() afterwards does not jump.
+    let centered = App::new(AppSpec::new("centered", (600.0, 400.0), || (), |_, _| el())).centered();
+    let mut w_centered = Window::new(WindowSpec::from_app("centered", centered), None, &Args::default(), true, true, 1.0);
+    w_centered.start(&desktop);
+    let expected = crate::window::frame::target(
+        [display[0], display[1], 600.0, 400.0],
+        None,
+        (0.0, 0.0),
+        true,
+        display,
+        crate::ResizeAnchor::TopLeft,
+        None,
+    );
+    assert_eq!(w_centered.frame(), expected);
+    w_centered.advance(0.0);
+    w_centered.rt_mut::<()>().update(|_, tx| tx.center_window());
+    w_centered.advance(1.0 / 60.0);
+    w_centered.advance(1.0 / 60.0);
+    assert_eq!(w_centered.frame(), expected, "center_window() after App::centered() must stay put");
+
+    // fit_content_height().centered() centres using the fitted height.
+    let fitted = App::new(AppSpec::new("fitted", (400.0, 500.0), || (), |_, _| {
+        col().w_full().child(el().size(100.0, 120.0))
+    }))
+    .fit_content_height()
+    .centered();
+    let mut w_fitted = Window::new(WindowSpec::from_app("fitted", fitted), None, &Args::default(), true, true, 1.0);
+    w_fitted.start(&desktop);
+    let expected_fitted = crate::window::frame::target(
+        [display[0], display[1], 400.0, 120.0],
+        None,
+        (0.0, 0.0),
+        true,
+        display,
+        crate::ResizeAnchor::TopLeft,
+        None,
+    );
+    assert_eq!(w_fitted.frame(), expected_fitted);
+}
+
+#[test]
+fn virtual_desktop_resize_window_preserves_same_turn_aspect_ratio_inside_display() {
+    use crate::{App, AppSpec, WindowSpec, el};
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    let display = desktop.primary().frame.map(|v| v as f32);
+    let app = App::new(AppSpec { min_size: Some((200.0, 200.0)), ..AppSpec::new("device", (360.0, 780.0), || (), |_, _| el()) });
+    let mut win = Window::new(WindowSpec::from_app("device", app), None, &Args::default(), true, true, 1.0);
+    win.start(&desktop);
+    win.advance(0.0);
+    win.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_aspect_ratio(Some((9.0, 19.5)));
+        tx.resize_window_instant((900.0, 1950.0));
+    });
+    win.advance(1.0 / 60.0);
+    win.advance(1.0 / 60.0);
+    let frame = win.frame();
+    assert_eq!(frame[3], display[3]);
+    let expected_w = (f64::from(display[3]) * 9.0 / 19.5).round() as f32;
+    assert!((frame[2] - expected_w).abs() <= 1.0, "expected width ~{expected_w}, got {frame:?}");
+    assert!(((frame[2] / frame[3]) - (9.0 / 19.5)).abs() < 2e-3);
+}
+
+#[test]
 fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = crate::tooling::headless_run::test_turn();
@@ -344,5 +542,103 @@ fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     for (i, (seq, outcome, window, hz)) in seen.iter().enumerate() {
         assert_eq!((*seq, *outcome, window.as_deref(), *hz), (i as u64, crate::FrameOutcome::Drawn, Some("main"), Some(30.0)));
     }
+}
+
+#[test]
+fn virtual_desktop_validates_crops_and_runs_dynamic_window_on_ready() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+    let dir = std::env::temp_dir().join(format!("rune-desktop-parity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let backdrop = dir.join("backdrop.png");
+    ::image::RgbaImage::from_pixel(64, 64, ::image::Rgba([40, 40, 40, 255])).save(&backdrop).unwrap();
+
+    // 1. Out-of-bounds `--crop` in `--desktop` returns a clear validation error instead of empty tiles.
+    let strip_out = dir.join("strip.png");
+    let bad_crop_args = [
+        "--desktop", backdrop.to_str().unwrap(),
+        "--scale", "1", "--frames", "1",
+        "--crop", "48,48,32,32",
+        "--strip", strip_out.to_str().unwrap(),
+    ];
+    let bad_app = crate::App::new(crate::AppSpec::new("crop", (20.0, 20.0), || (), |_, _| crate::el()));
+    let Err(err) = crate::tooling::try_headless(bad_app, Args::parse_from(bad_crop_args.map(String::from).into())) else {
+        panic!("out-of-bounds --crop must fail validation in --desktop");
+    };
+    let err_msg = err.message();
+    assert!(
+        err_msg.contains("--crop") && err_msg.contains("outside the 64x64 frame"),
+        "unexpected error: {err_msg}"
+    );
+
+    // 2. Dynamically opened window (`open_window` from `main`'s `on_ready` at k = 1) runs its own
+    //    `on_ready` on k = 2 in `--desktop --realtime`.
+    let ready_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log_main = ready_log.clone();
+    let log_child = ready_log.clone();
+    let main_app = crate::App::new(crate::AppSpec::new("main", (24.0, 24.0), || (), |_, _| crate::el()))
+        .on_ready(move |h| {
+            log_main.borrow_mut().push(h.key().to_owned());
+            let log_c = log_child.clone();
+            let child = crate::App::new(crate::AppSpec::new("child", (20.0, 20.0), || (), |_, _| crate::el()))
+                .on_ready(move |ch| {
+                    log_c.borrow_mut().push(ch.key().to_owned());
+                });
+            crate::open_window(crate::WindowSpec::from_app("child", child));
+        });
+    let snap = dir.join("ready.png");
+    let ready_args = [
+        "--desktop", backdrop.to_str().unwrap(),
+        "--realtime", "--fps", "60", "--at", "0.05", "--scale", "1",
+        "--snap", snap.to_str().unwrap(),
+    ];
+    crate::tooling::try_headless(main_app, Args::parse_from(ready_args.map(String::from).into()))
+        .map_err(|e| e.message())
+        .expect("--desktop --realtime run");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(&*ready_log.borrow(), &["main".to_owned(), "child".to_owned()]);
+}
+
+#[test]
+fn feed_keycap_overlay_routes_keys_chords_physical_presses_and_clicks() {
+    use crate::input::keycaps::{Corner, Overlay};
+    use crate::{Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, PhysicalKeyCode, Shortcut};
+
+    let mut ov = Overlay::new((400.0, 300.0), 1.0, Some(Corner::default()), Some(true), true);
+    let ev = |t: f64, kind: Kind| Ev { t, kind, pos: Pos::Xy(120.0, 80.0) };
+
+    crate::tooling::feed_keycap_overlay(
+        &mut ov,
+        &ev(0.0, Kind::Key(KeyEvent { key: Key::Enter, mods: Mods::default() }, false)),
+        0.0,
+        0.0,
+    );
+    crate::tooling::feed_keycap_overlay(
+        &mut ov,
+        &ev(0.1, Kind::Shortcut(Shortcut::parse_on("Cmd+S", KeyPlatform::Mac).unwrap())),
+        0.0,
+        0.0,
+    );
+    crate::tooling::feed_keycap_overlay(
+        &mut ov,
+        &ev(
+            0.2,
+            Kind::Physical(PhysicalInput::Key {
+                key: PhysicalKeyCode::KeyK,
+                mods: Mods { cmd: true, ..Mods::default() },
+                pressed: true,
+                repeat: false,
+                text: None,
+                consumed_mods: Mods::default(),
+            }),
+        ),
+        0.0,
+        0.0,
+    );
+    crate::tooling::feed_keycap_overlay(&mut ov, &ev(0.25, Kind::Down), 120.0, 80.0);
+    assert!(
+        !ov.frame(0.26, 0.016, true).instances.is_empty(),
+        "keycap and pointer overlay must emit instances after scripted events"
+    );
 }
 

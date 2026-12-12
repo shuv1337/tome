@@ -9,8 +9,9 @@ use std::{
 
 use gdk_pixbuf::prelude::*;
 use image::{
-    DynamicImage, ImageDecoder,
+    AnimationDecoder, DynamicImage, ImageDecoder, Limits,
     codecs::{
+        gif::GifDecoder,
         png::{CompressionType, FilterType, PngEncoder},
         webp::WebPDecoder,
     },
@@ -125,8 +126,25 @@ fn decoder_dimensions(decoder: &impl ImageDecoder) -> Option<(i32, i32)> {
     positive_dimensions(i32::try_from(width).ok()?, i32::try_from(height).ok()?)
 }
 
+fn orientation_swaps_axes(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
 fn read_webp_dimensions<R: io::BufRead + io::Seek>(reader: R) -> Option<(i32, i32)> {
-    decoder_dimensions(&WebPDecoder::new(reader).ok()?)
+    let mut decoder = WebPDecoder::new(reader).ok()?;
+    let (width, height) = decoder_dimensions(&decoder)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Some(if orientation_swaps_axes(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    })
 }
 
 pub(super) fn image_dimensions(path: &Path) -> Option<(i32, i32)> {
@@ -172,18 +190,7 @@ pub(super) fn render_pixbuf(
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn render_webp(path: &Path, size: i32) -> Result<Vec<u8>, String> {
-    let file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut decoder =
-        WebPDecoder::new(io::BufReader::new(file)).map_err(|error| error.to_string())?;
-    if decoder_dimensions(&decoder)
-        .is_none_or(|(width, height)| exceeds_decoded_frame_budget(width, height))
-    {
-        return Err("WebP dimensions exceed the decoded frame budget".to_owned());
-    }
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
-    image.apply_orientation(orientation);
+fn encode_png_thumbnail(mut image: DynamicImage, size: i32) -> Result<Vec<u8>, String> {
     let edge = u32::try_from(size).map_err(|error| error.to_string())?;
     if image.width().max(image.height()) > edge {
         image = image.thumbnail(edge, edge);
@@ -197,6 +204,45 @@ pub(super) fn render_webp(path: &Path, size: i32) -> Result<Vec<u8>, String> {
         ))
         .map_err(|error| error.to_string())?;
     Ok(png)
+}
+
+pub(super) fn render_webp(path: &Path, size: i32) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut decoder =
+        WebPDecoder::new(io::BufReader::new(file)).map_err(|error| error.to_string())?;
+    if decoder_dimensions(&decoder)
+        .is_none_or(|(width, height)| exceeds_decoded_frame_budget(width, height))
+    {
+        return Err("WebP dimensions exceed the decoded frame budget".to_owned());
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    image.apply_orientation(orientation);
+    encode_png_thumbnail(image, size)
+}
+
+fn render_gif(path: &Path, size: i32) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut reader = io::BufReader::new(file);
+    let Some((width, height)) = read_gif_dimensions(&mut reader) else {
+        return Err("Not a GIF image".to_owned());
+    };
+    if exceeds_decoded_frame_budget(width, height) {
+        return Err("GIF dimensions exceed the decoded frame budget".to_owned());
+    }
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    let mut decoder = GifDecoder::new(reader).map_err(|error| error.to_string())?;
+    decoder
+        .set_limits(Limits::default())
+        .map_err(|error| error.to_string())?;
+    let mut frames = decoder.into_frames();
+    let frame = frames
+        .next()
+        .ok_or("The GIF has no image")?
+        .map_err(|error| error.to_string())?;
+    encode_png_thumbnail(DynamicImage::ImageRgba8(frame.into_buffer()), size)
 }
 
 pub(super) fn render_raw(path: &Path, size: i32) -> Result<Vec<u8>, String> {
@@ -219,8 +265,9 @@ pub(super) fn render_raster(
     }
     // Preserve small sources so the preview can bound upscaling by their native dimensions.
     let edge = size.min(width.max(height));
-    // The built-in decoder goes first so WebP never depends on a system pixbuf loader.
+    // The built-in decoders go first so WebP and GIF never depend on system pixbuf loaders.
     render_webp(path, edge)
+        .or_else(|_| render_gif(path, edge))
         .or_else(|_| render_pixbuf(path, edge, dimensions))
         .or_else(|_| render_imagemagick(path, size))
         .or_else(|_| render_dcraw(path, size))
@@ -289,6 +336,14 @@ pub(super) fn read_exif_thumbnail(path: &Path, size: i32) -> Option<Vec<u8>> {
     scale_embedded_thumbnail(data, size).ok()
 }
 
+// `[0]` reads only the first image: an animation's first frame, a PSD's merged composite.
+// It cannot depend on the extension: the browser worker's `/proc/self/fd/N` input has none.
+fn imagemagick_input(path: &Path) -> std::ffi::OsString {
+    let mut input = path.as_os_str().to_os_string();
+    input.push("[0]");
+    input
+}
+
 pub(super) fn render_imagemagick(path: &Path, size: i32) -> Result<Vec<u8>, String> {
     for executable in ["magick", "convert"] {
         let output = bounded_output(
@@ -297,7 +352,7 @@ pub(super) fn render_imagemagick(path: &Path, size: i32) -> Result<Vec<u8>, Stri
                 .arg(MAX_DECODED_PIXELS.to_string())
                 .args(["-limit", "disk", "0", "-define"])
                 .arg(format!("jpeg:size={size}x{size}"))
-                .arg(path)
+                .arg(imagemagick_input(path))
                 .args(["-auto-orient", "-thumbnail"])
                 .arg(format!("{size}x{size}>"))
                 .arg("png:-"),
@@ -411,3 +466,6 @@ fn render_imagemagick_bytes(data: &[u8], size: i32) -> Result<Vec<u8>, String> {
     input.write_all(data).map_err(|error| error.to_string())?;
     render_imagemagick(input.path(), size)
 }
+
+#[cfg(test)]
+mod tests;

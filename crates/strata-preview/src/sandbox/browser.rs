@@ -285,6 +285,7 @@ pub fn thumbnail(
         ParseOperation::ThumbnailRaw => Operation::Raw,
         ParseOperation::ThumbnailPdf => Operation::Pdf,
         ParseOperation::ThumbnailVideo => Operation::Video,
+        ParseOperation::ThumbnailAppImage => Operation::AppImage,
         ParseOperation::ThumbnailModel(ModelFormat::ThreeMf) => Operation::ThreeMfThumbnail,
         ParseOperation::ThumbnailModel(ModelFormat::FreeCad) => Operation::FreeCadThumbnail,
         ParseOperation::ThumbnailModel(ModelFormat::Gcode) => Operation::GcodeThumbnail,
@@ -314,11 +315,16 @@ pub fn metadata(
         .ok_or_else(|| "Media details unavailable".into())
 }
 
+pub struct PreviewRender {
+    pub png: Vec<u8>,
+    pub source_size: Option<(u32, u32)>,
+}
+
 pub fn preview(
     path: &Path,
     operation: &ParseOperation,
     cancellation: &Cancellation,
-) -> Option<Result<Vec<u8>, String>> {
+) -> Option<Result<PreviewRender, String>> {
     let operation = match operation {
         ParseOperation::PreviewImage | ParseOperation::DocumentImage => Operation::PreviewImage,
         ParseOperation::PreviewRaw => Operation::PreviewRaw,
@@ -331,8 +337,11 @@ pub fn preview(
         return None;
     }
     Some(
-        request(preview_pool(), path, operation, cancellation)
-            .and_then(|parts| parts.png.ok_or_else(|| "Preview unavailable".to_owned())),
+        request(preview_pool(), path, operation, cancellation).and_then(|parts| {
+            let png = parts.png.ok_or_else(|| "Preview unavailable".to_owned())?;
+            let source_size = parts.metadata.and_then(|metadata| metadata.dimensions);
+            Ok(PreviewRender { png, source_size })
+        }),
     )
 }
 
@@ -353,6 +362,7 @@ fn parse_operation(operation: Operation) -> ParseOperation {
         Operation::Raw => ParseOperation::ThumbnailRaw,
         Operation::Pdf => ParseOperation::ThumbnailPdf,
         Operation::Video => ParseOperation::ThumbnailVideo,
+        Operation::AppImage => ParseOperation::ThumbnailAppImage,
         Operation::ThreeMfThumbnail => ParseOperation::ThumbnailModel(ModelFormat::ThreeMf),
         Operation::FreeCadThumbnail => ParseOperation::ThumbnailModel(ModelFormat::FreeCad),
         Operation::GcodeThumbnail => ParseOperation::ThumbnailModel(ModelFormat::Gcode),
@@ -419,7 +429,11 @@ fn decode_metadata(operation: Operation, raw: &[u8]) -> Result<MediaMetadata, St
     }
     let image = matches!(
         operation,
-        Operation::Image | Operation::Raw | Operation::ImageMetadata
+        Operation::Image
+            | Operation::Raw
+            | Operation::ImageMetadata
+            | Operation::PreviewImage
+            | Operation::PreviewRaw
     );
     MediaMetadata::from_json(raw, image)
 }
@@ -498,8 +512,13 @@ fn store_cached(
 }
 
 fn check_input_size(operation: Operation, size: u64, metadata_only: bool) -> Result<(), String> {
-    // The thumbnail is in a bounded header or block; the toolpath is not read.
-    if metadata_only || operation == Operation::Video || operation == Operation::GcodeThumbnail {
+    // Only bounded headers, keyframes, or embedded icons are read from these containers.
+    if metadata_only
+        || matches!(
+            operation,
+            Operation::Video | Operation::AppImage | Operation::GcodeThumbnail
+        )
+    {
         return Ok(());
     }
     let input_limit = if matches!(
@@ -760,6 +779,7 @@ impl Pool {
             Operation::Raw
                 | Operation::Pdf
                 | Operation::Video
+                | Operation::AppImage
                 | Operation::ThreeMfThumbnail
                 | Operation::FreeCadThumbnail
                 | Operation::GcodeThumbnail
@@ -1103,7 +1123,14 @@ impl ProcessWorker {
                 return Ok(Startup::NamespacesRestricted);
             }
             Err(error) => {
+                let namespace_reported = child.namespace_reported();
                 super::terminate(&mut child);
+                if let Some(error) = super::runtime_configuration_error(false) {
+                    return Err(io::Error::other(error));
+                }
+                if !namespace_reported {
+                    return Err(io::Error::other(super::sandbox_could_not_start()));
+                }
                 return Err(io::Error::new(
                     error.kind(),
                     format!("Browser sandbox failed to start: {error}"),

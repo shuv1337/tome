@@ -10,18 +10,25 @@ use rune::{KeyEvent, Tx};
 use strata_components::collection::element::Collection;
 use strata_core::model::Location;
 use strata_desktop::{
-    keys::{self, Active, Command, Context, Digits, KeyPress, Keymap, Matcher, conflicts::Policy},
+    keys::{
+        self, Active, Command, Context, Digits, KeyPress, Keymap, Matcher,
+        bindings::{FOCUS_NEXT, FOCUS_PREVIOUS},
+        conflicts::Policy,
+    },
     settings::{KeymapOverrides, Preferences, report_keymap_conflicts, resolve_keymap},
 };
 
 use crate::{App, shell, slots::At};
 
+mod alias;
 mod browser;
 mod heard;
 mod menu_key;
 mod owners;
 mod press;
 
+use alias::SyntheticAliases;
+pub(crate) use alias::key_preview;
 use heard::{Asked, Heard, Span, Stamp, span};
 pub(crate) use menu_key::view_keys;
 pub(crate) use owners::{Holds, Situation};
@@ -131,6 +138,7 @@ pub(crate) enum On {
 pub(crate) struct Call<'a> {
     pub(crate) on: On,
     pub(crate) press: Option<&'a KeyPress>,
+    pub(crate) event: Option<&'a KeyEvent>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +192,8 @@ pub(crate) struct Live {
     resolved: RefCell<KeymapOverrides>,
     /// The press a view's collection last asked the early stages for ([`heard`]).
     asked: Asked,
+    /// Synthetic canonical keys queued by [`key_preview`] in the current frame.
+    synthetic: SyntheticAliases,
 }
 
 impl Live {
@@ -204,12 +214,18 @@ impl Live {
             keymap: RefCell::new(resolved),
             resolved: RefCell::new(settings.keymap.clone()),
             asked: Asked::default(),
+            synthetic: SyntheticAliases::default(),
         });
         live.follow(settings);
-        let weak = Rc::downgrade(&live);
+        Self::activate(&live);
+        live
+    }
+
+    /// Makes this window's settings the ones the key catalog resolves through.
+    pub(crate) fn activate(live: &Rc<Self>) {
+        let weak = Rc::downgrade(live);
         let source: std::rc::Weak<dyn Active> = weak;
         keys::set_active(source);
-        live
     }
 
     pub(crate) fn follow(&self, settings: &Preferences) {
@@ -306,11 +322,21 @@ fn wake_glib() {
 }
 
 pub(crate) fn run(app: &mut App, id: &str, on: On, tx: &mut Tx) -> Outcome {
+    shell::live_keys(app);
     let Some(action) = find(app, id) else {
         tracing::debug!(id, "a command no part of this interface has");
         return Outcome::Declined;
     };
-    call(app, action, &Call { on, press: None }, tx)
+    call(
+        app,
+        action,
+        &Call {
+            on,
+            press: None,
+            event: None,
+        },
+        tx,
+    )
 }
 
 /// The commands that read `press` at `stage` where it lands, in the order they are asked.
@@ -331,15 +357,22 @@ fn reading(
 /// A press and the stages it is offered where it was heard.
 struct Offer<'a> {
     press: &'a KeyPress,
+    event: &'a KeyEvent,
     at: &'a Situation,
     span: Span,
 }
 
 fn walk(app: &mut App, offer: &Offer<'_>, tx: &mut Tx) -> Outcome {
-    let Offer { press, at, span } = *offer;
+    let Offer {
+        press,
+        event,
+        at,
+        span,
+    } = *offer;
     let key = Call {
         on: On::Focus,
         press: Some(press),
+        event: Some(event),
     };
     for stage in Stage::ALL.iter().filter(|stage| span.has(**stage)) {
         for (part, action) in reading(app, press, at, *stage) {
@@ -367,6 +400,11 @@ pub(crate) fn read_pressed(event: &KeyEvent, tx: &Tx) -> KeyPress {
     press::read(event, press::Origin::of(tx))
 }
 
+/// [`read_pressed`] where no transaction says which physical key it was.
+pub(crate) fn read_pressed_logically(event: &KeyEvent) -> KeyPress {
+    press::read(event, press::Origin::default())
+}
+
 fn hear(app: &mut App, event: &KeyEvent, heard: Heard, tx: &mut Tx) -> bool {
     let at = Situation::of(app, tx);
     let stamp = Stamp::of(event, &at, tx);
@@ -377,12 +415,20 @@ fn hear(app: &mut App, event: &KeyEvent, heard: Heard, tx: &mut Tx) -> bool {
     let press = read(app, event, &at, tx);
     let offer = Offer {
         press: &press,
+        event,
         at: &at,
         span,
     };
     let outcome = walk(app, &offer, tx);
+    if outcome == Outcome::Ran && at.on_autoscroll_shield() {
+        crate::pointer::stop_autoscroll(app, tx);
+    }
     shell::live_keys(app).asked.note(stamp, span, outcome);
     outcome == Outcome::Ran
+}
+
+pub(crate) fn before_view(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    hear(app, event, Heard::BeforeView, tx)
 }
 
 pub(crate) fn in_view(collection: Collection<App>) -> Collection<App> {
@@ -399,13 +445,24 @@ pub(crate) fn in_view_with(
     })
 }
 
+fn is_preview_focus_move(app: &App, event: &KeyEvent, tx: &Tx) -> bool {
+    if !crate::preview::is_open(app) {
+        return false;
+    }
+    let at = Situation::of(app, tx);
+    let press = read(app, event, &at, tx);
+    press.is(FOCUS_NEXT) || press.is(FOCUS_PREVIOUS)
+}
+
 fn dispatch_with_preview_wake(app: &mut App, event: &KeyEvent, heard: Heard, tx: &mut Tx) -> bool {
     let was_in_preview = crate::preview::owns_focus(app);
     let handled = hear(app, event, heard, tx);
-    if was_in_preview
-        || crate::preview::owns_focus(app)
-        || (!handled && event.key == rune::Key::Tab && crate::preview::is_open(app))
-    {
+    let should_wake = if was_in_preview || crate::preview::owns_focus(app) {
+        true
+    } else {
+        !handled && is_preview_focus_move(app, event, tx)
+    };
+    if should_wake {
         tx.wake_after(std::time::Duration::ZERO);
     }
     handled
@@ -416,7 +473,7 @@ pub(crate) fn from_element(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool
 }
 
 pub(crate) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    dispatch_with_preview_wake(app, event, Heard::Window, tx)
+    dispatch_with_preview_wake(app, event, Heard::Window, tx) || alias::key_preview(app, event, tx)
 }
 
 #[cfg(test)]

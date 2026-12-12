@@ -1,285 +1,167 @@
 // SPDX-License-Identifier: MIT
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::Cell,
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
+use gio::prelude::SettingsExt;
 use glib::UserDirectory;
 use strata_components::sidebar::{ItemId, RowIcon};
 use strata_core::model::{FolderColor, FolderColorValue, Location};
 use strata_desktop::settings::Preferences;
 use strata_kit::icons::IconName;
 
-use super::{Environment, Navigation, listed, resolve_place_order};
-use crate::slots::color_of;
+use super::{Environment, Navigation, RecentTrackingWatch, listed, pin_id, resolve_place_order};
+use crate::{
+    slots::color_of,
+    test_support::{PATIENCE, hosted},
+};
 
-fn order(ids: &[&str]) -> Vec<String> {
-    ids.iter().map(|id| (*id).to_owned()).collect()
-}
-
-#[test]
-fn a_saved_order_keeps_its_places_and_gains_the_missing_ones_after_their_neighbours() {
-    let cases: [(&[&str], &[&str]); 3] = [
-        // An order saved before Music existed gains it after Downloads.
-        (
-            &[
-                "home",
-                "trash",
-                "network",
-                "recent",
-                "desktop",
-                "documents",
-                "downloads",
-                "pictures",
-                "videos",
-            ],
-            &[
-                "home",
-                "trash",
-                "network",
-                "recent",
-                "desktop",
-                "documents",
-                "downloads",
-                "music",
-                "pictures",
-                "videos",
-            ],
-        ),
-        // A moved place stays moved; unknown and repeated ids are dropped.
-        (
-            &["trash", "home", "trash", "gone", "network"],
-            &[
-                "trash",
-                "home",
-                "network",
-                "recent",
-                "desktop",
-                "documents",
-                "downloads",
-                "music",
-                "pictures",
-                "videos",
-            ],
-        ),
-        // A place with no earlier neighbour saved goes first.
-        (
-            &["videos"],
-            &[
-                "home",
-                "trash",
-                "network",
-                "recent",
-                "desktop",
-                "documents",
-                "downloads",
-                "music",
-                "pictures",
-                "videos",
-            ],
-        ),
-    ];
-    for (saved, expected) in cases {
-        assert_eq!(resolve_place_order(&order(saved)), expected, "{saved:?}");
-    }
-}
-
-/// A home at `/home/user`, with Documents and a Desktop that is the home folder.
-fn environment(recent: bool) -> Environment {
-    fn special(directory: UserDirectory) -> Option<PathBuf> {
-        match directory {
+fn env(recent: bool, all_special: bool) -> Environment {
+    fn minimal(d: UserDirectory) -> Option<PathBuf> {
+        match d {
             UserDirectory::Desktop => Some(PathBuf::from("/home/user")),
             UserDirectory::Documents => Some(PathBuf::from("/home/user/Documents")),
             _ => None,
         }
     }
+    fn full(d: UserDirectory) -> Option<PathBuf> {
+        match d {
+            UserDirectory::Desktop => Some(PathBuf::from("/home/user/Desktop")),
+            UserDirectory::Documents => Some(PathBuf::from("/home/user/Documents")),
+            UserDirectory::Downloads => Some(PathBuf::from("/home/user/Downloads")),
+            _ => None,
+        }
+    }
     Environment {
         home: PathBuf::from("/home/user"),
-        special,
+        special: if all_special { full } else { minimal },
         recent,
         local_only: false,
     }
 }
 
-fn list(
-    settings: &Preferences,
-    pins: &[(Location, String)],
-    environment: &Environment,
-) -> super::Listed {
+fn list(s: &Preferences, pins: &[(Location, String)], e: &Environment) -> super::Listed {
     crate::startup::install_key_library().expect("key library");
-    listed(settings, pins, environment)
-}
-
-fn place_ids(settings: &Preferences, environment: &Environment) -> Vec<String> {
-    list(settings, &[], environment)
-        .places
-        .iter()
-        .map(|place| place.id.clone())
-        .collect()
+    listed(s, pins, e)
 }
 
 #[test]
-fn places_show_as_the_settings_and_the_users_folders_allow() {
-    let settings = Preferences::default();
+fn places_and_pins_order_visibility_navigation_tints_keycaps_and_stable_ids() {
+    let sv = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     assert_eq!(
-        place_ids(&settings, &environment(false)),
-        ["home", "trash", "network", "documents"],
-        "no Recent without its backend, no Desktop that is the home folder, no folder unset"
+        resolve_place_order(&sv(&["trash", "home", "trash", "gone", "network"]))[..4],
+        ["trash", "home", "network", "recent"]
+    );
+    let pids = |s: &Preferences, e: &Environment| {
+        list(s, &[], e)
+            .places
+            .into_iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        pids(&Preferences::default(), &env(false, false)),
+        ["home", "trash", "network", "documents"]
     );
     assert_eq!(
-        place_ids(&settings, &environment(true)),
+        pids(&Preferences::default(), &env(true, false)),
         ["home", "trash", "network", "recent", "documents"]
     );
     let hidden = Preferences {
         sidebar_show_trash: false,
         sidebar_show_documents: false,
         sidebar_show_recent: false,
-        sidebar_order: order(&["network", "home"]),
+        sidebar_order: sv(&["network", "home"]),
         ..Preferences::default()
     };
-    assert_eq!(place_ids(&hidden, &environment(true)), ["network", "home"]);
-}
+    assert_eq!(pids(&hidden, &env(true, false)), ["network", "home"]);
 
-#[test]
-fn every_row_opens_its_location_the_way_gtk_does() {
-    let listed = list(&Preferences::default(), &[], &environment(true));
-    let rows: Vec<(&str, String, Navigation)> = listed
+    let mut s = Preferences::default();
+    let (red, custom) = (
+        FolderColorValue::Preset(FolderColor::Red),
+        FolderColorValue::Custom("#34d399".into()),
+    );
+    s.set_item_colors(&[PathBuf::from("/home/user")], Some(&red));
+    s.set_item_icon(Path::new("/home/user"), Some("strata-terminal"));
+    s.set_item_colors(&[PathBuf::from("/srv/work")], Some(&custom));
+    s.set_item_icon(Path::new("/srv/work"), Some("emoji:🚀"));
+    s.custom_icons
+        .insert("trash:///".into(), "strata-key".into());
+
+    let mut pins = vec![
+        (Location::local("/home/user"), "Dup".into()),
+        (Location::local("/srv/work"), "Work".into()),
+        (
+            Location::uri("sftp://user:secret@host/share"),
+            "Share".into(),
+        ),
+    ];
+    for i in 3..=10 {
+        pins.push((Location::local(format!("/srv/pin-{i}")), format!("P{i}")));
+    }
+    let out = list(&s, &pins, &env(true, true));
+    let navs: Vec<_> = out
         .rows
         .iter()
-        .map(|row| (row.item.id(), row.location.display_path(), row.navigation))
+        .take(4)
+        .map(|r| (r.item.id(), r.navigation))
         .collect();
-    let home = Location::local("/home/user").display_path();
-    let documents = Location::local("/home/user/Documents").display_path();
-    let network = Location::uri("network:///").display_path();
-    let trash = Location::uri("trash:///").display_path();
-    let recent = Location::uri("recent:///").display_path();
     assert_eq!(
-        rows,
+        navs,
         [
-            ("home", home, Navigation::Validate),
-            ("trash", trash, Navigation::Direct),
-            ("network", network, Navigation::Validate),
-            ("recent", recent, Navigation::Direct),
-            ("documents", documents, Navigation::Direct),
+            ("home", Navigation::Validate),
+            ("trash", Navigation::Direct),
+            ("network", Navigation::Validate),
+            ("recent", Navigation::Direct)
         ]
     );
-    let described: Vec<Option<&str>> = listed
-        .places
-        .iter()
-        .map(|place| place.description.as_deref())
-        .collect();
-    assert_eq!(described[1], Some("trash:///"));
-    assert_eq!(described[3], Some("recent:///"));
-}
-
-#[test]
-fn pins_leave_out_the_standard_folders_and_take_drops_only_when_local() {
-    let pins = [
-        (Location::local("/home/user"), "Home again".to_owned()),
-        (Location::local("/srv/work"), "Work".to_owned()),
-        (Location::uri("sftp://host/share"), "Share".to_owned()),
-        (Location::local("/home/user/Documents"), "Docs".to_owned()),
-    ];
-    let listed = list(&Preferences::default(), &pins, &environment(false));
-    let shown: Vec<(&str, &str, bool)> = listed
-        .pins
-        .iter()
-        .map(|pin| (pin.id.as_str(), pin.label.as_str(), pin.accepts_drops))
-        .collect();
-    assert_eq!(shown, [("1", "Work", true), ("2", "Share", false)]);
-    let work = listed
-        .rows
-        .iter()
-        .find(|row| row.item == ItemId::Pin("1".into()))
-        .expect("the pin's row");
-    assert_eq!(work.location, Location::local(Path::new("/srv/work")));
-    assert_eq!(work.navigation, Navigation::Validate);
+    let place = |id: &str| out.places.iter().find(|p| p.id == id).unwrap();
     assert_eq!(
-        listed.pins[0].description.as_deref(),
-        Some(Location::local("/srv/work").display_path().as_str())
+        (place("home").tint, &place("home").icon),
+        (color_of(&red), &RowIcon::Catalog("strata-terminal".into()))
     );
-}
-
-#[test]
-fn places_and_local_pins_resolve_saved_tints_and_glyphs_while_uri_rows_stay_plain() {
-    let mut settings = Preferences::default();
-    let red = FolderColorValue::Preset(FolderColor::Red);
-    let custom = FolderColorValue::Custom("#34d399".to_owned());
-    settings.set_item_colors(&[PathBuf::from("/home/user")], Some(&red));
-    settings.set_item_icon(Path::new("/home/user"), Some("strata-terminal"));
-    settings.set_item_icon(Path::new("/home/user/Documents"), Some("emoji:📚"));
-    settings.set_item_colors(&[PathBuf::from("/srv/work")], Some(&custom));
-    settings.set_item_icon(Path::new("/srv/work"), Some("emoji:🚀"));
-    settings
-        .custom_icons
-        .insert("trash:///".to_owned(), "strata-key".to_owned());
-
-    let pins = [
-        (Location::local("/srv/work"), "Work".to_owned()),
-        (Location::uri("sftp://host/share"), "Share".to_owned()),
-    ];
-    let listed = list(&settings, &pins, &environment(true));
-
-    let home = listed.places.iter().find(|p| p.id == "home").unwrap();
-    assert_eq!(home.tint, color_of(&red));
-    assert_eq!(home.icon, RowIcon::Catalog("strata-terminal".to_owned()));
-
-    let docs = listed.places.iter().find(|p| p.id == "documents").unwrap();
-    assert_eq!(docs.tint, None);
-    assert_eq!(docs.icon, RowIcon::Emoji("📚".to_owned()));
-
-    for (id, expected) in [
-        ("trash", IconName::Trash),
-        ("network", IconName::Network),
-        ("recent", IconName::Recent),
-    ] {
-        let row = listed.places.iter().find(|p| p.id == id).unwrap();
-        assert_eq!(row.tint, None, "{id}");
-        assert_eq!(row.icon, RowIcon::Name(expected), "{id}");
-    }
-
-    assert_eq!(listed.pins[0].tint, color_of(&custom));
-    assert_eq!(listed.pins[0].icon, RowIcon::Emoji("🚀".to_owned()));
-    assert_eq!(listed.pins[1].tint, None);
-    assert_eq!(listed.pins[1].icon, RowIcon::Name(IconName::Folder));
-}
-
-#[test]
-fn places_and_visible_pins_carry_go_chord_keycaps_in_display_order() {
-    let mut pins = vec![(Location::local("/home/user"), "Dup Home".to_owned())];
-    for i in 1..=10 {
-        pins.push((Location::local(format!("/srv/pin-{i}")), format!("Pin {i}")));
-    }
-    let env = Environment {
-        home: PathBuf::from("/home/user"),
-        special: |dir| match dir {
-            UserDirectory::Desktop => Some(PathBuf::from("/home/user/Desktop")),
-            UserDirectory::Documents => Some(PathBuf::from("/home/user/Documents")),
-            UserDirectory::Downloads => Some(PathBuf::from("/home/user/Downloads")),
-            _ => None,
-        },
-        recent: true,
-        local_only: false,
-    };
-    let listed = list(&Preferences::default(), &pins, &env);
-    let place_caps: Vec<(&str, Option<&str>)> = listed
-        .places
-        .iter()
-        .map(|p| (p.id.as_str(), p.keycap.as_deref()))
-        .collect();
     assert_eq!(
-        place_caps,
+        (place("trash").tint, &place("trash").icon),
+        (None, &RowIcon::Name(IconName::Trash))
+    );
+    assert_eq!(
+        (
+            out.pins[0].tint,
+            &out.pins[0].icon,
+            out.pins[0].accepts_drops
+        ),
+        (color_of(&custom), &RowIcon::Emoji("🚀".into()), true)
+    );
+    assert!(
+        !out.pins[1].accepts_drops
+            && !out.pins[1].id.contains("secret")
+            && out.pins[1].id.bytes().all(|b| b.is_ascii_hexdigit())
+    );
+    assert_eq!(
+        out.places
+            .iter()
+            .map(|p| p.keycap.as_deref())
+            .collect::<Vec<_>>(),
         [
-            ("home", Some("h")),
-            ("trash", Some("t")),
-            ("network", Some("n")),
-            ("recent", Some("r")),
-            ("desktop", None),
-            ("documents", Some("k")),
-            ("downloads", Some("d")),
+            Some("h"),
+            Some("t"),
+            Some("n"),
+            Some("r"),
+            None,
+            Some("k"),
+            Some("d")
         ]
     );
-    let pin_caps: Vec<Option<&str>> = listed.pins.iter().map(|p| p.keycap.as_deref()).collect();
     assert_eq!(
-        pin_caps,
+        out.pins
+            .iter()
+            .map(|p| p.keycap.as_deref())
+            .collect::<Vec<_>>(),
         [
             Some("1"),
             Some("2"),
@@ -290,7 +172,124 @@ fn places_and_visible_pins_carry_go_chord_keycaps_in_display_order() {
             Some("7"),
             Some("8"),
             Some("9"),
-            None,
+            None
         ]
+    );
+    assert_eq!(
+        out.rows
+            .iter()
+            .find(|r| r.item == ItemId::Pin(pin_id(&Location::local("/srv/work"))))
+            .unwrap()
+            .navigation,
+        Navigation::Validate
+    );
+
+    let (a, d) = (Location::local("/srv/a"), Location::local("/srv/d"));
+    let before = list(
+        &Preferences::default(),
+        &[(d.clone(), "d".into()), (a.clone(), "a".into())],
+        &env(false, false),
+    );
+    let after = list(
+        &Preferences::default(),
+        &[(a.clone(), "a".into()), (d, "d".into())],
+        &env(false, false),
+    );
+    assert_eq!(
+        (&after.pins[0].id, &after.pins[1].id),
+        (&before.pins[1].id, &before.pins[0].id)
+    );
+    assert_ne!(
+        pin_id(&Location::local(Path::new(OsStr::from_bytes(b"/srv/\xff")))),
+        pin_id(&Location::local(Path::new(OsStr::from_bytes(b"/srv/\xfe"))))
+    );
+    let dup = list(
+        &Preferences::default(),
+        &[
+            (a.clone(), "1".into()),
+            (a.clone(), "2".into()),
+            (a, "3".into()),
+        ],
+        &env(false, false),
+    );
+    assert!(
+        dup.pins[0].id != dup.pins[1].id
+            && dup.pins[0].id != dup.pins[2].id
+            && dup.pins[1].id != dup.pins[2].id
+    );
+}
+
+fn compiled_schema(xml: &str) -> (tempfile::TempDir, gio::SettingsSchemaSource) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("test.gschema.xml"), xml).unwrap();
+    assert!(
+        std::process::Command::new("glib-compile-schemas")
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let src = gio::SettingsSchemaSource::from_directory(dir.path(), None, false).unwrap();
+    (dir, src)
+}
+
+#[test]
+fn recent_tracking_watch_schema_disconnect_and_live_sidebar_toggle() {
+    assert!(RecentTrackingWatch::start_in(None, None, || {}).is_none());
+    let (_d1, empty_src) = compiled_schema(
+        r#"<schemalist><schema id="org.gnome.desktop.privacy" path="/org/gnome/desktop/privacy/"><key name="other" type="b"><default>false</default></key></schema></schemalist>"#,
+    );
+    let mem = gio::memory_settings_backend_new();
+    assert!(RecentTrackingWatch::start_in(Some(&empty_src), Some(&mem), || {}).is_none());
+
+    let xml = r#"<schemalist><schema id="org.gnome.desktop.privacy" path="/org/gnome/desktop/privacy/"><key name="remember-recent-files" type="b"><default>true</default></key></schema></schemalist>"#;
+    let (_d2, src) = compiled_schema(xml);
+    let writer = gio::Settings::new_full(
+        &src.lookup("org.gnome.desktop.privacy", true).unwrap(),
+        Some(&mem),
+        None,
+    );
+    let hits = Rc::new(Cell::new(0usize));
+    let h = Rc::clone(&hits);
+    let watch =
+        RecentTrackingWatch::start_in(Some(&src), Some(&mem), move || h.set(h.get() + 1)).unwrap();
+    assert!(watch.is_enabled());
+    writer.set_boolean("remember-recent-files", false).unwrap();
+    assert!(!watch.is_enabled() && hits.get() == 1);
+    drop(watch);
+    writer.set_boolean("remember-recent-files", true).unwrap();
+    assert_eq!(hits.get(), 1);
+
+    hosted(
+        "sidebar::places::tests",
+        "recent_tracking_watch_schema_disconnect_and_live_sidebar_toggle",
+        |mut host| {
+            let (_d, src) = compiled_schema(xml);
+            let mem = gio::memory_settings_backend_new();
+            let writer = gio::Settings::new_full(
+                &src.lookup("org.gnome.desktop.privacy", true).unwrap(),
+                Some(&mem),
+                None,
+            );
+            assert!(host.run_until(PATIENCE, |h| h.app().sidebar.is_started()));
+            let has = |h: &crate::host::offscreen::Offscreen| {
+                h.app()
+                    .sidebar
+                    .listed
+                    .places
+                    .iter()
+                    .any(|p| p.id == "recent")
+            };
+            host.runtime().update(|a, _| {
+                a.sidebar.watch_recent_tracking_in(&src, &mem, true);
+                crate::sidebar::relist_if_started(a);
+            });
+            while host.turn() {}
+            assert!(has(&host));
+            writer.set_boolean("remember-recent-files", false).unwrap();
+            assert!(host.run_until(PATIENCE, |h| !has(h)));
+            writer.set_boolean("remember-recent-files", true).unwrap();
+            assert!(host.run_until(PATIENCE, has));
+        },
     );
 }

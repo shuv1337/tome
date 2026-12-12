@@ -30,7 +30,7 @@ pub enum Route {
 
 /// One source this process offered, until it is cancelled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SourceId(u64);
+pub struct SourceId(pub(crate) u64);
 
 impl SourceId {
     pub(crate) fn next() -> SourceId {
@@ -38,6 +38,7 @@ impl SourceId {
         SourceId(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn from_raw(n: u64) -> SourceId {
         SourceId(n)
@@ -158,6 +159,10 @@ pub enum Event {
     DragActions {
         source: Vec<Action>,
         chosen: Option<Action>,
+    },
+    /// Seat keyboard modifiers changed while a Wayland drag is over one of the app's windows.
+    DragModifiers {
+        mods: rune::Mods,
     },
     /// A connection failed; its routes are gone.
     Failed {

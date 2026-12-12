@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use rune::Tx;
-use strata_components::preview_drawer::{Arrangement, DrawerRules, solve};
+use strata_components::{
+    columns::width as column_width,
+    preview_drawer::{Arrangement, DrawerRules, columns_reserved_width, solve},
+};
 
 use super::session;
-use crate::{App, shell};
+use crate::{App, shell, sidebar::SidebarFit};
 
 const RAIL_RELEASE_MARGIN: f32 = 24.0;
 
@@ -49,9 +52,11 @@ pub(super) fn on_split_layout(app: &mut App, rect: [f32; 4], tx: &mut Tx) {
         .last_split_width
         .is_none_or(|prev| (prev - width).abs() > 0.5);
     app.preview.last_split_width = Some(width);
+    let content_width = width + sidebar_layout_width(app);
+    app.preview.last_content_width = Some(content_width);
 
     publish_column_width_cap(app, width);
-    let railed = sync_sidebar_rail(app, width);
+    let railed = sync_sidebar_rail(app, content_width);
     let busy = app.preview.drawer.is_dragging() || app.columns.is_resizing();
     if width_changed && session::browsing_columns(app) && !busy {
         app.columns.reveal_active(&app.look, tx);
@@ -62,43 +67,83 @@ pub(super) fn on_split_layout(app: &mut App, rect: [f32; 4], tx: &mut Tx) {
     }
 }
 
+pub(super) fn sync_sidebar_rail_cached(app: &mut App) -> bool {
+    let Some(content_width) = app.preview.last_content_width else {
+        return false;
+    };
+    sync_sidebar_rail(app, content_width)
+}
+
+pub(super) fn sync_column_width_cap_cached(app: &mut App) {
+    if let Some(split_width) = app.preview.last_split_width {
+        publish_column_width_cap(app, split_width);
+    }
+}
+
+fn sidebar_layout_width(app: &App) -> f32 {
+    if app.chooser.is_confined() {
+        return 0.0;
+    }
+    app.sidebar.shown_width(&app.look)
+}
+
 fn publish_column_width_cap(app: &mut App, split_width: f32) {
-    let line = if app.preview.drawer.is_open() || app.preview.reserves_column_space(app) {
-        DrawerRules::STRATA.line
+    let standard = column_width::drawn(column_width::STANDARD, column_width::scale(&app.look));
+    let reserved = if app.preview.drawer.is_open() || app.preview.reserves_column_space(app) {
+        columns_reserved_width(
+            &DrawerRules::STRATA,
+            standard,
+            app.preview.drawer.manual_width(),
+        )
     } else {
         0.0
     };
-    let cap = (split_width - line - shell::sidebar_held_back(app)).max(0.0);
+    let floor = standard.min(split_width);
+    let cap = (split_width - reserved - shell::sidebar_held_back(app)).max(floor);
     app.columns.set_width_cap(Some(cap));
 }
 
-fn sync_sidebar_rail(app: &mut App, split_width: f32) -> bool {
-    if !app.sidebar.is_started() || !app.sidebar.chosen_full() {
-        return false;
+fn columns_files_need(app: &App, rules: &DrawerRules) -> f32 {
+    let focused = crate::columns::view(app).fit(app, rules).keep_focused;
+    if focused > 0.0 {
+        focused.min(rules.files_min)
+    } else {
+        rules.files_min
     }
-    if app.preview.drawer.is_dragging() || app.columns.is_resizing() {
-        return false;
+}
+
+fn sidebar_needs(app: &App, rules: &DrawerRules, preview: bool) -> f32 {
+    if !preview {
+        return rules.files_min;
     }
-    let rules = &DrawerRules::STRATA;
-    let room_after_full_sidebar = split_width - shell::sidebar_held_back(app);
-    let needs = if app.preview.preview_present(app) {
-        let files_need = if session::browsing_columns(app) {
-            crate::columns::view(app)
-                .fit(app, rules)
-                .keep_focused_standard
-                .max(rules.files_min)
-        } else {
-            rules.files_min
-        };
-        files_need + rules.line + app.preview.drawer.demand(rules)
+    let files_need = if session::browsing_columns(app) {
+        columns_files_need(app, rules)
     } else {
         rules.files_min
     };
-    let margin = if app.sidebar.is_auto_railed() {
+    files_need + rules.line + app.preview.drawer.demand(rules)
+}
+
+fn sync_sidebar_rail(app: &mut App, content_width: f32) -> bool {
+    if !app.sidebar.is_started()
+        || app.chooser.is_confined()
+        || app.preview.drawer.is_dragging()
+        || app.columns.is_resizing()
+    {
+        return false;
+    }
+    let rules = &DrawerRules::STRATA;
+    let room_after_full_sidebar = content_width - app.sidebar.full_width();
+    let preview = app.preview.preview_present(app);
+    let needs = sidebar_needs(app, rules, preview);
+    let margin = if preview && app.sidebar.is_auto_railed() {
         RAIL_RELEASE_MARGIN
     } else {
         0.0
     };
-    let wants_rail = room_after_full_sidebar < needs + margin;
-    app.sidebar.set_auto_rail(wants_rail)
+    let fits = room_after_full_sidebar >= needs + margin;
+    app.sidebar.observe_fit(SidebarFit { fits, preview })
 }
+
+#[cfg(test)]
+mod tests;

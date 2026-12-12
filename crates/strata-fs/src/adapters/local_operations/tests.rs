@@ -56,7 +56,6 @@ mod release;
 mod replacement;
 mod restore_safety;
 mod sync;
-mod trash_capabilities;
 mod undo;
 
 /// File copies running at once, and the most seen, across copy workers.
@@ -196,14 +195,16 @@ use super::{
     StagedOriginalLookup, TRANSFER_PROGRESS_INTERVAL, TransferProgressTracker, TransferStop,
     TrashError, await_cancellable, copy_failure_after_cleanup, copy_failure_on_fat32,
     copy_new_recursively_on_filesystem, copy_new_remote_file_with, copy_recursively,
-    deletion_error_message, deletion_error_summary, io_error, join_local_tasks,
-    local_file_identity, merge_local, merge_local_with, move_local, move_local_with,
+    deletion_error_message, deletion_error_summary, foreign_owner_explanation, io_error,
+    join_local_tasks, local_file_identity, merge_local, merge_local_with, move_local,
+    move_local_with,
     names::{Taken, numbered_name, numbered_names, parse_copy_suffix},
     open_local_parent_directory, operation_error_summary, parallel_delete_local,
-    permanently_delete_local, permanently_delete_local_path_if_unchanged, replace_local,
-    replace_local_with, run_deletion_in, run_merge_undo, set_removable_roots_for_test,
-    set_sync_observer, stop_transfer, sync_probe_observations, transfer_is_noop, transfer_sizes,
-    trash_entries_at, trash_stage_overwrite, validated_child, was_cancelled,
+    permanently_delete_local, permanently_delete_local_path_if_unchanged, permission_denied,
+    replace_local, replace_local_with, run_deletion_in, run_merge_undo,
+    set_removable_roots_for_test, set_sync_observer, stop_transfer, sync_probe_observations,
+    transfer_is_noop, transfer_sizes, trash_entries_at, trash_stage_overwrite, validated_child,
+    was_cancelled,
 };
 use crate::{
     adapters::volume::FAT32_MAX_FILE_SIZE,
@@ -335,23 +336,6 @@ fn base_takes_noreplace(folder: &Path) -> io::Result<bool> {
         let _ = fs::remove_file(probe);
     }
     Ok(renamed)
-}
-
-fn base_takes_rename_flags(folder: &Path) -> io::Result<bool> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    if !base_takes_noreplace(folder)? {
-        return Ok(false);
-    }
-    let (one, other) = (folder.join("rename-probe"), folder.join("rename-probe-2"));
-    fs::write(&one, b"one")?;
-    fs::write(&other, b"other")?;
-    let exchanged = renameat_with(CWD, &one, CWD, &other, RenameFlags::EXCHANGE).is_ok();
-    // exfat-fuse accepts RENAME_EXCHANGE and overwrites instead of swapping.
-    let overwrote = exchanged && fs::symlink_metadata(&one).is_err();
-    for probe in [&one, &other] {
-        let _ = fs::remove_file(probe);
-    }
-    Ok(!overwrote)
 }
 
 fn hard_linked(original: &Path, link: &Path) -> io::Result<bool> {

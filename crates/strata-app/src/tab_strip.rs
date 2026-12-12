@@ -206,6 +206,14 @@ fn badges_shown(app: &App) -> bool {
     held == TAB_NUMBERS.modifiers()
 }
 
+#[cfg(test)]
+pub(crate) fn tab_labels(app: &App) -> Vec<String> {
+    named(app)
+        .into_iter()
+        .map(|tab| tab.name.into_owned())
+        .collect()
+}
+
 fn named(app: &App) -> Vec<Tab<'static>> {
     let home = Location::local(launch::home_directory());
     let preferences = shell::preferences(app);
@@ -314,6 +322,14 @@ pub(crate) fn open_in_new_tab(app: &mut App, location: Location, tx: &mut Tx) {
         return;
     }
     open_at(app, Some(location), tabs(app).len(), tx);
+}
+
+/// Opens `location` in a parked tab at `at` without switching away from the shown tab.
+pub(crate) fn open_in_background_tab(app: &mut App, location: Location, at: usize, tx: &mut Tx) {
+    if drops::blocked(app) {
+        return;
+    }
+    tabs_of::open_background(app, location, at, tx);
 }
 
 fn open_at(app: &mut App, location: Option<Location>, at: usize, tx: &mut Tx) -> TabKey {

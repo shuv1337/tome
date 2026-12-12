@@ -8,13 +8,9 @@ use strata_kit::look::Look;
 
 use super::{image, index, source};
 use crate::collection::element::{Collection, CollectionState, RowMarks, Slot};
-use crate::contract::ListSource;
+use crate::contract::{EntrySource, ListSource};
 use crate::thumbnails::{GLYPH, THUMB, ThumbnailStore, ViewerId, Viewport, icon_slot};
 
-const W: f32 = 400.0;
-const H: f32 = 600.0;
-const ROW: f32 = 40.0;
-const PT: f32 = 32.0;
 const DT: f64 = 1.0 / 120.0;
 
 struct Host {
@@ -25,17 +21,15 @@ struct Host {
     viewer: ViewerId,
     views: Rc<Cell<usize>>,
     built: Rc<Cell<usize>>,
-    /// The slot dims file icons ([`IconSlot::dim_files`](crate::thumbnails::IconSlot::dim_files)).
     dim: bool,
-    /// The entry ids drawn as cut.
     cut: Vec<u64>,
 }
 
 impl Host {
-    fn new(n: usize) -> Self {
+    fn mount(n: usize, dim: bool, cut: Vec<u64>) -> Runtime<Self> {
         let mut store = ThumbnailStore::default();
         let viewer = store.viewer();
-        Self {
+        let host = Self {
             src: source(n, &[5, 6]),
             coll: CollectionState::new(),
             look: Look::fallback(false),
@@ -43,16 +37,17 @@ impl Host {
             viewer,
             views: Rc::default(),
             built: Rc::default(),
-            dim: false,
-            cut: Vec::new(),
+            dim,
+            cut,
+        };
+        let mut rt = Runtime::new(host, view, (400.0, 600.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        for _ in 0..20 {
+            rt.frame(DT);
         }
+        rt
     }
 
-    fn step(&self) -> super::Step {
-        super::Step::for_tile(&self.look, PT, 1.0)
-    }
-
-    /// A worker that finishes everything asked for at once, as `poll` would hand it over.
     fn serve(&mut self) -> usize {
         let mut n = 0;
         while let Some(r) = self.store.pop(0.0) {
@@ -66,8 +61,10 @@ impl Host {
 fn view(s: &Host, _: &mut Cx<Host>) -> El {
     s.views.set(s.views.get() + 1);
     let built = s.built.clone();
-    let step = s.step();
-    col().size(W, H).child(
+    let step = super::Step::for_tile(&s.look, 32.0, 1.0);
+    let slot = icon_slot(|s: &Host| &s.store, step, 32.0);
+    let slot = if s.dim { slot.dim_files() } else { slot };
+    col().size(400.0, 600.0).child(
         Collection::new(
             "list",
             |s: &Host| (&s.src, &s.coll),
@@ -75,11 +72,8 @@ fn view(s: &Host, _: &mut Cx<Host>) -> El {
             |s: &Host| &s.look,
             |_: &Host| 1,
         )
-        .row_height(|_, _| ROW)
-        .icon(match s.dim {
-            true => icon_slot(|s: &Host| &s.store, step, PT).dim_files(),
-            false => icon_slot(|s: &Host| &s.store, step, PT),
-        })
+        .row_height(|_, _| 40.0)
+        .icon(slot)
         .marks(|s: &Host, id| RowMarks {
             cut: s.cut.contains(&id.get()),
             ..RowMarks::default()
@@ -96,159 +90,222 @@ fn view(s: &Host, _: &mut Cx<Host>) -> El {
     )
 }
 
-fn runtime(n: usize) -> Runtime<Host> {
-    runtime_of(Host::new(n))
-}
-
-fn runtime_of(host: Host) -> Runtime<Host> {
-    let mut rt = Runtime::new(host, view, (W, H), Env::new(false, 1.0));
-    rt.frame(0.0);
-    for _ in 0..20 {
-        rt.frame(DT);
-    }
-    rt
-}
-
-fn thumbs_drawn(rt: &Runtime<Host>) -> usize {
+fn by_key(rt: &Runtime<Host>, key: &str) -> Vec<(u64, f32)> {
     rt.elements()
-        .iter()
-        .filter(|e| !e.exiting && e.key.as_deref() == Some(THUMB))
-        .count()
-}
-
-fn scroll(serve: bool) -> (u64, usize, usize, usize) {
-    let mut rt = runtime(5000);
-    let (c, v, b) = (rt.stats.commits, rt.state.views.get(), rt.state.built.get());
-    let mut landed = 0;
-    for _ in 0..240 {
-        rt.wheel(200.0, 300.0, -30.0);
-        if serve {
-            landed += rt.state.serve();
-        }
-        rt.frame(DT);
-    }
-    (
-        rt.stats.commits - c,
-        rt.state.views.get() - v,
-        rt.state.built.get() - b,
-        landed,
-    )
-}
-
-#[test]
-fn thumbnails_land_while_scrolling_with_no_commit_of_their_own() {
-    let (commits, views, built, landed) = scroll(true);
-    let (base_commits, base_views, base_built, _) = scroll(false);
-    assert!(landed > 100, "{landed} landed");
-    assert_eq!(views, 0, "no view run");
-    assert_eq!(views, base_views);
-    assert_eq!(commits, base_commits, "only the scroll's own window shifts");
-    assert_eq!(built, base_built, "rows build as they mount, no more");
-}
-
-#[test]
-fn a_landed_thumbnail_draws_over_its_faded_icon_without_building() {
-    let mut rt = runtime(200);
-    let (v, b) = (rt.state.views.get(), rt.state.built.get());
-    let shown = rt.state.coll.visible_range();
-    assert!(!shown.is_empty());
-    rt.state.serve();
-    rt.frame(DT);
-    rt.frame(DT);
-    assert_eq!((rt.state.views.get(), rt.state.built.get()), (v, b));
-    let s = &rt.state;
-    for i in shown {
-        let entry = crate::contract::EntrySource::entry(&s.src, i);
-        match entry.thumbnail {
-            Some(k) => {
-                let t = s.store.thumb(k);
-                assert_eq!(t.icon_alpha().get(), 0.0, "entry {i}'s icon faded");
-                assert!(t.pixels().size().0 > 0, "entry {i} holds an image");
-                assert_eq!(index(k), i);
-            }
-            None => assert!(i == 5 || i == 6, "only the folders have no key"),
-        }
-    }
-    assert!(thumbs_drawn(&rt) > 0);
-}
-
-#[test]
-fn turning_thumbnails_off_builds_the_rows_once_as_icons_and_on_restores_them() {
-    let mut rt = runtime(200);
-    rt.state.serve();
-    rt.frame(DT);
-    let drawn = thumbs_drawn(&rt);
-    assert!(drawn > 0);
-    let v = rt.state.views.get();
-    rt.update(|s, _| {
-        assert!(s.store.set_enabled(false));
-    });
-    rt.frame(DT);
-    rt.frame(DT);
-    assert_eq!(thumbs_drawn(&rt), 0, "icons alone");
-    assert_eq!(rt.state.views.get(), v + 1, "one view run");
-    rt.update(|s, _| {
-        assert!(s.store.set_enabled(true));
-    });
-    rt.frame(DT);
-    assert_eq!(thumbs_drawn(&rt), drawn);
-    assert_eq!(rt.state.serve(), 0, "nothing on screen decodes again");
-}
-
-fn opacities(rt: &Runtime<Host>, key: &str) -> Vec<(u64, f32)> {
-    rt.elements()
-        .iter()
+        .into_iter()
         .filter(|e| !e.exiting && e.key.as_deref() == Some(key))
         .filter_map(|e| {
             let row = e
                 .path
                 .split('/')
-                .find_map(|part| part.strip_prefix("row-"))?;
-            Some((row.parse().ok()?, e.opacity))
+                .find_map(|p| p.strip_prefix("row-"))?
+                .parse()
+                .ok()?;
+            Some((row, e.opacity))
         })
         .collect()
 }
 
 #[test]
-fn a_dimmed_slot_dims_file_icons_but_no_folder_cut_entry_or_thumbnail() {
-    let mut host = Host::new(20);
-    host.dim = true;
-    // Ids are indices + 1: entries 5 and 6 are folders, ids 6 and 7.
-    host.cut = vec![3];
-    let mut rt = runtime_of(host);
-    let dimmed = strata_kit::slots::collection::file_icon_opacity(&rt.state.look);
-    // The cut row fades as a whole; its icon adds no dimming of its own (the mark wins).
-    let cut = strata_kit::slots::collection::cut_opacity(&rt.state.look);
-    let icon = |id: u64| match id {
-        3 => cut,
-        6 | 7 => 1.0,
-        _ => dimmed,
+fn thumbnails_land_without_commits_toggle_and_dim_rules() {
+    // Landing during scroll incurs zero extra commits, view runs, or row builds.
+    let scroll = |serve: bool| {
+        let mut rt = Host::mount(5000, false, Vec::new());
+        let (c, v, b) = (rt.stats.commits, rt.state.views.get(), rt.state.built.get());
+        let mut landed = 0;
+        for _ in 0..240 {
+            rt.wheel(200.0, 300.0, -30.0);
+            if serve {
+                landed += rt.state.serve();
+            }
+            rt.frame(DT);
+        }
+        (
+            rt.stats.commits - c,
+            rt.state.views.get() - v,
+            rt.state.built.get() - b,
+            landed,
+        )
     };
-    assert_drawn(&opacities(&rt, GLYPH), icon, "icon");
+    let (c, v, b, landed) = scroll(true);
+    let (bc, bv, bb, _) = scroll(false);
+    assert!(landed > 100 && v == 0 && (c, v, b) == (bc, bv, bb));
+
+    // Still list fades icons with zero rebuilds; toggle off/on keeps cache; dimmed slot dims files only.
+    let mut rt = Host::mount(200, true, vec![3]);
+    let dimmed = strata_kit::slots::collection::file_icon_opacity(&rt.state.look);
+    let cut = strata_kit::slots::collection::cut_opacity(&rt.state.look);
+    let icons = by_key(&rt, GLYPH);
+    assert!(!icons.is_empty());
+    for (id, op) in icons {
+        let want = match id {
+            3 => cut,
+            6 | 7 => 1.0,
+            _ => dimmed,
+        };
+        assert_eq!(op, want);
+    }
+
+    let (v, b, shown) = (
+        rt.state.views.get(),
+        rt.state.built.get(),
+        rt.state.coll.visible_range(),
+    );
+    rt.state.serve();
+    rt.frame(DT);
+    rt.frame(DT);
+    assert_eq!((rt.state.views.get(), rt.state.built.get()), (v, b));
+    for i in shown {
+        match rt.state.src.entry(i).thumbnail {
+            Some(k) => {
+                let t = rt.state.store.thumb(k);
+                assert!(t.icon_alpha().get() == 0.0 && t.pixels().size().0 > 0 && index(k) == i);
+            }
+            None => assert!(i == 5 || i == 6),
+        }
+    }
+    let thumbs = by_key(&rt, THUMB);
+    assert!(
+        !thumbs.is_empty()
+            && thumbs
+                .iter()
+                .all(|&(id, op)| op == if id == 3 { cut } else { 1.0 })
+    );
+
+    let v = rt.state.views.get();
+    rt.update(|s, _| assert!(s.store.set_enabled(false)));
+    rt.frame(DT);
+    rt.frame(DT);
+    assert_eq!((by_key(&rt, THUMB).len(), rt.state.views.get()), (0, v + 1));
+    rt.update(|s, _| assert!(s.store.set_enabled(true)));
+    rt.frame(DT);
+    assert_eq!(
+        (by_key(&rt, THUMB).len(), rt.state.serve()),
+        (thumbs.len(), 0)
+    );
+}
+
+#[test]
+fn hidden_entries_dim_icons_and_thumbnails_without_double_dimming() {
+    let mut store = ThumbnailStore::default();
+    let viewer = store.viewer();
+    let entries = vec![
+        {
+            let mut e = crate::contract::ListEntry::new(
+                crate::contract::EntryId::new(1),
+                "visible.png",
+                crate::contract::EntryKind::File,
+                "file_image",
+            );
+            e.thumbnail = Some(crate::contract::ThumbKey::new(101));
+            e
+        },
+        {
+            let mut e = crate::contract::ListEntry::new(
+                crate::contract::EntryId::new(2),
+                ".hidden.png",
+                crate::contract::EntryKind::File,
+                "file_image",
+            );
+            e.thumbnail = Some(crate::contract::ThumbKey::new(102));
+            e.hidden = true;
+            e
+        },
+        {
+            let mut e = crate::contract::ListEntry::new(
+                crate::contract::EntryId::new(3),
+                ".hidden-dir",
+                crate::contract::EntryKind::Folder,
+                "folder",
+            );
+            e.hidden = true;
+            e
+        },
+        {
+            let mut e = crate::contract::ListEntry::new(
+                crate::contract::EntryId::new(4),
+                ".cut-hidden.txt",
+                crate::contract::EntryKind::File,
+                "file",
+            );
+            e.hidden = true;
+            e
+        },
+    ];
+    let host = Host {
+        src: ListSource::new(entries),
+        coll: CollectionState::new(),
+        look: Look::fallback(false),
+        store,
+        viewer,
+        views: Rc::default(),
+        built: Rc::default(),
+        dim: true,
+        cut: vec![4],
+    };
+    let mut rt = Runtime::new(host, view, (400.0, 400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    for _ in 0..20 {
+        rt.frame(DT);
+    }
+
+    let file_dim = strata_kit::slots::collection::file_icon_opacity(&rt.state.look);
+    let hidden = strata_kit::slots::collection::hidden_opacity(&rt.state.look);
+    let cut = strata_kit::slots::collection::cut_opacity(&rt.state.look);
+
+    for (id, op) in by_key(&rt, GLYPH) {
+        let want = match id {
+            1 => file_dim,
+            2 | 3 => hidden,
+            4 => cut * hidden,
+            other => panic!("unexpected row {other}"),
+        };
+        assert!(
+            (op - want).abs() < 1e-4,
+            "placeholder row {id}: got {op}, want {want}"
+        );
+    }
 
     rt.state.serve();
     rt.frame(DT);
     rt.frame(DT);
-    let thumbnail = |id: u64| if id == 3 { cut } else { 1.0 };
-    assert_drawn(&opacities(&rt, THUMB), thumbnail, "thumbnail");
-}
 
-/// Each drawn element has the opacity `expected` gives its row, and there is at least one.
-fn assert_drawn(drawn: &[(u64, f32)], expected: impl Fn(u64) -> f32, what: &str) {
-    assert!(!drawn.is_empty(), "no {what} drawn");
-    for &(id, opacity) in drawn {
-        assert_eq!(opacity, expected(id), "entry {id}'s {what}, drawn");
+    for (id, op) in by_key(&rt, THUMB) {
+        let want = match id {
+            1 => 1.0,
+            2 => hidden,
+            other => panic!("unexpected thumb row {other}"),
+        };
+        assert!(
+            (op - want).abs() < 1e-4,
+            "thumbnail row {id}: got {op}, want {want}"
+        );
     }
-}
 
-/// A slot that does not dim draws every icon at full opacity, as Strata's List rows do.
-#[test]
-fn an_undimmed_slot_draws_every_icon_at_full_opacity() {
-    let rt = runtime(20);
-    let glyphs = opacities(&rt, GLYPH);
-    assert!(!glyphs.is_empty());
-    assert!(
-        glyphs.iter().all(|(_, opacity)| *opacity == 1.0),
-        "{glyphs:?}"
-    );
+    // Disabling hidden dimming (collection.hidden.opacity = 1.0) must keep hidden file
+    // placeholders at file_icon_opacity rather than brighter than regular files.
+    rt.update(|s, _| {
+        s.store.set_enabled(false);
+        strata_kit::tokens::set(
+            &mut s.look,
+            "collection.hidden.opacity",
+            strata_kit::tokens::Value::Number(1.0),
+        )
+        .unwrap();
+    });
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+    for (id, op) in by_key(&rt, GLYPH) {
+        let want = match id {
+            1 | 2 => file_dim,
+            3 => 1.0,
+            4 => cut,
+            other => panic!("unexpected row {other}"),
+        };
+        assert!(
+            (op - want).abs() < 1e-3,
+            "hidden_opacity=1.0 row {id}: got {op}, want {want}"
+        );
+    }
 }

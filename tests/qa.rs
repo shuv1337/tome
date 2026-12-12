@@ -172,14 +172,13 @@ const XDG_DIRECTORIES: [(&str, &str); 5] = [
     ("XDG_CACHE_HOME", "cache"),
     ("XDG_STATE_HOME", "state"),
 ];
-const RUNNER_OWNED_ENVIRONMENT: [&str; 8] = [
+const RUNNER_OWNED_ENVIRONMENT: [&str; 7] = [
     "DISPLAY",
     "WAYLAND_DISPLAY",
     wayland::SWAY_SOCKET_VARIABLE,
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
     "STRATA_INPUT_LOG",
-    "STRATA_STATE_DUMP",
     SHADER_CACHE_VARIABLE,
 ];
 /// No AT-SPI: the process reads its own widget tree.
@@ -828,7 +827,8 @@ fn execute(scenario: &Scenario, run: &Run, manifest: &Manifest) -> Outcome {
         }
         let _ = fs::create_dir_all(&artifacts);
         let with_tree = outcome.last_tree.is_some();
-        if let Err(error) = screen::take_last(&artifacts.join("screenshot.png"), with_tree) {
+        let live = application.responsive.then_some(&mut application);
+        if let Err(error) = screen::take_last(live, &artifacts.join("screenshot.png"), with_tree) {
             outcome.errors.push(format!("artifacts: {error}"));
         }
     }

@@ -54,9 +54,7 @@ impl Part for Customize {
     }
 
     fn poll(app: &mut App, _: f64, tx: &mut Tx) -> bool {
-        let custom = custom::poll(app, tx);
-        let emoji = emoji::poll(app, tx);
-        custom || emoji
+        emoji::poll(app, tx)
     }
 
     fn keyboard(app: &App) -> Option<Holds> {
@@ -202,8 +200,13 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     StrataDialog::new(format!("customize-{}", item.generation), title, close)
         .open(customize.open)
         .subtitle(item.name.clone())
+        .title_elide_middle(true)
+        .icon(strata_kit::icons::IconName::Palette)
+        .flush_body(true)
+        .width(body::dialog_width())
         .children(children)
         .secondary(tr("Clear"), clear)
+        .secondary_enabled(color.is_some() || icon.is_some())
         .primary(tr("Done"), close)
         .initial_focus(Focus::Primary)
         .close_label(tr("Close dialog"))

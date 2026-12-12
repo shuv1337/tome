@@ -5,7 +5,7 @@ use strata_components::contract::Rect;
 use strata_core::model::Location;
 use strata_desktop::{
     keys::{Map, Modifiers, SHORTCUT_MODIFIERS},
-    settings::KeymapOverrides,
+    settings::{KeymapOverrides, Preferences},
 };
 
 use super::{On, Outcome, Reads, Stage, bound, has, run};
@@ -14,253 +14,245 @@ use crate::{
     host::offscreen::Offscreen,
     menus::{self, Request},
     shell,
-    slots::{Entry, View},
     test_support::{PATIENCE, fixture, hosted, hosted_after, send_key},
 };
 
 const MODULE: &str = "commands::tests";
 
-macro_rules! in_each_view {
-    ($run:ident: $($mode:literal => $test:ident,)*) => {
-        $(
-            #[test]
-            fn $test() {
-                $run($mode, stringify!($test));
-            }
-        )*
-
-        #[test]
-        fn every_registered_view_has_this_test() {
-            crate::commands::tests::assert_each_view_answers_to_one_of(&[$($mode,)*]);
-        }
-    };
-}
-
 mod menu_key;
+mod nav_jumps;
 mod navigate_up;
 mod places;
 mod refresh_anchor;
+mod refresh_scope;
 mod routing;
+mod structural_aliases;
 mod views;
 mod wake;
 
-fn assert_each_view_answers_to_one_of(modes: &[&str]) {
-    let views: Vec<_> = crate::PARTS.iter().filter_map(Entry::view).collect();
-    let tests_of = |view: &&View<App>| modes.iter().filter(|mode| (view.shows)(mode)).count();
-    assert_eq!(
-        views.iter().map(tests_of).collect::<Vec<_>>(),
-        vec![1; modes.len()],
-        "each registered view answers to one of {modes:?}, and each of those is a view"
-    );
+fn mods(ctrl: bool, shift: bool, alt: bool) -> Mods {
+    let mut m = Mods::default();
+    (m.ctrl, m.cmd, m.shift, m.alt) = (ctrl, ctrl, shift, alt);
+    m
 }
-
-/// Opens the fixture and waits for the browser to list it.
-fn listed(host: &mut Offscreen) -> tempfile::TempDir {
+fn listed(h: &mut Offscreen) -> tempfile::TempDir {
     let folder = fixture();
-    host.app().open(Location::local(folder.path()));
-    let counted = |host: &Offscreen| host.app().browser().column_entry_counts(0).is_some();
-    assert!(host.run_until(PATIENCE, counted), "the folder's listing");
-    while host.turn() {}
+    h.app().open(Location::local(folder.path()));
+    assert!(h.run_until(PATIENCE, |h| {
+        h.app().browser().column_entry_counts(0).is_some()
+    }));
+    while h.turn() {}
     folder
 }
-
-/// A key with its modifiers held, as a keyboard sends one.
-fn press(host: &mut Offscreen, key: Key, mods: Mods) {
-    send_key(host, KeyEvent { key, mods });
-    while host.turn() {}
+fn press(h: &mut Offscreen, key: Key, mods: Mods) {
+    send_key(h, KeyEvent { key, mods });
+    while h.turn() {}
 }
-
-fn act<T>(host: &mut Offscreen, act: impl FnOnce(&mut App, &mut Tx) -> T) -> T {
+fn act<T>(h: &mut Offscreen, f: impl FnOnce(&mut App, &mut Tx) -> T) -> T {
     let mut said = None;
-    host.runtime().update(|app, tx| said = Some(act(app, tx)));
-    while host.turn() {}
-    said.expect("the update ran")
+    h.runtime().update(|a, tx| said = Some(f(a, tx)));
+    while h.turn() {}
+    said.expect("update ran")
+}
+fn wait_location(h: &mut Offscreen, target: &Location, why: &str) {
+    assert!(
+        h.run_until(PATIENCE, |h| h.app().browser().active_location()
+            == Some(target.clone())),
+        "{why}"
+    );
+    while h.turn() {}
+}
+fn focus_listing(h: &mut Offscreen) {
+    act(h, |a, tx| {
+        tx.focus(shell::view_focus(a).expect("shown view"), true)
+    });
 }
 
 #[test]
-fn refresh_is_read_with_any_modifiers_held_as_the_gtk_stage_reads_it() {
+fn command_dispatch_wiring_menu_blocking_and_arrow_scope_guards() {
     hosted(
         MODULE,
-        "refresh_is_read_with_any_modifiers_held_as_the_gtk_stage_reads_it",
-        |mut host| {
-            let _folder = listed(&mut host);
-            let copied = host.app().rows_copied();
-            let held = Mods {
-                shift: true,
-                cmd: true,
-                ctrl: true,
-                ..Mods::default()
-            };
+        "command_dispatch_wiring_menu_blocking_and_arrow_scope_guards",
+        |mut h| {
+            let _folder = listed(&mut h);
 
-            press(&mut host, Key::Function(5), held);
-
-            let read_again = host.run_until(PATIENCE, |host| host.app().rows_copied() > copied);
-            assert!(read_again, "Ctrl+Shift+F5 read nothing");
-        },
-    );
-}
-
-#[test]
-fn the_catalogs_map_follows_the_saved_10xer_mode() {
-    hosted_after(
-        MODULE,
-        "the_catalogs_map_follows_the_saved_10xer_mode",
-        || {
-            let file = strata_core::storage::config_directory().join("settings.toml");
-            std::fs::create_dir_all(file.parent().expect("a folder")).expect("settings folder");
-            let saved = "mode = \"theme\"\ntheme = \"azure-glow\"\ntenxer_mode = true\n";
-            std::fs::write(file, saved).expect("settings");
-        },
-        |mut host| {
-            while host.turn() {}
-            assert_eq!(Map::active(), Map::Tenxer);
-
-            act(&mut host, |app, _| {
-                shell::saved(app).change(|settings| settings.tenxer_mode = false);
-            });
-            press(&mut host, Key::Function(9), Mods::default());
-
-            assert_eq!(Map::active(), Map::Default);
-        },
-    );
-}
-
-#[test]
-fn a_saved_keymap_rebinds_a_command_and_a_change_to_it_applies() {
-    hosted_after(
-        MODULE,
-        "a_saved_keymap_rebinds_a_command_and_a_change_to_it_applies",
-        || {
-            let file = strata_core::storage::config_directory().join("settings.toml");
-            std::fs::create_dir_all(file.parent().expect("a folder")).expect("settings folder");
-            let saved = "[keymap.default]\ntoggle_hidden_files = [\"<Control>j\"]\n";
-            std::fs::write(file, saved).expect("settings");
-        },
-        |mut host| {
-            let _folder = listed(&mut host);
-            let ctrl = Mods {
-                ctrl: true,
-                ..Mods::default()
-            };
-            let hidden_shown = |host: &Offscreen| host.app().browser().preferences().show_hidden;
-
-            press(&mut host, Key::Command('h'), ctrl);
-            assert!(!hidden_shown(&host), "the shipped key still answers");
-            press(&mut host, Key::Command('j'), ctrl);
-            assert!(hidden_shown(&host), "the saved key does not answer");
-
-            act(&mut host, |app, _| {
-                shell::saved(app).change(|settings| settings.keymap = KeymapOverrides::default());
-            });
-            press(&mut host, Key::Command('j'), ctrl);
-            assert!(hidden_shown(&host), "the removed key still answers");
-            press(&mut host, Key::Command('h'), ctrl);
-            assert!(!hidden_shown(&host), "the shipped key is not back");
-        },
-    );
-}
-
-#[test]
-fn a_command_runs_by_its_name_as_it_does_by_its_key() {
-    hosted(
-        MODULE,
-        "a_command_runs_by_its_name_as_it_does_by_its_key",
-        |mut host| {
-            let _folder = listed(&mut host);
-            let shown = |host: &Offscreen| host.app().browser().preferences().show_hidden;
-            let before = shown(&host);
-
-            let row = act(&mut host, |app, tx| run(app, "hidden", On::Column(0), tx));
-            assert_eq!((row, shown(&host)), (Outcome::Ran, !before));
-
-            let ctrl = Mods {
-                cmd: true,
-                ctrl: true,
-                ..Mods::default()
-            };
-            press(&mut host, Key::Command('h'), ctrl);
-            assert_eq!(shown(&host), before, "the key ran the same command");
-
-            let unknown = act(&mut host, |app, tx| run(app, "no-such", On::Focus, tx));
-            assert_eq!((unknown, shown(&host)), (Outcome::Declined, before));
-        },
-    );
-}
-
-#[test]
-fn under_an_open_menu_the_chains_commands_wait_and_refresh_still_runs() {
-    hosted(
-        MODULE,
-        "under_an_open_menu_the_chains_commands_wait_and_refresh_still_runs",
-        |mut host| {
-            let _folder = listed(&mut host);
-            let shown = |host: &Offscreen| host.app().browser().preferences().show_hidden;
-            let before = shown(&host);
-            let ctrl = Mods {
-                cmd: true,
-                ctrl: true,
-                ..Mods::default()
-            };
-            act(&mut host, |app, tx| {
-                let folder = Request {
-                    depth: 0,
-                    entry: None,
-                    anchor: Rect::new(40.0, 80.0, 0.0, 0.0),
-                };
-                menus::open(app, folder, tx);
-            });
-            assert!(host.app().menu.state.is_open());
-
-            press(&mut host, Key::Command('h'), ctrl);
-            assert_eq!(shown(&host), before, "Ctrl+H waited under the menu");
-
-            let copied = host.app().rows_copied();
-            press(&mut host, Key::Function(5), Mods::default());
-            let read_again = host.run_until(PATIENCE, |host| host.app().rows_copied() > copied);
-            assert!(read_again, "F5 read nothing under the menu");
-        },
-    );
-}
-
-#[test]
-fn the_headers_buttons_wait_for_the_parts_that_own_their_commands() {
-    hosted(
-        MODULE,
-        "the_headers_buttons_wait_for_the_parts_that_own_their_commands",
-        |host| {
-            let inert: Vec<&str> = shell::header_commands()
-                .filter(|command| !has(host.app(), command))
-                .collect();
-            assert!(inert.is_empty(), "every header button is wired: {inert:?}");
-        },
-    );
-}
-
-#[test]
-fn the_keys_a_command_answers_are_listed_with_their_catalog_command_and_stage() {
-    hosted(
-        MODULE,
-        "the_keys_a_command_answers_are_listed_with_their_catalog_command_and_stage",
-        |host| {
+            assert!(shell::header_commands().all(|c| has(h.app(), c)));
             let mut refresh = Vec::new();
-            for key in bound(host.app()) {
-                let Reads::Commands(matchers) = key.reads else {
-                    continue;
-                };
-                for matcher in *matchers {
-                    assert_eq!(Some(matcher.command()), key.command, "{}", key.id);
-                }
-                if key.id == "refresh" {
-                    refresh.push((key.stage, matchers[0].map(), matchers[0].ignored()));
+            for key in bound(h.app()) {
+                if let Reads::Commands(ms) = key.reads {
+                    for m in *ms {
+                        assert_eq!(Some(m.command()), key.command, "{}", key.id);
+                    }
+                    if key.id == "refresh" {
+                        refresh.push((key.stage, ms[0].map(), ms[0].ignored()));
+                    }
                 }
             }
             assert_eq!(
                 refresh,
                 [
                     (Stage::FileCommands, None, SHORTCUT_MODIFIERS),
-                    (Stage::AfterYield, None, Modifiers::empty()),
+                    (Stage::AfterYield, None, Modifiers::empty())
                 ]
             );
+
+            let copied = h.app().rows_copied();
+            press(&mut h, Key::Function(5), mods(true, true, false));
+            assert!(h.run_until(PATIENCE, |h| h.app().rows_copied() > copied));
+
+            let shown = |h: &Offscreen| h.app().browser().preferences().show_hidden;
+            let b0 = shown(&h);
+            assert_eq!(
+                act(&mut h, |a, tx| run(a, "hidden", On::Column(0), tx)),
+                Outcome::Ran
+            );
+            assert_eq!(shown(&h), !b0);
+            press(&mut h, Key::Command('h'), mods(true, false, false));
+            assert_eq!(shown(&h), b0);
+            assert_eq!(
+                act(&mut h, |a, tx| run(a, "no-such", On::Focus, tx)),
+                Outcome::Declined
+            );
+
+            act(&mut h, |a, tx| {
+                menus::open(
+                    a,
+                    Request {
+                        depth: 0,
+                        entry: None,
+                        anchor: Rect::new(40.0, 80.0, 0.0, 0.0),
+                    },
+                    tx,
+                )
+            });
+            press(&mut h, Key::Command('h'), mods(true, false, false));
+            assert_eq!(shown(&h), b0);
+            let copied = h.app().rows_copied();
+            press(&mut h, Key::Function(5), Mods::default());
+            assert!(h.run_until(PATIENCE, |h| h.app().rows_copied() > copied));
+            press(&mut h, Key::Escape, Mods::default());
+
+            focus_listing(&mut h);
+            let ctrl_only = Mods {
+                ctrl: true,
+                ..Default::default()
+            };
+            let scope_k = Key::Text("\\".into());
+            press(&mut h, scope_k.clone(), ctrl_only);
+            assert!(shell::preferences(h.app()).arrow_navigation_scoped);
+
+            press(&mut h, Key::Down, Mods::default());
+            press(&mut h, Key::Function(2), Mods::default());
+            press(&mut h, scope_k.clone(), ctrl_only);
+            assert!(
+                h.app().rename.state.is_open()
+                    && shell::preferences(h.app()).arrow_navigation_scoped
+            );
+            press(&mut h, Key::Escape, Mods::default());
+
+            press(&mut h, Key::Delete, mods(false, true, false));
+            let modal = |h: &mut Offscreen| {
+                act(h, |a, tx| {
+                    matches!(
+                        super::Situation::of(a, tx).holds(),
+                        Some(super::Holds::Modal { .. })
+                    )
+                })
+            };
+            assert!(modal(&mut h));
+            press(&mut h, scope_k.clone(), ctrl_only);
+            assert!(modal(&mut h) && shell::preferences(h.app()).arrow_navigation_scoped);
+            press(&mut h, Key::Escape, Mods::default());
+
+            act(&mut h, |a, _| {
+                shell::saved(a).change(|s| s.tenxer_mode = true);
+                shell::live_keys(a).follow(shell::preferences(a));
+            });
+            press(&mut h, scope_k, ctrl_only);
+            assert!(shell::preferences(h.app()).arrow_navigation_scoped);
+        },
+    );
+}
+
+#[test]
+fn saved_keymap_rebinds_and_default_table_overrides_isolate_tenxer_mode() {
+    hosted_after(
+        MODULE,
+        "saved_keymap_rebinds_and_default_table_overrides_isolate_tenxer_mode",
+        || {
+            let file = strata_core::storage::config_directory().join("settings.toml");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "tenxer_mode = true\n[keymap.default]\ntoggle_hidden_files = [\"<Control>j\", \"F9\"]\nhistory_back = [\"<Alt>Left\", \"F7\"]\nhistory_forward = [\"<Alt>Right\", \"F8\"]\n").unwrap();
+        },
+        |mut h| {
+            let folder = listed(&mut h);
+            let (root, sub) = (
+                Location::local(folder.path()),
+                Location::local(folder.path().join("documents")),
+            );
+            h.app().browser().navigate(sub.clone());
+            wait_location(&mut h, &sub, "sub");
+            focus_listing(&mut h);
+
+            assert_eq!(Map::active(), Map::Tenxer);
+            drop(super::Live::registered(&Preferences::default(), None));
+            let hidden = |h: &Offscreen| h.app().browser().preferences().show_hidden;
+            let (ctrl, shift, alt) = (
+                mods(true, false, false),
+                mods(false, true, false),
+                mods(false, false, true),
+            );
+
+            // In 10xer: default overrides F9/F7/F8 inert; 10xer keys work in listing & header.
+            press(&mut h, Key::Function(9), Mods::default());
+            assert!(!hidden(&h));
+            press(&mut h, Key::Text(".".into()), Mods::default());
+            assert!(hidden(&h));
+            press(&mut h, Key::Command('h'), ctrl);
+            assert!(!hidden(&h));
+            press(&mut h, Key::Function(7), Mods::default());
+            assert_eq!(h.app().browser().active_location(), Some(sub.clone()));
+            press(&mut h, Key::Text("H".into()), shift);
+            wait_location(&mut h, &root, "H back");
+            press(&mut h, Key::Function(8), Mods::default());
+            assert_eq!(h.app().browser().active_location(), Some(root.clone()));
+            press(&mut h, Key::Text("L".into()), shift);
+            wait_location(&mut h, &sub, "L fwd");
+
+            act(&mut h, |_, tx| tx.focus("header-sidebar-toggle", true));
+            press(&mut h, Key::Function(9), Mods::default());
+            assert!(!hidden(&h));
+            press(&mut h, Key::Command('h'), ctrl);
+            assert!(hidden(&h));
+            press(&mut h, Key::Left, alt);
+            wait_location(&mut h, &root, "Alt+Left");
+            press(&mut h, Key::Command('h'), ctrl);
+
+            // Default mode activates saved overrides; clearing restores shipped Ctrl+H.
+            act(&mut h, |a, _| {
+                shell::saved(a).change(|s| s.tenxer_mode = false)
+            });
+            h.app().browser().navigate(sub.clone());
+            wait_location(&mut h, &sub, "sub");
+            focus_listing(&mut h);
+            press(&mut h, Key::Command('h'), ctrl);
+            assert!(!hidden(&h) && Map::active() == Map::Default);
+            press(&mut h, Key::Command('j'), ctrl);
+            assert!(hidden(&h));
+            press(&mut h, Key::Function(9), Mods::default());
+            assert!(!hidden(&h));
+            press(&mut h, Key::Function(7), Mods::default());
+            wait_location(&mut h, &root, "F7");
+            press(&mut h, Key::Function(8), Mods::default());
+            wait_location(&mut h, &sub, "F8");
+
+            act(&mut h, |a, _| {
+                shell::saved(a).change(|s| s.keymap = KeymapOverrides::default())
+            });
+            press(&mut h, Key::Command('j'), ctrl);
+            assert!(!hidden(&h));
+            press(&mut h, Key::Command('h'), ctrl);
+            assert!(hidden(&h));
         },
     );
 }

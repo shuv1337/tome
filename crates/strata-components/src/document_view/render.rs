@@ -5,7 +5,10 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Color, El, Icon, Link, LinkPaint, Span as RSpan, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, El, Icon, Link, LinkPaint, Span as RSpan, TextHighlight, TextStyle, Tx, col, el, icon,
+    row, text,
+};
 use rune_kit::syntax::Paint as SyntaxPaint;
 use strata_kit::icons::IconName;
 use strata_kit::look::Look;
@@ -13,7 +16,9 @@ use strata_kit::look::Look;
 use super::DocumentIntent;
 use super::lang::grammar_token;
 use super::model::{ListChildKind, Media, Span, SpanStyle, Unit, UnitKind};
+use super::shown::Shown;
 use super::state::{BUTTON_ROOM, DocumentState, MediaState, has_copy_button};
+use crate::code_view::TAB;
 use crate::code_view::highlight::CodeBlocks;
 use crate::preview_drawer::CONTENT_MAX_WIDTH;
 use crate::scroll::BarLook;
@@ -35,9 +40,136 @@ const QUOTE_BAR: f32 = 3.0;
 /// The height a loading image holds.
 const LOADING_HEIGHT: f32 = 120.0;
 
+/// How many of the widest text/code units are measured for the shared unwrapped canvas width.
+const MEASURED_WIDEST: usize = 8;
+
 /// Strata's list indent for a block at `depth`: none outside a list.
 fn list_indent(depth: Option<usize>) -> f32 {
     depth.map_or(0.0, |d| LIST_FIRST + d.min(32) as f32 * LIST_STEP)
+}
+
+/// Picks the indices of the widest text/code units in `units` for unwrapped width measurement.
+pub(crate) fn widest_units(units: &[Unit], shown: &[Option<Shown>]) -> Vec<usize> {
+    let mut best: Vec<(u32, usize)> = Vec::new();
+    for (i, u) in units.iter().enumerate() {
+        let text = shown
+            .get(i)
+            .and_then(Option::as_ref)
+            .map_or(u.text.as_str(), |s| s.text.as_str());
+        let Some(score) = unit_width_score(u, text) else {
+            continue;
+        };
+        if best.len() < MEASURED_WIDEST || score > best[best.len() - 1].0 {
+            best.push((score, i));
+            best.sort_by_key(|&(s, _)| std::cmp::Reverse(s));
+            best.truncate(MEASURED_WIDEST);
+        }
+    }
+    best.into_iter().map(|(_, i)| i).collect()
+}
+
+fn unit_width_score(u: &Unit, text: &str) -> Option<u32> {
+    let (scale, extra_px) = unit_score_metrics(&u.kind)?;
+    let cols = longest_line_columns(text);
+    if cols == 0 {
+        return None;
+    }
+    let bold_boost = if u.spans.iter().any(|s| s.style == SpanStyle::Bold) {
+        1.08
+    } else {
+        1.0
+    };
+    Some((cols as f32 * scale * bold_boost * 8.0 + extra_px).round() as u32)
+}
+
+fn unit_score_metrics(kind: &UnitKind) -> Option<(f32, f32)> {
+    let m = match kind {
+        UnitKind::Heading(l) => (heading_scale(*l) * 1.08, 0.0),
+        UnitKind::Paragraph => (1.0, 0.0),
+        UnitKind::Quote => (1.0, QUOTE_BAR + 2.0 * CODE_PAD),
+        UnitKind::ListItem { depth } => (1.0, list_indent(Some(*depth))),
+        UnitKind::ListChild { depth, kind } => {
+            let indent = list_indent(Some(*depth));
+            match kind {
+                ListChildKind::Heading(l) => (heading_scale(*l) * 1.08, indent),
+                ListChildKind::Quote => (1.0, indent + QUOTE_BAR + 2.0 * CODE_PAD),
+                ListChildKind::Code(_) => (1.1, indent),
+                ListChildKind::Paragraph => (1.0, indent),
+            }
+        }
+        UnitKind::Code { list_depth, .. } => (1.1, list_indent(*list_depth) + 2.0 * CODE_PAD + 2.0),
+        UnitKind::Gap | UnitKind::Rule { .. } | UnitKind::Table { .. } | UnitKind::Media { .. } => {
+            return None;
+        }
+    };
+    Some(m)
+}
+
+fn heading_scale(level: u8) -> f32 {
+    HEADING_SCALE[usize::from(level.clamp(1, 6)) - 1]
+}
+
+fn longest_line_columns(text: &str) -> usize {
+    text.split('\n').map(line_columns).max().unwrap_or(0)
+}
+
+fn line_columns(line: &str) -> usize {
+    line.chars().fold(0, |col, ch| {
+        if ch == '\t' {
+            col + TAB - col % TAB
+        } else {
+            col + 1
+        }
+    })
+}
+
+/// Shared unwrapped canvas width for `st`, measured across the widest candidate units.
+pub(crate) fn unwrapped_width(st: &DocumentState, paint: &Paint) -> f32 {
+    let units = &st.document().units;
+    let max_w = st
+        .widest_units()
+        .iter()
+        .filter_map(|&i| {
+            units
+                .get(i)
+                .and_then(|u| unit_unwrapped_width(st, i, u, paint))
+        })
+        .fold(0.0_f32, f32::max);
+    if max_w > 0.0 { max_w.ceil() + 1.0 } else { 0.0 }
+}
+
+fn unit_unwrapped_width(st: &DocumentState, i: usize, u: &Unit, p: &Paint) -> Option<f32> {
+    let (indent, mut style, chrome) = match &u.kind {
+        UnitKind::Heading(l) => (0.0, p.heading(*l), 0.0),
+        UnitKind::Paragraph => (0.0, p.body, 0.0),
+        UnitKind::Quote => (0.0, p.quote(), QUOTE_BAR + 2.0 * CODE_PAD),
+        UnitKind::ListItem { depth } => (list_indent(Some(*depth)), p.body, 0.0),
+        UnitKind::ListChild { depth, kind } => {
+            let indent = list_indent(Some(*depth));
+            match kind {
+                ListChildKind::Heading(l) => (indent, p.heading(*l), 0.0),
+                ListChildKind::Quote => (indent, p.quote(), QUOTE_BAR + 2.0 * CODE_PAD),
+                ListChildKind::Code(_) => (indent, p.mono, 0.0),
+                ListChildKind::Paragraph => (indent, p.body, 0.0),
+            }
+        }
+        UnitKind::Code { list_depth, .. } => {
+            (list_indent(*list_depth), p.mono, 2.0 * CODE_PAD + 2.0)
+        }
+        UnitKind::Gap | UnitKind::Rule { .. } | UnitKind::Table { .. } | UnitKind::Media { .. } => {
+            return None;
+        }
+    };
+    if style.weight < 700.0 && u.spans.iter().any(|s| s.style == SpanStyle::Bold) {
+        style.weight = 700.0;
+    }
+    let text_w = st
+        .shown(i)
+        .0
+        .split('\n')
+        .map(|line| rune::text::advance(line, style))
+        .fold(0.0_f32, f32::max);
+    Some(2.0 * SIDE + indent + chrome + text_w)
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +195,7 @@ pub(crate) struct Paint {
     pub table_rule: Color,
     pub placeholder: Color,
     pub hover: Color,
+    pub focus: Color,
     pub radius: f32,
     pub icon: f32,
     pub copy: &'static Icon,
@@ -70,6 +203,7 @@ pub(crate) struct Paint {
     pub sort_asc: &'static Icon,
     pub sort_desc: &'static Icon,
     pub bar_look: BarLook,
+    pub vbar_look: BarLook,
 }
 
 impl Paint {
@@ -89,7 +223,10 @@ impl Paint {
             icon_accent: c.icon_accent,
             link_line: k.alpha(c.text_accent, 0.4),
             surface: c.surface_raised,
-            code_fill: k.alpha(look.fill.muted, look.fill.muted.a * 0.54),
+            code_fill: k.alpha(
+                look.fill.muted,
+                look.fill.muted.a * strata_kit::theme::syntax::CODE_FILL_ALPHA,
+            ),
             code_border: c.border_base,
             quote_fill: k.alpha(look.fill.highlight, look.fill.highlight.a * 0.36),
             quote_rule: k.alpha(c.border_active, 0.48),
@@ -101,6 +238,7 @@ impl Paint {
             table_rule: c.border_muted,
             placeholder: c.layer_02,
             hover: c.hover,
+            focus: c.border_focus,
             radius: look.round(k.radius.sm),
             icon: look.icon_size.sm,
             copy: look.icon(IconName::Copy),
@@ -108,6 +246,7 @@ impl Paint {
             sort_asc: look.icon(IconName::SortAscending),
             sort_desc: look.icon(IconName::SortDescending),
             bar_look: BarLook::app(look).horizontal(),
+            vbar_look: BarLook::app(look),
         }
     }
 
@@ -135,6 +274,8 @@ impl Paint {
 pub struct DocumentLabels {
     /// The document's accessible name.
     pub document: String,
+    /// The position bar's accessible name.
+    pub position: String,
     pub copy_code: String,
     pub code_copied: String,
     pub copy_diagram: String,
@@ -155,6 +296,7 @@ impl Default for DocumentLabels {
     fn default() -> Self {
         DocumentLabels {
             document: "Document".into(),
+            position: "Document position".into(),
             copy_code: "Copy code".into(),
             code_copied: "Code copied".into(),
             copy_diagram: "Copy diagram source".into(),
@@ -191,6 +333,15 @@ pub(crate) fn near(visible: &Range<usize>, i: usize) -> bool {
 }
 
 pub(crate) fn build_row<S: 'static>(ctx: &Rc<Ctx<S>>, s: &S, i: usize) -> El {
+    let row = build_row_body(ctx, s, i);
+    let pos = (ctx.get)(s).position.clone();
+    row.on_layout_tx(move |_: &mut S, rect, tx: &mut Tx| {
+        tx.live_only();
+        pos.row(i, rect, tx);
+    })
+}
+
+fn build_row_body<S: 'static>(ctx: &Rc<Ctx<S>>, s: &S, i: usize) -> El {
     let st = (ctx.get)(s);
     let units = &st.document().units;
     let u = &units[i];
@@ -210,9 +361,14 @@ pub(crate) fn build_row<S: 'static>(ctx: &Rc<Ctx<S>>, s: &S, i: usize) -> El {
         UnitKind::Gap => return el().w_full().h(GAP).a11y_hidden(),
         UnitKind::Table { list_depth, .. } => {
             let indent = list_indent(*list_depth);
-            let room = ctx
-                .width
-                .map(|w| w.min(CONTENT_MAX_WIDTH) - 2.0 * SIDE - indent);
+            let room = ctx.width.map(|w| {
+                let cap = if st.wraps() {
+                    w.min(CONTENT_MAX_WIDTH)
+                } else {
+                    w
+                };
+                cap - 2.0 * SIDE - indent
+            });
             (indent, super::table::render::build(ctx, st, i, room))
         }
         UnitKind::Media { media, list_depth } => {
@@ -279,14 +435,24 @@ pub(crate) fn build_row<S: 'static>(ctx: &Rc<Ctx<S>>, s: &S, i: usize) -> El {
             (indent, b)
         }
     };
-    col().w_full().items_center().pt(top).pb(bottom).child(
+    if st.wraps() {
+        col().w_full().items_center().pt(top).pb(bottom).child(
+            col()
+                .w_full()
+                .max_w(CONTENT_MAX_WIDTH)
+                .pl(SIDE + indent)
+                .pr(SIDE)
+                .child(body),
+        )
+    } else {
         col()
             .w_full()
-            .max_w(CONTENT_MAX_WIDTH)
+            .pt(top)
+            .pb(bottom)
             .pl(SIDE + indent)
             .pr(SIDE)
-            .child(body),
-    )
+            .child(body)
+    }
 }
 
 fn list_block(kind: &UnitKind) -> bool {
@@ -312,6 +478,7 @@ pub(crate) struct Styled {
     pub spans: Vec<RSpan>,
     pub strikes: Vec<(usize, usize, Option<Color>)>,
     pub links: Vec<(Range<usize>, std::sync::Arc<str>)>,
+    pub highlight: Option<Range<usize>>,
 }
 
 pub(crate) fn styled(spans: &[Span], p: &Paint) -> Styled {
@@ -364,6 +531,7 @@ pub(crate) fn styled(spans: &[Span], p: &Paint) -> Styled {
                 _ => None,
             })
             .collect(),
+        highlight: None,
     }
 }
 
@@ -385,6 +553,9 @@ pub(crate) fn styled_text<S: 'static>(
         .color(color)
         .selectable(true)
         .selection_color(p.selection);
+    if let Some(r) = st.highlight {
+        t = t.text_highlight(TextHighlight::new(r, p.selection));
+    }
     let uris: Vec<std::sync::Arc<str>> = st.links.iter().map(|(_, u)| u.clone()).collect();
     for (n, (r, uri)) in st.links.into_iter().enumerate() {
         t = t.link(
@@ -398,7 +569,7 @@ pub(crate) fn styled_text<S: 'static>(
     {
         let get_mut = ctx.get_mut;
         t = t.on_link(move |s: &mut S, id: &str, tx| {
-            get_mut(s).clear_all_selected();
+            get_mut(s).on_pointer_press();
             if tx.mods().shift {
                 return;
             }
@@ -412,10 +583,10 @@ pub(crate) fn styled_text<S: 'static>(
         });
     }
     if wrap {
-        t.wrap().w_full()
+        // Break overlong unbroken tokens (URLs, identifiers) within the column while still wrapping normal words at spaces.
+        t.wrap_anywhere().w_full().min_w(0.0)
     } else {
-        // Keyed so a script can tell an unwrapped row from a wrapped one.
-        col().key("wide").w_full().scroll_x().child(t)
+        t
     }
 }
 
@@ -428,7 +599,8 @@ fn unit_text<S: 'static>(
     wrap: bool,
 ) -> El {
     let (shown, spans) = st.shown(i);
-    let styled = styled(spans, &ctx.paint);
+    let mut styled = styled(spans, &ctx.paint);
+    styled.highlight = st.unit_highlight(i);
     styled_text(
         ctx,
         shown.to_owned(),
@@ -476,16 +648,19 @@ fn code<S: 'static>(
         .color(p.text)
         .selectable(true)
         .selection_color(p.selection);
+    if let Some(r) = st.unit_highlight(i) {
+        t = t.text_highlight(TextHighlight::new(r, p.selection));
+    }
     if has_copy_button(u) {
         let at = u.text.find('\n').unwrap_or(u.text.len());
         // Assistive technology reads the code, not the button's room.
         t = t.uncopied(at..at + BUTTON_ROOM.len()).label(u.text.clone());
     }
     let t = if wrap {
-        t.wrap().w_full()
+        // Break overlong unbroken tokens within the panel instead of overflowing its border.
+        t.wrap_anywhere().w_full().min_w(0.0)
     } else {
-        // Keyed so a script can tell an unwrapped row from a wrapped one.
-        col().key("wide").w_full().scroll_x().child(t)
+        t
     };
     let r = p.radius;
     let corners = [
@@ -513,6 +688,9 @@ fn code<S: 'static>(
         .pt(if u.first { CODE_PAD } else { 0.0 })
         .pb(if u.last { CODE_PAD } else { 0.0 })
         .child(t);
+    if wrap {
+        panel = panel.clip_soft(0.0);
+    }
     if has_copy_button(u) {
         let copied = st.copied.is_some_and(|(at, _)| at == i);
         let label = if copied {

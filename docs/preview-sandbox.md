@@ -132,6 +132,12 @@ isolation, resource limits, or the other narrow optional runtime mounts.
 - Local ODT and OTT previews stream `content.xml` and `styles.xml` through
   `quick-xml` in the same helper under the same 20 MiB input limit, and return the
   same validated HTML payload as DOCX.
+- Local EPUB previews resolve `META-INF/container.xml` and the OPF spine in the
+  same helper under the same 20 MiB input limit, streaming each chapter's XHTML
+  through `quick-xml` and returning the same validated HTML payload as DOCX.
+  Each displayed chapter image or cover is extracted from the EPUB and rendered
+  to bounded PNG by a separate helper run (`document-epub-image` or the EPUB
+  cover operation), so image bytes never reach the application process.
 - Local [Markdown, bounded HTML, RTF, CSV, and TSV previews](document-previews.md) are parsed
   in-process by pure-Rust parsers that receive only the bounded source string and
   cannot initiate filesystem access, network access, JavaScript execution, or
@@ -871,9 +877,9 @@ The parent independently checks:
   duration before audio output;
 - end timestamp/lengths, no trailing output, and successful helper exit.
 
-Lengths are checked **before allocation**. Helper buffers cannot mutate textures:
-pipe reads create owned buffers, and the texture owns its `glib::Bytes` until its
-last reference is released. There is no shared writable memory.
+Lengths are checked **before allocation**. Helper buffers cannot mutate GPU textures:
+pipe reads create owned RGBA pixel buffers (`Vec<u8>`) that Rune uploads to the GPU
+via `Pixels`, with no shared writable memory between the helper and the UI process.
 
 The worker-to-UI queue holds three records, the presentation queue three frames,
 and a worker may hold one pending frame. Including the displayed CPU frame,
@@ -900,7 +906,18 @@ Image renders preserve small source dimensions so the UI can enforce its 2×
 upscaling limit. Image previews do not use normalized shared-thumbnail
 placeholders, which can already be enlarged and lack reliable native dimensions;
 they request the bounded full render immediately. PDFs likewise wait for a bounded
-page render with verified page count. File-list thumbnail storage/reuse is unchanged.
+page render with verified page count.
+
+A still image zoomed past its 800-pixel preview asks for a sharper render once the
+zoom has rested for 150 ms: the one-shot `preview-image-at` operation renders the
+local file into a box between 800 and 2,560 pixels a side, sized to the zoomed
+picture and never larger than the source (an SVG's own size). 2,560² RGBA stays
+within the 32 MiB output limit even uncompressed. These renders take a
+heavy-preview permit, bypass the preview cache and never replace the shared
+thumbnail; the viewer drops one that is superseded by a closer zoom, and does not
+ask again after one fails or comes back no sharper than what it shows. Camera RAW,
+cover and model previews, and remote files, keep their single render. File-list
+thumbnail storage/reuse is unchanged.
 
 ## Scheduling and deadlines
 
@@ -932,7 +949,7 @@ plateau for every toolkit/driver.
 
 Every sandbox, pooled decode, media session and in-process read registers the
 file it reads, by the path it was given and by its real path, in
-`services/file_activity.rs` before it opens anything. Before a delete, Trash,
+`crates/strata-core/src/file_activity.rs` before it opens anything. Before a delete, Trash,
 move, rename, Replace, Merge, undo, restore, Empty Trash or unmount changes an
 item, the operation stops every registered read of the item and of anything
 inside it and waits, at most 2 seconds, until they have ended; reads that would
@@ -999,9 +1016,9 @@ GPU access still expands the helper's attack surface into driver code.
 ## Compatibility scope
 
 Strata requires no GStreamer libraries at build time or runtime. Audio output uses
-`strata-platform`'s zero-GStreamer Linux PCM sink (`dlopen` of `libpulse-simple`
-for PulseAudio/PipeWire or `libasound` for ALSA, falling back to a silent software
-clock when neither is present). GDK Pixbuf is used only inside the sandboxed image
+Rune's `AudioOutput` (`dlopen` of `libpulse-simple` for PulseAudio/PipeWire or
+`libasound` for ALSA, falling back to a silent software clock when neither is
+present). GDK Pixbuf is used only inside the sandboxed image
 preview/thumbnail helpers.
 
 The sandbox includes optional read-only binds of the BLAS/LAPACK alternatives used by

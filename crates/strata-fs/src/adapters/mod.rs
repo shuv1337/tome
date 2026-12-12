@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub mod bookmarks;
+mod delete_blocker;
 pub mod directory_summary;
 pub mod directory_validation;
 mod file_manager1;
@@ -11,6 +12,7 @@ mod local_files;
 mod local_jobs;
 mod local_operations;
 mod local_preview;
+mod solid_mtp;
 pub mod thumbnail_cache;
 pub mod trash;
 pub mod trash_restore;
@@ -21,8 +23,8 @@ pub use file_manager1::{
     Method as RevealMethod, RevealRequest, export_file_manager, reveal_requests,
 };
 pub use gio_location::{
-    CONTENT_TYPE_ATTRIBUTES, content_type_of, gio_file_for_location, location_for_file,
-    reveal_target_for_file,
+    CONTENT_TYPE_ATTRIBUTES, content_type_of, gio_file_for_location, gio_file_for_uri_arg,
+    location_for_commandline_arg, location_for_file, location_for_uri_arg, reveal_target_for_file,
 };
 pub use local_actions::{LocalActionStore, resolve_executable as resolve_action_executable};
 pub use local_files::LocalFileSource;
@@ -52,7 +54,8 @@ pub use local_preview::LocalPreviewProvider;
 pub use volume::set_mountinfo_for_isolated_test;
 pub use volume::{DropVolumeQuery, DropVolumes, lookup_drop_volumes};
 pub use volume::{
-    MountTable, RemovableRoot, block_device_is_exclusively_held, invalidate_mount_snapshot,
-    mount_can_unplug, mount_is_removable, volume_can_unplug, with_mount_snapshot,
+    MountTable, RemovableRoot, block_device_is_exclusively_held, filesystem_usage,
+    invalidate_mount_snapshot, mount_can_unplug, mount_is_removable, volume_can_unplug,
+    with_mount_snapshot,
 };
 pub use volume::{mount_lanes, mount_watch};

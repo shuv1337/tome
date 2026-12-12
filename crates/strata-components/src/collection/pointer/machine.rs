@@ -89,6 +89,13 @@ pub enum Outcome {
         /// The entry.
         id: EntryId,
     },
+    /// A plain single click on the entry that was already the only one selected, so the selection did not change.
+    Reclicked {
+        /// The entry.
+        id: EntryId,
+    },
+    /// A plain press on blank space, which clears the selection.
+    BlankPress,
     /// Open the folder in a new tab, or a new window (a middle click).
     OpenInNew {
         /// The folder.
@@ -238,14 +245,7 @@ impl PointerMachine {
         entry: Option<(usize, EntryId)>,
         settings: &PointerSettings,
     ) -> u32 {
-        self.clicks.press(
-            press.button,
-            entry.map(|(_, id)| id),
-            press.window,
-            press.now,
-            settings.double_click.as_secs_f64(),
-            settings.double_click_distance,
-        )
+        self.clicks.press(press, entry.map(|(_, id)| id), settings)
     }
 
     /// The held pointer moved; `travel` is its travel since the press.
@@ -424,6 +424,7 @@ fn primary(
     let Some((index, _)) = entry else {
         if !press.mods.ctrl && !press.mods.shift {
             apply(s, |sel, _| sel.clear());
+            s.emit(Outcome::BlankPress);
         }
         return g;
     };
@@ -541,6 +542,12 @@ fn activation_for_click(
     }
 }
 
+fn report_reclick(g: &Gesture, id: EntryId, activate: Option<ActivateBy>, s: &mut dyn Surface) {
+    if let (1, true, None) = (g.count, g.sole_before, activate) {
+        s.emit(Outcome::Reclicked { id });
+    }
+}
+
 fn arms_slow_rename(g: &Gesture, id: EntryId, activates: bool, settings: &PointerSettings) -> bool {
     let mods = g.press.mods;
     let plain_name = g.count == 1 && !mods.alt && !mods.logo && g.press.spot == Spot::Name;
@@ -557,6 +564,12 @@ fn primary_release(
     apply_deferred(g, index, settings, s);
     let mods = g.press.mods;
     if mods.ctrl || mods.shift {
+        if g.count == 2 && s.selection().is_selected_at(s.source(), index) {
+            s.emit(Outcome::Activate {
+                id,
+                how: ActivateBy::DoubleClick,
+            });
+        }
         return None;
     }
     if g.kept_group {
@@ -564,6 +577,7 @@ fn primary_release(
     }
     let kind = s.source().entry(index).kind;
     let activate = activation_for_click(g.count, id, kind, settings);
+    report_reclick(g, id, activate, s);
     if arms_slow_rename(g, id, activate.is_some(), settings) {
         return Some(settings.double_click.as_secs_f64());
     }

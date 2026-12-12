@@ -38,6 +38,7 @@ struct Core {
     in_window: RefCell<Option<InWindowDrag>>,
     serial: Cell<u64>,
     swallow_until_up: Cell<bool>,
+    source_pressed: Cell<Option<[f32; 2]>>,
 }
 
 impl Default for Wiring {
@@ -56,6 +57,7 @@ impl Wiring {
             in_window: RefCell::new(None),
             serial: Cell::new(0),
             swallow_until_up: Cell::new(false),
+            source_pressed: Cell::new(None),
         }))
     }
 
@@ -64,13 +66,56 @@ impl Wiring {
         self.0.windowed.set(true);
     }
 
+    pub(crate) fn window_focus(&self, focused: bool) {
+        if self.0.windowed.get() {
+            self.0.p1.borrow().window_focus(focused);
+        }
+    }
+
+    pub(crate) fn detach(&self) {
+        if self.0.windowed.get() {
+            self.0.p1.borrow().detach();
+        }
+    }
+
     pub(crate) fn is_dragging(&self) -> bool {
         self.0.in_window.borrow().is_some()
+    }
+
+    pub(crate) fn has_incoming_drag(&self) -> bool {
+        self.0.windowed.get() && self.0.p1.borrow().has_incoming_drag()
+    }
+
+    pub(crate) fn incoming_offer(&self) -> Option<DropOffer> {
+        self.0
+            .windowed
+            .get()
+            .then(|| self.0.p1.borrow().incoming_offer())
+            .flatten()
+            .map(|offer| offer_of_p1(&offer))
+    }
+
+    pub(crate) fn active_drag_serial(&self) -> Option<u64> {
+        if let Some(drag) = self.0.in_window.borrow().as_ref() {
+            return Some(drag.id);
+        }
+        self.0
+            .windowed
+            .get()
+            .then(|| {
+                self.0
+                    .p1
+                    .borrow()
+                    .incoming_offer()
+                    .map(|offer| offer.serial)
+            })
+            .flatten()
     }
 
     /// A new press: a release Escape swallowed before is not this one's.
     fn arm(&self) {
         self.0.swallow_until_up.set(false);
+        self.0.source_pressed.set(None);
     }
 
     /// Escape cancelled the drag, and the button has not come up since.
@@ -114,13 +159,8 @@ impl Wiring {
         if self.0.windowed.get() {
             let target = target_of(zone).action_at(
                 move |app: &App, offer: &P1Offer, mods: Option<rune::Mods>, point: DropPoint| {
-                    action(
-                        app,
-                        &offer_of_p1(offer),
-                        mods.unwrap_or_default(),
-                        point_of_p1(point),
-                    )
-                    .map(action_to_p1)
+                    let mods = mods.unwrap_or_else(|| shell::held_modifiers(app));
+                    action(app, &offer_of_p1(offer), mods, point_of_p1(point)).map(action_to_p1)
                 },
             );
             return self.0.p1.borrow().drop_target(el, key, target);
@@ -156,7 +196,6 @@ impl Wiring {
             wiring: self.clone(),
             key: key.key().to_owned(),
             source,
-            pressed: Cell::new(None),
         };
         el.key(key.key())
             .on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| offscreen.on_drag(app, d, tx))
@@ -198,6 +237,7 @@ impl Wiring {
     }
 
     fn release(&self, app: &mut App, d: &Drag, tx: &mut Tx) -> bool {
+        self.0.source_pressed.set(None);
         if self.0.swallow_until_up.replace(false) {
             return true;
         }
@@ -293,6 +333,7 @@ impl Wiring {
 
     /// Puts `drag` under way from where the gesture `d` is now.
     fn begin_in_window(&self, mut drag: InWindowDrag, d: &Drag, tx: &mut Tx) {
+        self.0.source_pressed.set(None);
         let [wx, wy] = d.window_point();
         drag.at = [wx, wy];
         let probe = TailProbe {
@@ -344,18 +385,32 @@ impl Wiring {
             drag.seq
         };
         let me = self.clone();
-        tx.element_at_with(
+        tx.elements_at_with(
             at[0],
             at[1],
             Pick::new().transparent(true),
-            move |app: &mut App, picked: Option<Picked>, tx: &mut Tx| {
-                let path = picked.as_ref().map(Picked::path);
+            move |app: &mut App, picked: Vec<Picked>, tx: &mut Tx| {
+                let path = strata_platform::dnd::top_target(&picked).map(Picked::path);
                 me.landed(app, Hit { serial: seq, path }, tx);
             },
         );
     }
 
+    pub(crate) fn modifiers_changed(&self, mods: rune::Mods, tx: &mut Tx) {
+        if self.0.windowed.get() {
+            self.0.p1.borrow().set_mods(mods, tx);
+        }
+        self.repick_in_window(tx);
+    }
+
     pub(crate) fn repick(&self, tx: &mut Tx) {
+        if self.0.windowed.get() {
+            self.0.p1.borrow().repick(tx);
+        }
+        self.repick_in_window(tx);
+    }
+
+    fn repick_in_window(&self, tx: &mut Tx) {
         let at = self.0.in_window.borrow().as_ref().map(|d| d.at);
         if let Some(at) = at {
             self.move_to(at, tx);
@@ -380,6 +435,7 @@ impl Wiring {
     }
 
     pub(crate) fn cancel(&self, app: &mut App, tx: &mut Tx, swallow_release: bool) {
+        self.0.source_pressed.set(None);
         if self.0.windowed.get() {
             self.0.p1.borrow().cancel_drag();
         }
@@ -414,12 +470,12 @@ impl Wiring {
             drag.id
         };
         let me = self.clone();
-        tx.element_at_with(
+        tx.elements_at_with(
             at[0],
             at[1],
             Pick::new().transparent(true),
-            move |app: &mut App, picked: Option<Picked>, tx: &mut Tx| {
-                let path = picked.as_ref().map(Picked::path);
+            move |app: &mut App, picked: Vec<Picked>, tx: &mut Tx| {
+                let path = strata_platform::dnd::top_target(&picked).map(Picked::path);
                 me.complete_drop(app, Hit { serial: id, path }, tx);
             },
         );
@@ -433,7 +489,7 @@ impl Wiring {
         }
     }
 
-    fn zone(&self, key: &str) -> Option<DropZone<App>> {
+    pub(super) fn zone(&self, key: &str) -> Option<DropZone<App>> {
         self.0.registry.borrow().zone(key)
     }
 
@@ -612,7 +668,6 @@ struct OffscreenSource {
     wiring: Wiring,
     key: String,
     source: DragSource<App>,
-    pressed: Cell<Option<[f32; 2]>>,
 }
 
 impl OffscreenSource {
@@ -620,11 +675,10 @@ impl OffscreenSource {
         match d.phase {
             Phase::Down => {
                 self.wiring.arm();
-                self.pressed.set(Some(d.window_point()));
+                self.wiring.0.source_pressed.set(Some(d.window_point()));
             }
             Phase::Move => self.moved(app, d, tx),
             Phase::Up => {
-                self.pressed.set(None);
                 self.wiring.release(app, d, tx);
             }
         }
@@ -657,7 +711,9 @@ impl OffscreenSource {
 
     fn past_slop(&self, d: &Drag) -> bool {
         let [wx, wy] = d.window_point();
-        self.pressed
+        self.wiring
+            .0
+            .source_pressed
             .get()
             .is_some_and(|[sx, sy]| (wx - sx).abs().max((wy - sy).abs()) > SOURCE_SLOP)
     }

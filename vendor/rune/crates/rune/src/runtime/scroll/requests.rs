@@ -17,8 +17,8 @@ use crate::machine::{Attempt, Effects};
 /// Ordered hot-first under `#[repr(C)]` so per-node sticky vectors and `scrolls` stay contiguous.
 #[repr(C)]
 pub(crate) struct ScrollTables {
-    /// Each node's sticky shift this frame (points), while `has_sticky`.
-    pub(in crate::runtime) stuck: Vec<f32>,
+    /// Each node's sticky shift `[dx, dy]` this frame (points), while `has_sticky`.
+    pub(in crate::runtime) stuck: Vec<[f32; 2]>,
     /// Per node, what its children stick within: the nearest vertical viewport's top and
     /// bottom, then the node's own content box top and bottom (unscaled points), while
     /// `has_sticky`.
@@ -26,16 +26,35 @@ pub(crate) struct ScrollTables {
     /// Sections whose rows fade under their stuck header this frame (`ScrollFade::below_sticky`),
     /// with the paint clip top the header keeps.
     pub(in crate::runtime) sticky_bands: Vec<(usize, f32)>,
+    /// Actual section height lost when a fold retargets shut, keyed by (fold, section).
+    pub(in crate::runtime) fold_sections: HashMap<(NodeId, NodeId), f32>,
     pub(crate) scrolls: HashMap<NodeId, ScrollState>,
     /// `Tx::keep_on_screen` across the commit underway, and `Tx::scroll_into_view` requests that
     /// follow their target while growth/layout springs run.
     pub(in crate::runtime) requests: Requests,
     /// The axis the current wheel or trackpad gesture scrolls (`runtime/scroll/x.rs`).
     pub(super) wheel_lock: scroll_x::WheelLock,
+    /// Phased trackpad pan and release-velocity state machine (`runtime/scroll/trackpad.rs`).
+    trackpad: super::trackpad::State,
+    /// Frame-paced edge auto-scroll of viewports under an active in-app drag (`runtime/scroll/drag_edge.rs`).
+    pub(in crate::runtime) drag_edge: super::drag_edge::DragEdgeScroll,
+    /// Synthesize trackpad rubber-band and release coasting for hosts without OS momentum.
+    trackpad_momentum: bool,
     /// Whole notches of a mouse wheel ease where the platform's browsers do (`Runtime::set_wheel_glide`).
     wheel_glide: bool,
+    /// Easing curve used for whole mouse-wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`).
+    wheel_curve: crate::WheelCurve,
     /// Optional override for window points scrolled per mouse-wheel line/notch (`None` = platform default).
     wheel_line: Option<f32>,
+    /// Active `Tx::forward_wheel_to` target bound to its gesture `Attempt`, so follow-up deltas
+    /// (including after a zero-delta `Began`, diagonal slop, edge reversal, or mouse drift past
+    /// `RUN_SLOP`) keep resolving from the forwarded viewport instead of `(ev.x, ev.y)`.
+    wheel_forward: Option<(Attempt, NodeId)>,
+    /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
+    pub(in crate::runtime) snap_scratch: super::drawn::SnapScratch,
+    /// Viewports whose `El::stick_bottom_stop_at` fired this step while virtual lists exist,
+    /// storing `(viewport_id, stop_offset)` for pre-paint virtual mount & re-anchoring.
+    pub(in crate::runtime) stop_reanchor: Vec<(NodeId, f64)>,
 }
 
 impl ScrollTables {
@@ -47,11 +66,19 @@ impl ScrollTables {
             stuck: Vec::new(),
             sticky_frame: Vec::new(),
             sticky_bands: Vec::new(),
+            fold_sections: HashMap::default(),
             scrolls: HashMap::default(),
             requests: Default::default(),
             wheel_lock: Default::default(),
+            trackpad: super::trackpad::State::Idle,
+            drag_edge: Default::default(),
+            trackpad_momentum: false,
             wheel_glide: true,
+            wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            wheel_forward: None,
+            snap_scratch: Default::default(),
+            stop_reanchor: Vec::new(),
         }
     }
 
@@ -69,6 +96,42 @@ impl ScrollTables {
     #[inline]
     pub(in crate::runtime) fn set_wheel_glide(&mut self, on: bool) {
         self.wheel_glide = on;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn trackpad_momentum(&self) -> bool {
+        self.trackpad_momentum
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_trackpad_momentum(&mut self, on: bool) {
+        self.trackpad_momentum = on;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn trackpad_state(&self) -> super::trackpad::State {
+        self.trackpad
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn trackpad_mut(&mut self) -> &mut super::trackpad::State {
+        &mut self.trackpad
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn wheel_curve(&self) -> crate::WheelCurve {
+        self.wheel_curve
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wheel_curve(&mut self, curve: crate::WheelCurve) {
+        self.wheel_curve = curve;
+    }
+
+    /// Whether any scroll viewport currently has an in-flight notched wheel ease on either axis.
+    #[inline]
+    pub(in crate::runtime) fn has_active_wheel_ease(&self) -> bool {
+        self.scrolls.values().any(|st| st.mode.wheel().is_some() || matches!(st.x.motion, super::XMotion::Wheel(_)))
     }
 
     #[inline]
@@ -121,6 +184,26 @@ impl ScrollTables {
         self.wheel_lock.set_owner(gesture, owner);
     }
 
+    /// Active `Tx::forward_wheel_to` target bound to `gesture`, if any.
+    #[inline]
+    pub(in crate::runtime) fn wheel_forward_of(&self, gesture: Attempt) -> Option<NodeId> {
+        self.wheel_forward.and_then(|(g, id)| (g == gesture).then_some(id))
+    }
+
+    /// Binds `gesture`'s scroll routing to viewport node `id` (`Tx::forward_wheel_to`).
+    #[inline]
+    pub(in crate::runtime) fn set_wheel_forward(&mut self, gesture: Attempt, id: NodeId) {
+        self.wheel_forward = Some((gesture, id));
+    }
+
+    /// Clears any `Tx::forward_wheel_to` target bound to `gesture`.
+    #[inline]
+    pub(in crate::runtime) fn clear_wheel_forward(&mut self, gesture: Attempt) {
+        if self.wheel_forward.is_some_and(|(g, _)| g == gesture) {
+            self.wheel_forward = None;
+        }
+    }
+
     #[inline]
     pub(in crate::runtime) fn wheel_vertical_run(&mut self, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool) -> Option<NodeId> {
         self.wheel_lock.vertical_run(now, x, y, dy, mods, phased)
@@ -132,6 +215,7 @@ impl ScrollTables {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn ran_wheel_vertical(&mut self, id: NodeId, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, moved: bool, held: bool) {
         self.wheel_lock.ran_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }
@@ -176,8 +260,8 @@ pub(in crate::runtime) enum Event<'a> {
     Arrive(Request),
     /// A reveal placed its target: `from` and `to` are its viewport's offset before and after,
     /// and `first` says whether this is the placement that created it.
-    Place { first: bool, scope: Option<&'a str>, key: &'a str, viewport: &'a str,
-        center: bool, at_end: bool, from: f64, to: f64 },
+    Place { first: bool, scope: Option<&'a str>, key: &'a str, highlight: Option<&'a str>,
+        viewport: &'a str, center: bool, detach: bool, at_end: bool, from: f64, to: f64 },
     /// A virtual list's last row left the view: an end-pinned reveal follows the row that took
     /// its place.
     NewTail { viewport: &'a str, key: &'a str },
@@ -188,6 +272,9 @@ pub(in crate::runtime) enum Event<'a> {
     /// `Tx::stop_scroll` on `viewport`: drop any pending reveal targeting it, leaving other
     /// viewports' reveals and holds alone.
     Stop { viewport: &'a str },
+    /// `Tx::release_stick_bottom` on `viewport`: clear `at_end` and mark any pending reveal on
+    /// `viewport` detached so it does not re-pin `stick_bottom`.
+    ReleasePin { viewport: &'a str },
 }
 
 /// What placing a reveal asks of its viewport.
@@ -249,6 +336,11 @@ impl Requests {
         self.keeps = keeps;
     }
 
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_vec(&mut self.keeps, 8);
+        crate::runtime::rest::shrink_vec(&mut self.reveals, 8);
+    }
+
     fn arrive(&mut self, request: Request) {
         match request {
             Request::Capture(k) => {
@@ -277,12 +369,14 @@ impl Transition for Event<'_> {
     fn apply(self, requests: &mut Requests) -> Effects<Effect> {
         match self {
             Event::Arrive(request) => requests.arrive(request),
-            Event::Place { first, scope, key, viewport, center, at_end, from, to } => {
+            Event::Place { first, scope, key, highlight, viewport, center, detach, at_end, from, to } => {
                 if first {
                     requests.arrive(Request::Reveal(Reveal { scope: scope.map(str::to_owned),
-                        key: key.to_owned(), viewport: viewport.to_owned(), center, at_end }));
+                        key: key.to_owned(), highlight: highlight.map(str::to_owned),
+                        viewport: viewport.to_owned(), center, detach, at_end }));
                 } else if let Some(r) = requests.reveals.iter_mut().find(|r| r.viewport == viewport) {
-                    r.at_end |= at_end;
+                    r.detach |= detach;
+                    r.at_end = !r.detach && (r.at_end || at_end);
                 }
                 if (to - from).abs() < 0.5 {
                     if first { return Effects::one(Effect::Rest); }
@@ -292,11 +386,20 @@ impl Transition for Event<'_> {
                 if let Some(r) = requests.reveals.iter_mut().find(|r| r.viewport == viewport && r.at_end) {
                     r.scope = None;
                     r.key = key.to_owned();
+                    r.highlight = None;
                 }
             }
             Event::Cancel => { requests.keeps.clear(); requests.reveals.clear(); }
             Event::Destination => requests.reveals.clear(),
             Event::Stop { viewport } => requests.reveals.retain(|r| r.viewport != viewport),
+            Event::ReleasePin { viewport } => {
+                for r in &mut requests.reveals {
+                    if r.viewport == viewport {
+                        r.at_end = false;
+                        r.detach = true;
+                    }
+                }
+            }
         }
         Effects::none()
     }
@@ -342,23 +445,37 @@ where G: Fn(&str) -> bool, A: Fn(&str) -> bool, M: Fn(&Reveal) -> bool {
 impl RuntimeCore {
     /// Resolve stops, reveals and destinations against the tree from the update that requested them.
     pub(in crate::runtime) fn finish_scroll_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, follow: bool) {
-        let destination = !tx.scroll_bottom.is_empty() || !tx.scroll_pages.is_empty() || !tx.scroll_offsets.is_empty();
-        let stops = !tx.scroll_stops.is_empty();
-        if tx.scroll_to.is_empty() && !destination && !stops && !follow { return; }
-        if stops { self.stop_scrolls(std::mem::take(&mut tx.scroll_stops)); }
-        if tx.scroll_to.is_empty() && !destination && !follow { return; }
+        let snaps = tx.commit.snaps();
+        let Some(cold) = tx.cold.as_deref_mut().filter(|cold| cold.scrolls()) else {
+            // No request: only the caret to follow, if that.
+            if follow {
+                self.drop_scroll_holds();
+                self.step_scroll(0.0);
+                self.follow_caret(app);
+            }
+            return;
+        };
+        let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty();
+        if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
+        let released = if cold.scroll_releases.is_empty() {
+            Vec::new()
+        } else {
+            let keys = std::mem::take(&mut cold.scroll_releases);
+            self.release_stick_bottoms(&keys)
+        };
+        if cold.scroll_to.is_empty() && !destination && !follow { return; }
         self.drop_scroll_holds();
-        for r in tx.scroll_to.drain(..) { self.reveal_row(app, &r, tx.commit.snaps()); }
+        for r in cold.scroll_to.drain(..) { self.reveal_row(app, &r, snaps, &released); }
         if !destination && !follow { return; }
         self.step_scroll(0.0);
         if follow { self.follow_caret(app); }
-        if tx.commit.snaps() {
-            for (_, animated) in &mut tx.scroll_bottom { *animated = false; }
-            for r in &mut tx.scroll_offsets { r.glide = None; }
+        if snaps {
+            for (_, animated) in &mut cold.scroll_bottom { *animated = false; }
+            for r in &mut cold.scroll_offsets { r.glide = None; }
         }
-        if !tx.scroll_bottom.is_empty() { self.scroll_to_bottom(app, std::mem::take(&mut tx.scroll_bottom)); }
-        if !tx.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut tx.scroll_pages)); }
-        if !tx.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut tx.scroll_offsets)); }
+        if !cold.scroll_bottom.is_empty() { self.scroll_to_bottom(app, std::mem::take(&mut cold.scroll_bottom)); }
+        if !cold.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut cold.scroll_pages)); }
+        if !cold.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut cold.scroll_offsets)); }
         if destination { self.scroll.requests.step(Event::Destination); }
     }
 }

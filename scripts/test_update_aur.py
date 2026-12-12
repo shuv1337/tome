@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import unittest
 
 from update_aur import (
@@ -21,6 +22,46 @@ from update_aur import (
 
 DIGEST = "0" * 64
 OTHER_DIGEST = "1" * 64
+LAST_GTK4_RELEASE = (1, 2, 2)
+GTK4_REQUIRED_DEPENDS = {
+    "gstreamer>=1.20",
+    "gst-plugins-base",
+    "gtk4>=4.12",
+    "gtksourceview5",
+}
+GTK4_OPTIONAL_DEPENDS = {
+    "gst-libav: additional media format playback",
+    "gst-plugins-good: media playback in previews",
+}
+
+
+def pkgbuild_field(contents: str, name: str) -> str:
+    match = re.search(rf"^{re.escape(name)}=(.+)$", contents, re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"missing {name}= in PKGBUILD")
+    return match.group(1).strip()
+
+
+def pkgbuild_array(contents: str, name: str) -> list[str]:
+    match = re.search(
+        rf"^{re.escape(name)}=\((?:([^\n]+)|\n(.*?)\n)\)$",
+        contents,
+        re.MULTILINE | re.DOTALL,
+    )
+    if match is None:
+        raise AssertionError(f"missing {name}=(...) in PKGBUILD")
+    body = match.group(1) if match.group(1) is not None else match.group(2)
+    return re.findall(r"'([^']+)'", body)
+
+
+def srcinfo_values(contents: str, name: str) -> list[str]:
+    return re.findall(rf"^\t{re.escape(name)} = (.+)$", contents, re.MULTILINE)
+
+
+def core_version_tuple(version: str) -> tuple[int, int, int]:
+    core = release_version(version).split("-", 1)[0]
+    major, minor, patch = (int(part) for part in core.split("."))
+    return (major, minor, patch)
 
 
 class PackageVersionTests(unittest.TestCase):
@@ -128,6 +169,56 @@ class RenderTests(unittest.TestCase):
             render("@A@/@FORGOTTEN@", {"A": "one"})
         self.assertIn("FORGOTTEN", str(error.exception))
 
+    def test_committed_packages_match_template_and_srcinfo(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        template = (root / "packaging/aur/PKGBUILD.in").read_text()
+        for pkgname in PACKAGES:
+            directory = root / "packaging/aur" / pkgname
+            pkgbuild = (directory / "PKGBUILD").read_text()
+            srcinfo = (directory / ".SRCINFO").read_text()
+            release_ver = pkgbuild_field(pkgbuild, "_releasever")
+            pkgrel = int(pkgbuild_field(pkgbuild, "pkgrel"))
+            checksums = {
+                "x86_64": pkgbuild_array(pkgbuild, "sha256sums_x86_64")[0],
+                "aarch64": pkgbuild_array(pkgbuild, "sha256sums_aarch64")[0],
+            }
+            expected = render(
+                template,
+                package_values(pkgname, release_ver, pkgrel, checksums),
+            )
+            self.assertEqual(pkgbuild, expected)
+            self.assertEqual(
+                srcinfo_values(srcinfo, "pkgver"),
+                [package_version(release_ver)],
+            )
+            self.assertEqual(srcinfo_values(srcinfo, "pkgrel"), [str(pkgrel)])
+            self.assertEqual(
+                srcinfo_values(srcinfo, "depends"),
+                pkgbuild_array(pkgbuild, "depends"),
+            )
+            self.assertEqual(
+                srcinfo_values(srcinfo, "optdepends"),
+                pkgbuild_array(pkgbuild, "optdepends"),
+            )
+
+    def test_committed_gtk4_packages_retain_gtk4_runtime_dependencies(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        for pkgname in PACKAGES:
+            directory = root / "packaging/aur" / pkgname
+            pkgbuild = (directory / "PKGBUILD").read_text()
+            srcinfo = (directory / ".SRCINFO").read_text()
+            release_ver = pkgbuild_field(pkgbuild, "_releasever")
+            if core_version_tuple(release_ver) > LAST_GTK4_RELEASE:
+                continue
+            pkgbuild_depends = set(pkgbuild_array(pkgbuild, "depends"))
+            srcinfo_depends = set(srcinfo_values(srcinfo, "depends"))
+            self.assertLessEqual(GTK4_REQUIRED_DEPENDS, pkgbuild_depends)
+            self.assertLessEqual(GTK4_REQUIRED_DEPENDS, srcinfo_depends)
+            pkgbuild_optdepends = set(pkgbuild_array(pkgbuild, "optdepends"))
+            srcinfo_optdepends = set(srcinfo_values(srcinfo, "optdepends"))
+            self.assertLessEqual(GTK4_OPTIONAL_DEPENDS, pkgbuild_optdepends)
+            self.assertLessEqual(GTK4_OPTIONAL_DEPENDS, srcinfo_optdepends)
+
 
 class PackageValuesTests(unittest.TestCase):
     def setUp(self):
@@ -163,6 +254,30 @@ class PackageValuesTests(unittest.TestCase):
 
         self.assertEqual(values["SHA256_X86_64"], DIGEST)
         self.assertEqual(values["SHA256_AARCH64"], OTHER_DIGEST)
+
+    def test_each_release_depends_on_the_toolkit_it_was_built_with(self):
+        template = (
+            pathlib.Path(__file__).resolve().parent.parent / "packaging/aur/PKGBUILD.in"
+        ).read_text()
+        for version, uses_gtk4 in (
+            ("1.2.2", True),
+            ("1.2.2-rc.1", True),
+            ("1.3.0-rc.1", False),
+            ("1.3.0", False),
+        ):
+            with self.subTest(version=version):
+                pkgbuild = render(
+                    template, package_values("strata-bin", version, 1, self.checksums)
+                )
+                depends = set(pkgbuild_array(pkgbuild, "depends"))
+                optdepends = set(pkgbuild_array(pkgbuild, "optdepends"))
+                self.assertEqual(GTK4_REQUIRED_DEPENDS <= depends, uses_gtk4)
+                self.assertEqual(GTK4_OPTIONAL_DEPENDS <= optdepends, uses_gtk4)
+                self.assertEqual("libxkbcommon" in depends, not uses_gtk4)
+                if not uses_gtk4:
+                    self.assertFalse(
+                        {d for d in depends | optdepends if "gtk" in d or "gst" in d}
+                    )
 
     def test_the_packages_name_each_other_as_alternates(self):
         for pkgname, package in PACKAGES.items():

@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) mod content_slide;
 pub(super) mod flights;
+pub(super) mod launches;
 pub(super) mod fold_hold;
 pub(super) mod growth_rows;
 pub(super) mod growth_runs;
@@ -21,4 +22,8 @@ pub(super) mod tracks;
 pub(super) mod unseen_presence;
 
 #[cfg(test)]
+mod rest_within_tests;
+#[cfg(test)]
 mod tabular_live_text_tests;
+#[cfg(test)]
+mod transition_opacity_motion_tests;

@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 use crate::machine::{Attempt, Effects, Seq};
-use super::{Blend, Renderer, layer_blur, layers::FORMAT};
+use super::{Blend, Renderer, layer_blur};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Feature {
@@ -134,6 +134,13 @@ impl Breakers {
         health.step(&mut self.seq, event)
     }
 
+    /// Resets every lazy feature breaker back to `Untried` when `Renderer::layer_format` changes.
+    pub(super) fn reset_all(&mut self) {
+        self.isolation = Health::Untried;
+        self.plus_lighter = Health::Untried;
+        self.layer_blur = Health::Untried;
+    }
+
     /// Whether a check is waiting on the browser, which wakes the web host when answered.
     pub(super) fn checking(&self) -> bool {
         [&self.isolation, &self.plus_lighter, &self.layer_blur].iter().any(|h| matches!(h, Health::Checking { .. }))
@@ -154,7 +161,11 @@ impl Renderer {
     /// Whether an async browser error-scope check (primary uber shader or lazy feature breaker)
     /// is still waiting for `popErrorScope()` to resolve.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(crate) fn checking_gpu(&self) -> bool { self.breakers.checking() || self.uber_check.checking() }
+    pub(crate) fn checking_gpu(&self) -> bool {
+        self.breakers.checking()
+            || self.uber_check.checking()
+            || self.layers.element_shaders.as_ref().is_some_and(super::element_shader::Cache::checking)
+    }
 
     /// Advances any lazy feature breakers whose async browser error-scope check has answered,
     /// without encoding a GPU frame. Returns `true` when at least one breaker settled.
@@ -166,6 +177,9 @@ impl Renderer {
                 self.run_breaker(device, feature, answer);
                 settled = true;
             }
+        }
+        if let Some(cache) = &mut self.layers.element_shaders {
+            settled |= cache.poll_checks();
         }
         settled
     }
@@ -196,9 +210,13 @@ impl Renderer {
                     let verdict = self.harvest_warmed_feature(device, feature)
                         .unwrap_or_else(|| {
                             #[cfg(target_arch = "wasm32")]
-                            { checked(device, &wake, || self.build_feature(device, feature)) }
+                            let v = checked(device, &wake, || self.build_feature(device, feature));
                             #[cfg(not(target_arch = "wasm32"))]
-                            { checked(device, || self.build_feature(device, feature)) }
+                            let v = checked(device, || self.build_feature(device, feature));
+                            if matches!(v, Verdict::Now(None)) {
+                                self.cache_feature_pipelines(device, feature);
+                            }
+                            v
                         });
                     queue.extend(self.breakers.step(feature, Event::Built(verdict)));
                 }
@@ -209,38 +227,136 @@ impl Renderer {
     }
 
     fn build_feature(&mut self, device: &wgpu::Device, feature: Feature) {
+        use super::pipelines::cache;
         // `Rgba8Snorm` never allows `RENDER_ATTACHMENT`, so every pipeline fails validation
         // regardless of blend state or passthrough bytecode.
         #[cfg(test)]
-        let format = if self.breakers.refuse == Some(feature) { wgpu::TextureFormat::Rgba8Snorm } else { FORMAT };
+        let refused = self.breakers.refuse == Some(feature);
         #[cfg(not(test))]
-        let format = FORMAT;
+        let refused = false;
+        let layer_fmt = self.layer_format();
+        let format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
+        let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
         match feature {
             Feature::Isolation => {
-                if !self.extra.iter().any(|(f, _)| *f == FORMAT) {
-                    let pipeline = Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
-                    self.extra.push((FORMAT, pipeline));
+                if refused || (layer_fmt != self.format && !self.extra.iter().any(|(f, _)| *f == layer_fmt)) {
+                    let key = cache::UberPipelineKey {
+                        uber: self.uber_key,
+                        format,
+                        vertex_entry: self.vertex_entry,
+                        blend: Blend::SourceOver,
+                    };
+                    let pipeline = device_cache
+                        .as_ref()
+                        .and_then(|c| c.get_uber_pipeline(key))
+                        .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver));
+                    if !refused && layer_fmt != self.format && !self.extra.iter().any(|(f, _)| *f == layer_fmt) {
+                        self.extra.push((layer_fmt, pipeline));
+                    }
                 }
                 let formats: Vec<_> = [self.format].into_iter().chain(self.extra.iter().map(|(f, _)| *f)).collect();
-                for format in formats { self.add_layer_format(device, format); }
+                for fmt in formats { self.add_layer_format(device, fmt); }
             }
             Feature::PlusLighter => {
-                let primary = Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::PlusLighter);
+                let primary_key = cache::UberPipelineKey {
+                    uber: self.uber_key,
+                    format,
+                    vertex_entry: self.vertex_entry,
+                    blend: Blend::PlusLighter,
+                };
+                let primary = device_cache
+                    .as_ref()
+                    .and_then(|c| c.get_uber_pipeline(primary_key))
+                    .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::PlusLighter));
                 let composite = if self.vertex_entry == "vs" {
                     primary.clone()
                 } else {
-                    Self::pipeline(device, &self.layout, &self.shader, format, "vs", Blend::PlusLighter)
+                    let comp_key = cache::UberPipelineKey {
+                        uber: self.uber_key,
+                        format,
+                        vertex_entry: "vs",
+                        blend: Blend::PlusLighter,
+                    };
+                    device_cache
+                        .as_ref()
+                        .and_then(|c| c.get_uber_pipeline(comp_key))
+                        .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, "vs", Blend::PlusLighter))
                 };
                 self.layers.additive = Some((primary, composite));
             }
-            Feature::LayerBlur => self.layers.blur = Some(layer_blur::Pipeline::new(device, format)),
+            Feature::LayerBlur => {
+                let precompiled = cache::pass_precompiled();
+                let blur = device_cache
+                    .as_ref()
+                    .and_then(|c| c.get_layer_blur(format, precompiled))
+                    .unwrap_or_else(|| layer_blur::Pipeline::new_uncached(device, format));
+                self.layers.blur = Some(blur);
+            }
+        }
+    }
+
+    /// Commits validated pipelines built by `build_feature` into the per-device cache once error
+    /// scopes confirm zero GPU errors. Refused builds never reach this path.
+    fn cache_feature_pipelines(&self, device: &wgpu::Device, feature: Feature) {
+        use super::pipelines::cache;
+        #[cfg(test)]
+        if self.breakers.refuse == Some(feature) {
+            return;
+        }
+        let Some(c) = cache::for_device(device) else { return };
+        let layer_fmt = self.layer_format();
+        match feature {
+            Feature::Isolation => {
+                if let Some((_, pipeline)) = self.extra.iter().find(|(f, _)| *f == layer_fmt) {
+                    c.put_uber_pipeline(
+                        cache::UberPipelineKey {
+                            uber: self.uber_key,
+                            format: layer_fmt,
+                            vertex_entry: self.vertex_entry,
+                            blend: Blend::SourceOver,
+                        },
+                        pipeline.clone(),
+                    );
+                }
+            }
+            Feature::PlusLighter => {
+                if let Some((primary, composite)) = &self.layers.additive {
+                    c.put_uber_pipeline(
+                        cache::UberPipelineKey {
+                            uber: self.uber_key,
+                            format: layer_fmt,
+                            vertex_entry: self.vertex_entry,
+                            blend: Blend::PlusLighter,
+                        },
+                        primary.clone(),
+                    );
+                    if self.vertex_entry != "vs" {
+                        c.put_uber_pipeline(
+                            cache::UberPipelineKey {
+                                uber: self.uber_key,
+                                format: layer_fmt,
+                                vertex_entry: "vs",
+                                blend: Blend::PlusLighter,
+                            },
+                            composite.clone(),
+                        );
+                    }
+                }
+            }
+            Feature::LayerBlur => {
+                if let Some(blur) = &self.layers.blur {
+                    c.put_layer_blur(layer_fmt, cache::pass_precompiled(), blur.clone());
+                }
+            }
         }
     }
 
     fn drop_feature(&mut self, feature: Feature) {
+        let layer_fmt = self.layer_format();
         match feature {
             Feature::Isolation => {
-                self.extra.retain(|(f, _)| *f != FORMAT);
+                let explicit = &self.layers.explicit_formats;
+                self.extra.retain(|(f, _)| *f != layer_fmt || explicit.contains(f));
                 let broken = matches!(self.breakers.isolation, Health::Broken);
                 self.drop_layer_pipelines(broken);
             }
@@ -274,16 +390,7 @@ fn checked(device: &wgpu::Device, wake: &super::shader_check::WakeSlot, build: i
         return checked_sync_scopes(device, build);
     };
     build();
-    let answer = Answer::default();
-    let to = answer.clone();
-    let wake = wake.clone();
-    scopes.pop(move |error| {
-        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-        if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            wake();
-        }
-    });
-    Verdict::Later(answer)
+    Verdict::Later(super::shader_check::pop_scope_answer(scopes, wake))
 }
 
 fn report(device: &wgpu::Device, feature: Feature, why: &str) {

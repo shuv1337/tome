@@ -5,125 +5,73 @@
 
 use std::time::Duration;
 
+use super::present_drain::{PresentDrain, TickDecision};
 use crate::frame::surface_stats::Pacing;
 use crate::machine::Effects;
 use crate::time::Instant;
 
-/// Low Power Mode caps a built-in ProMotion panel at 60 Hz even when CoreVideo still reports
-/// 120 Hz.
+/// Low Power Mode caps frame pacing at 60 Hz on high-refresh displays (both built-in ProMotion
+/// panels where CoreVideo still reports 120 Hz and external high-refresh displays).
 pub(crate) const LOW_POWER_FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+/// Unsteered frame cap under `ThermalState::Serious` (30 Hz: halves 60 Hz, quarters 120 Hz,
+/// and paces 100 Hz external displays at 25 Hz).
+pub(crate) const THERMAL_SERIOUS_AMBIENT_FRAME: Duration = Duration::from_nanos(1_000_000_000 / 30);
+/// Steered frame cap under `ThermalState::Critical` (30 Hz).
+pub(crate) const THERMAL_CRITICAL_STEERED_FRAME: Duration = Duration::from_nanos(1_000_000_000 / 30);
+/// Unsteered frame cap under `ThermalState::Critical` (20 Hz: evenly divides 60, 100, and 120 Hz).
+pub(crate) const THERMAL_CRITICAL_AMBIENT_FRAME: Duration = Duration::from_nanos(1_000_000_000 / 20);
+/// How often an active display link re-polls macOS Low Power Mode and thermal state so long
+/// continuous streams adapt mid-stream without stopping the link.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const POWER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long after the last live user input motion stays at full display rate even if no
-/// unbroken run of presents started immediately after that input.
-pub(crate) const STEERED_IDLE: Duration = Duration::from_millis(600);
-/// Maximum gap between the last input and the first present of a steered run, and between
-/// consecutive presents in that run.
-pub(crate) const STEERED_RUN_GAP: Duration = Duration::from_millis(100);
-/// Maximum total duration after the last input that an unbroken run of presents keeps full
-/// display rate before an opt-in ambient cap applies.
-pub(crate) const STEERED_RUN_MAX: Duration = Duration::from_secs(2);
-
-/// Whether an unbroken run of presented frames followed the last live input closely enough to
-/// stay at full display rate past [`STEERED_IDLE`] (up to [`STEERED_RUN_MAX`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SteeredRun {
-    /// No unbroken run started within [`STEERED_RUN_GAP`] of `last_input`, or the run paused.
-    None,
-    /// An unbroken run of presents started within [`STEERED_RUN_GAP`] of `last_input` and last
-    /// presented at `last_present`.
-    Active { last_present: Instant },
-}
-
-/// Whether recent user input is steering this window's motion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Steering {
-    /// No recent user input is steering motion; an opt-in ambient frame-rate cap applies.
+/// macOS thermal pressure levels (`NSProcessInfoThermalState`), kept platform-independent so
+/// every pacing transition runs headless on every host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ThermalState {
+    /// Cool / normal operating temperature: no thermal cap.
     #[default]
-    Ambient,
-    /// Live user input arrived at `last_input`, optionally followed by an unbroken run of
-    /// presents.
-    Steered { last_input: Instant, run: SteeredRun },
+    Nominal,
+    /// Mild thermal pressure: user-steered motion stays at full display rate; unsteered motion
+    /// caps at 60 Hz (`LOW_POWER_FRAME`).
+    Fair,
+    /// High thermal pressure (e.g. a fanless laptop under sustained GPU load): steered motion
+    /// caps at 60 Hz and unsteered motion caps at 30 Hz.
+    Serious,
+    /// Critical thermal pressure: steered motion caps at 30 Hz and unsteered motion caps at 20 Hz.
+    Critical,
 }
 
-impl Steering {
-    /// Whether motion at `now` is steered by recent user input: true within [`STEERED_IDLE`]
-    /// (600 ms) of `last_input`, or within [`STEERED_RUN_MAX`] (2 s) while an unbroken run of
-    /// presents started within [`STEERED_RUN_GAP`] (100 ms) of `last_input` and has not paused
-    /// for more than [`STEERED_RUN_GAP`].
-    pub(crate) fn is_steered(&self, now: Instant) -> bool {
-        match *self {
-            Self::Ambient => false,
-            Self::Steered { last_input, run } => {
-                let since_input = now.saturating_duration_since(last_input);
-                if since_input <= STEERED_IDLE {
-                    return true;
-                }
-                since_input <= STEERED_RUN_MAX
-                    && matches!(
-                        run,
-                        SteeredRun::Active { last_present }
-                            if now.saturating_duration_since(last_present) <= STEERED_RUN_GAP
-                    )
-            }
+impl ThermalState {
+    /// Base cap applied to all frames (including user-steered motion) under this thermal state.
+    pub(crate) fn steered_period(self) -> Option<Duration> {
+        match self {
+            Self::Nominal | Self::Fair => None,
+            Self::Serious => Some(LOW_POWER_FRAME),
+            Self::Critical => Some(THERMAL_CRITICAL_STEERED_FRAME),
+        }
+    }
+
+    /// Cap applied to unsteered (ambient) frames under this thermal state.
+    pub(crate) fn ambient_period(self) -> Option<Duration> {
+        match self {
+            Self::Nominal => None,
+            Self::Fair => Some(LOW_POWER_FRAME),
+            Self::Serious => Some(THERMAL_SERIOUS_AMBIENT_FRAME),
+            Self::Critical => Some(THERMAL_CRITICAL_AMBIENT_FRAME),
         }
     }
 }
 
-/// What happens to [`Steering`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SteeringEvent {
-    /// Live user input (key, pointer, wheel, touch, gesture, or file drag/drop) reached the
-    /// window at `at`.
-    Input { at: Instant },
-    /// A frame finished submitting/presenting at `at`.
-    Presented { at: Instant },
+/// Whether the display link should re-read macOS Low Power Mode and thermal state at `now`.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn power_poll_due(last_check: Option<Instant>, now: Instant) -> bool {
+    last_check.is_none_or(|at| now.saturating_duration_since(at) >= POWER_POLL_INTERVAL)
 }
 
-/// Effects emitted by [`step_steering`] (none today; kept uniform with `rune::machine`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SteeringEffect {}
-
-/// Pure transition for [`Steering`].
-pub(crate) fn step_steering(
-    state: &mut Steering,
-    event: SteeringEvent,
-) -> Effects<SteeringEffect> {
-    match (*state, event) {
-        (Steering::Steered { run: SteeredRun::Active { last_present }, .. }, SteeringEvent::Input { at }) => {
-            let run = if at.saturating_duration_since(last_present) <= STEERED_RUN_GAP {
-                SteeredRun::Active { last_present }
-            } else {
-                SteeredRun::None
-            };
-            *state = Steering::Steered { last_input: at, run };
-        }
-        (_, SteeringEvent::Input { at }) => {
-            *state = Steering::Steered { last_input: at, run: SteeredRun::None };
-        }
-        (Steering::Ambient, SteeringEvent::Presented { .. }) => {}
-        (Steering::Steered { last_input, run }, SteeringEvent::Presented { at }) => {
-            let next_run = match run {
-                SteeredRun::None => {
-                    if at.saturating_duration_since(last_input) <= STEERED_RUN_GAP {
-                        SteeredRun::Active { last_present: at }
-                    } else {
-                        SteeredRun::None
-                    }
-                }
-                SteeredRun::Active { last_present } => {
-                    if at.saturating_duration_since(last_present) <= STEERED_RUN_GAP {
-                        SteeredRun::Active { last_present: at }
-                    } else {
-                        SteeredRun::None
-                    }
-                }
-            };
-            let candidate = Steering::Steered { last_input, run: next_run };
-            *state = if candidate.is_steered(at) { candidate } else { Steering::Ambient };
-        }
-    }
-    Effects::none()
-}
+#[cfg(test)]
+pub(crate) use crate::window::frame_cap::{STEERED_IDLE, SteeredRun};
+pub(crate) use crate::window::frame_cap::{Steering, SteeringEvent, step_steering};
 
 /// How long a running display link coasts after a visible window settles idle before stopping.
 /// Matches Chromium's `ExternalBeginFrameSourceMac` (`kMaxKeepAliveCount = 20`) and
@@ -355,6 +303,20 @@ pub(crate) fn permits(
     permits_paced(last, last_target, target, now, period, period)
 }
 
+/// Whether a CoreVideo tick that fired `tick_age` ago is still fresh enough to drive a frame
+/// right now. While `LinkState::Coasting`, CoreVideo updates `target` on every vsync without
+/// waking the main thread; because `output.hostTime` sits 1.4-2 refreshes ahead of `now`, an
+/// input arriving 8-15 ms after a coasting tick still satisfies `now < target`. Drawing on
+/// that stale tick submits out of phase with vsync, causing back-to-back double frames and
+/// skipped next refreshes. Rejecting stale coasting ticks older than `hw_period / 4` (or active
+/// ticks older than `hw_period / 2`) lets the already-resumed `Active` link lock cleanly onto
+/// the upcoming vsync.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn tick_is_fresh(tick_age: Duration, hw_period: Duration, was_coasting: bool) -> bool {
+    let limit = if was_coasting { hw_period / 4 } else { hw_period / 2 };
+    tick_age <= limit
+}
+
 fn permits_paced(
     last: Option<Instant>,
     last_target: Option<Instant>,
@@ -363,7 +325,15 @@ fn permits_paced(
     period: Duration,
     hw_period: Duration,
 ) -> bool {
-    let half = period / 2;
+    // Reject back-to-back burst submissions right after a very late present or idle restart
+    // without halving 60 Hz to a 30 Hz cliff when a frame takes 13-14.5 ms (> 75% of 16.67 ms).
+    // CoreVideo's `output.hostTime` is ~1.4-2 refreshes ahead of `now`, so an on-time tick for
+    // the next refresh arrives while `last_target` is still in the future. `min_gap` on `target`
+    // enforces the refresh-rate cadence (including ambient/thermal caps), while `min_present_gap`
+    // (capped at 2 ms, scaling down as `period / 4` above 125 Hz) guards only against duplicate
+    // or burst fires immediately after a present.
+    const MAX_MIN_PRESENT_GAP: Duration = Duration::from_millis(2);
+    let min_present_gap = (period / 4).min(MAX_MIN_PRESENT_GAP);
     let min_gap = if period == hw_period {
         period * 3 / 4
     } else {
@@ -371,7 +341,7 @@ fn permits_paced(
     };
     now < target
         && last_target.is_none_or(|last| target >= last + min_gap)
-        && last.is_none_or(|last| now.saturating_duration_since(last) >= half)
+        && last.is_none_or(|last| now.saturating_duration_since(last) > min_present_gap)
 }
 
 fn opportunity_paced(
@@ -432,9 +402,13 @@ pub(crate) struct DisplayLinkCore {
     last_target: Option<Instant>,
     period: Duration,
     capped: bool,
+    thermal: ThermalState,
     ambient_period: Option<Duration>,
+    unfocused_period: Option<Duration>,
+    focused: bool,
     steering: Steering,
     urgent: UrgentAdmission,
+    drain: PresentDrain,
 }
 
 impl DisplayLinkCore {
@@ -445,41 +419,110 @@ impl DisplayLinkCore {
             last_target: None,
             period,
             capped: false,
+            thermal: ThermalState::Nominal,
             ambient_period: None,
+            unfocused_period: None,
+            focused: true,
             steering: Steering::Ambient,
             urgent: UrgentAdmission::Idle,
+            drain: PresentDrain::new(),
         }
     }
 
     pub(crate) fn state(&self) -> LinkState { self.state }
     pub(crate) fn paced(&self) -> bool { self.state.active() }
     pub(crate) fn hardware_running(&self) -> bool { self.state.hardware_running() }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hw_period(&self) -> Duration { self.period }
 
     pub(crate) fn frame_period(&self) -> Duration {
-        if self.capped { self.period.max(LOW_POWER_FRAME) } else { self.period }
+        let mut period = self.period;
+        if self.capped {
+            period = period.max(LOW_POWER_FRAME);
+        }
+        if let Some(thermal) = self.thermal.steered_period() {
+            period = period.max(thermal);
+        }
+        period
     }
 
-    /// Effective frame period at `now`, applying `ambient_period` only when no recent user input
-    /// is steering the window (composing monotonically with Low Power Mode).
-    pub(crate) fn frame_period_at(&self, now: Instant) -> Duration {
-        let base = self.frame_period();
-        match self.ambient_period {
-            Some(ambient) if !self.steering.is_steered(now) => base.max(ambient),
-            _ => base,
+    /// Longest active pacing cap at `now` (Low Power Mode, thermal pressure, and—when
+    /// unsteered—opt-in `ambient_period` and `unfocused_period`), or `None` when uncapped.
+    pub(crate) fn cap_period_at(&self, now: Instant) -> Option<Duration> {
+        let mut cap: Option<Duration> = None;
+        let mut apply = |d: Duration| cap = Some(cap.map_or(d, |cur| cur.max(d)));
+        if self.capped {
+            apply(LOW_POWER_FRAME);
         }
+        if let Some(thermal) = self.thermal.steered_period() {
+            apply(thermal);
+        }
+        if !self.steering.is_steered(now) {
+            if let Some(thermal) = self.thermal.ambient_period() {
+                apply(thermal);
+            }
+            if let Some(ambient) = self.ambient_period {
+                apply(ambient);
+            }
+            if !self.focused
+                && let Some(unfocused) = self.unfocused_period
+            {
+                apply(unfocused);
+            }
+        }
+        cap
+    }
+
+    /// Effective frame period at `now`: steered frames use [`Self::frame_period`], while
+    /// unsteered frames compose monotonically with thermal ambient caps, opt-in
+    /// `ambient_period`, and (when unfocused) opt-in `unfocused_period` so the lowest active
+    /// rate (longest frame period) wins.
+    pub(crate) fn frame_period_at(&self, now: Instant) -> Duration {
+        self.cap_period_at(now).map_or(self.period, |cap| self.period.max(cap))
     }
 
     pub(crate) fn refresh_hz(&self) -> f64 { 1.0 / self.frame_period().as_secs_f64() }
 
     pub(crate) fn set_period(&mut self, period: Duration) {
-        if !period.is_zero() { self.period = period; }
+        if !period.is_zero() {
+            if self.period.abs_diff(period) > Duration::from_millis(1) {
+                self.drain.reset_for_display();
+            }
+            self.period = period;
+        }
     }
 
     pub(crate) fn set_capped(&mut self, capped: bool) { self.capped = capped; }
 
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn set_thermal(&mut self, thermal: ThermalState) { self.thermal = thermal; }
+
+    #[cfg(test)]
+    pub(crate) fn thermal(&self) -> ThermalState { self.thermal }
+
     pub(crate) fn set_ambient_period(&mut self, period: Option<Duration>) {
         self.ambient_period = period.filter(|p| !p.is_zero());
     }
+
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn set_unfocused_period(&mut self, period: Option<Duration>) {
+        self.unfocused_period = period.filter(|p| !p.is_zero());
+    }
+
+    /// Updates whether the window currently holds focus. Losing focus drops any stale steered
+    /// run immediately so ambient, unfocused, and thermal caps take effect on the next tick;
+    /// live pointer/wheel/touch input over an unfocused window still calls `note_input` and
+    /// lifts the cap immediately.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        if !focused {
+            let _ = step_steering(&mut self.steering, SteeringEvent::FocusLost);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focused(&self) -> bool { self.focused }
 
     pub(crate) fn note_input(&mut self, at: Instant) {
         let _ = step_steering(&mut self.steering, SteeringEvent::Input { at });
@@ -533,13 +576,54 @@ impl DisplayLinkCore {
 
     pub(crate) fn stop(&mut self) -> Effects<LinkEffect> {
         let _ = self.take_urgent();
+        self.drain.reset_queue();
         step(&mut self.state, LinkEvent::Stop)
     }
+
+    pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) {
+        self.drain.record_submitted(drawable_seq, target, cpu_work, self.period);
+    }
+
+    pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
+        self.drain.record_presented(drawable_seq, presented_at, self.period);
+    }
+
+    pub(crate) fn note_transactional_frame(&mut self) {
+        self.drain.cancel_pending_skip();
+    }
+
+    pub(crate) fn reset_drain(&mut self) {
+        self.drain.reset_queue();
+    }
+
+    pub(crate) fn reset_display_drain(&mut self) {
+        self.drain.reset_for_display();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain(&self) -> &PresentDrain { &self.drain }
 
     pub(crate) fn claim(&mut self, tick: Option<Instant>, now: Instant) -> Opportunity {
         let period = self.frame_period_at(now);
         let urgent = self.take_urgent();
         let next = match opportunity_paced(tick, self.last_present, self.last_target, now, period, self.period) {
+            Opportunity::Tick(target) => {
+                let was_rested = rested(self.last_present, self.last_target, now, self.period);
+                match self.drain.on_tick_opportunity(self.last_target, target, self.period, was_rested, urgent) {
+                    TickDecision::Draw => Opportunity::Tick(target),
+                    TickDecision::Skip => {
+                        // Reserve this skipped vsync slot for the queued drawable draining out of
+                        // CAMetalLayer's FIFO so a mid-refresh wake cannot slip Opportunity::Now
+                        // into the gap before the next tick.
+                        self.last_target = Some(target);
+                        return Opportunity::Wait;
+                    }
+                }
+            }
+            Opportunity::Now => {
+                self.drain.on_gap();
+                Opportunity::Now
+            }
             Opportunity::Wait if urgent => Opportunity::UrgentNow,
             other => other,
         };
@@ -559,6 +643,13 @@ impl DisplayLinkCore {
 
     pub(crate) fn presented(&mut self, at: Instant) {
         self.last_present = Some(at);
+        // A frame submitted after its target cannot scan out before `at`; advance `last_target`
+        // so a stale tick cannot immediately stack a second drawable behind a late frame.
+        if let Some(target) = &mut self.last_target
+            && at > *target
+        {
+            *target = at;
+        }
         let _ = step_steering(&mut self.steering, SteeringEvent::Presented { at });
     }
 }
@@ -570,3 +661,7 @@ mod tests;
 #[cfg(test)]
 #[path = "display_link_urgent_tests.rs"]
 mod urgent_tests;
+
+#[cfg(test)]
+#[path = "display_link_power_tests.rs"]
+mod power_tests;

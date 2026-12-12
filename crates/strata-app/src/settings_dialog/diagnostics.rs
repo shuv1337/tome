@@ -19,9 +19,9 @@ use std::{
 
 use rune::Tx;
 use strata_core::i18n::tr;
-use strata_desktop::services::package_manager::PackageManager;
+use strata_desktop::{build_info::updater_enabled, services::package_manager::PackageManager};
 
-use checks::{Check, CheckId, GROUPS, custom_actions, terminal};
+use checks::{Check, CheckId, GROUPS, check_enabled, custom_actions, terminal};
 pub(super) use view::build;
 
 use crate::{
@@ -99,7 +99,7 @@ impl DiagnosticsState {
     }
 
     fn apply_check(&mut self, generation: u64, check: Check) -> bool {
-        if self.generation != generation {
+        if self.generation != generation || !check_enabled(check.id, updater_enabled()) {
             return false;
         }
         self.results.insert(check.id, check);
@@ -128,9 +128,12 @@ impl DiagnosticsState {
         if self.pending_parts > 0 {
             return false;
         }
+        let updater = updater_enabled();
         for (_, ids) in GROUPS {
             for &id in ids {
-                self.results.entry(id).or_insert_with(|| Check::not_run(id));
+                if check_enabled(id, updater) {
+                    self.results.entry(id).or_insert_with(|| Check::not_run(id));
+                }
             }
         }
         self.running = false;
@@ -186,6 +189,7 @@ pub(super) fn start(app: &mut App, _tx: &mut Tx) {
     let weak_poll = state.later.downgrade();
     let active_generation = Arc::clone(&state.active_generation);
     let registry = crate::custom_actions::shared_registry(app);
+    let preferred = crate::terminal::preference_snapshot(app);
     glib::MainContext::default().spawn_local(async move {
         let facts =
             gio::spawn_blocking(|| (PackageManager::detect(), runner::detect_environment())).await;
@@ -207,7 +211,7 @@ pub(super) fn start(app: &mut App, _tx: &mut Tx) {
             generation,
             receiver,
         );
-        let local = local_checks(registry).await;
+        let local = local_checks(registry, preferred).await;
         if active_generation.load(Ordering::Acquire) != generation {
             return;
         }
@@ -279,10 +283,13 @@ fn attach_receiver_poll(
     });
 }
 
-async fn local_checks(registry: std::rc::Rc<strata_fs::services::ActionRegistry>) -> [Check; 4] {
-    let blocking = gio::spawn_blocking(|| {
-        let terminal_prog =
-            Emulator::resolve().map(|term| term.program().to_string_lossy().into_owned());
+async fn local_checks(
+    registry: std::rc::Rc<strata_fs::services::ActionRegistry>,
+    preferred: Option<std::ffi::OsString>,
+) -> [Check; 4] {
+    let blocking = gio::spawn_blocking(move || {
+        let terminal_prog = Emulator::resolve(preferred.as_deref())
+            .map(|term| term.program().to_string_lossy().into_owned());
         let languages = strata_components::code_view::highlight::language_count();
         let watch_limit = runner::read_inotify_watch_limit();
         (terminal_prog, languages, watch_limit)
@@ -332,7 +339,8 @@ fn run_install_command(app: &mut App, id: CheckId, command: &str) {
     let weak = state.later.downgrade();
     let finished =
         tr("The command opened in your terminal. Run diagnostics again when it finishes.");
-    install_command::run_in_terminal(weak, command, move |app, outcome| {
+    let preferred = crate::terminal::preference_snapshot(app);
+    install_command::run_in_terminal(weak, command, preferred, move |app, outcome| {
         let diag = &mut app.settings_dialog.diagnostics;
         if diag.generation != generation {
             return false;

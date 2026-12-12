@@ -18,7 +18,7 @@ mod tests;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{El, ScrollPos, Tx, col, el};
+use rune::{Align, El, ScrollPos, Tx, col, el};
 use strata_kit::look::Look;
 
 pub use column::{Cell, Column, ColumnId, WIDTH_CEILING};
@@ -31,11 +31,16 @@ pub use state::{ListTableState, MenuAt};
 
 use crate::collection::element::{Collection, CollectionState, Roles, RowCx, Slot, viewport_path};
 use crate::collection::pointer::PointerSettings;
-use crate::contract::EntrySource;
-use crate::scroll::{BarLook, Target, anchor};
+use crate::contract::{EntrySource, Rect};
+use crate::scroll::{BarLook, Target, WheelHandoff, anchor};
 use resolve::{Inputs, Resolved, resolve};
 
-/// The words of the columns menu and its button, which the host translates; the defaults are English.
+/// The blank above and below each row: GTK's 1 px row margins.
+pub const ROW_GAP_Y: f32 = 1.0;
+/// The blank above the first row when ungrouped: GTK's list padding.
+const TOP_PAD: f32 = 7.0;
+
+/// The words of the columns menu, its button, and sort-direction descriptions, which the host translates; the defaults are English.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ListTableLabels {
@@ -47,6 +52,10 @@ pub struct ListTableLabels {
     pub fixed: Option<String>,
     /// The item that restores the default columns ("Reset to default columns").
     pub reset: String,
+    /// Accessible description for a column header sorted ascending ("Sorted ascending").
+    pub sorted_ascending: String,
+    /// Accessible description for a column header sorted descending ("Sorted descending").
+    pub sorted_descending: String,
 }
 
 impl Default for ListTableLabels {
@@ -56,8 +65,23 @@ impl Default for ListTableLabels {
             heading: "COLUMNS".into(),
             fixed: None,
             reset: "Reset to default columns".into(),
+            sorted_ascending: "Sorted ascending".into(),
+            sorted_descending: "Sorted descending".into(),
         }
     }
+}
+
+/// One visible column after resolving order, visibility, widths, and viewport fit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedColumn {
+    /// The column's id.
+    pub id: ColumnId,
+    /// Its resolved drawn width, in points.
+    pub width: f32,
+    /// Whether it is the primary (icon + name) column.
+    pub primary: bool,
+    /// How its cells align horizontally.
+    pub align: Align,
 }
 
 /// What the table reads from the host's state, in one accessor.
@@ -86,6 +110,7 @@ type SortFn<S> = Rc<dyn Fn(&mut S, SortIntent, &mut Tx)>;
 type LayoutFn<S> = Rc<dyn Fn(&mut S, LayoutChange, &mut Tx)>;
 type WidthsFn<S> = Rc<dyn Fn(&mut S, ColumnWidths, &mut Tx)>;
 type SidewaysFn<S> = Rc<dyn Fn(&S) -> Box<dyn Fn(ScrollPos)>>;
+type ViewportFn<S> = Rc<dyn Fn(&mut S, Rect, &mut Tx) -> bool>;
 
 /// What the table was built with, shared by its parts' handlers.
 pub(crate) struct Shared<S> {
@@ -99,8 +124,10 @@ pub(crate) struct Shared<S> {
     on_sort: Option<SortFn<S>>,
     on_layout: Option<LayoutFn<S>>,
     on_widths: Option<WidthsFn<S>>,
+    on_viewport: Option<ViewportFn<S>>,
     sideways: Vec<SidewaysFn<S>>,
     labels: Rc<ListTableLabels>,
+    wheel_handoff: Option<WheelHandoff>,
 }
 
 impl<S> Clone for Shared<S> {
@@ -116,8 +143,10 @@ impl<S> Clone for Shared<S> {
             on_sort: self.on_sort.clone(),
             on_layout: self.on_layout.clone(),
             on_widths: self.on_widths.clone(),
+            on_viewport: self.on_viewport.clone(),
             sideways: self.sideways.clone(),
             labels: self.labels.clone(),
+            wheel_handoff: self.wheel_handoff.clone(),
         }
     }
 }
@@ -153,8 +182,10 @@ impl<S: 'static> ListTable<S> {
                 on_sort: None,
                 on_layout: None,
                 on_widths: None,
+                on_viewport: None,
                 sideways: Vec::new(),
                 labels: Rc::new(ListTableLabels::default()),
+                wheel_handoff: None,
             },
         }
     }
@@ -180,6 +211,25 @@ impl<S: 'static> ListTable<S> {
         self
     }
 
+    /// Dismisses the columns menu on an outside wheel tick and hands wheels inside `handoff`
+    /// to their listing viewports (consuming wheels over other regions such as the sidebar).
+    pub fn wheel_handoff(mut self, handoff: WheelHandoff) -> Self {
+        self.shared.wheel_handoff = Some(handoff);
+        self
+    }
+
+    /// Opens the columns menu at `at`, focuses its first enabled item, and records optional
+    /// `(element_key, keyboard_ring)` focus return for when the menu closes.
+    pub fn open_columns_menu(
+        &self,
+        s: &mut S,
+        at: MenuAt,
+        return_focus: Option<(String, bool)>,
+        tx: &mut Tx,
+    ) {
+        menu::open(&self.shared, s, at, return_focus, tx);
+    }
+
     /// The primary column's label (matched text, say), instead of the middle-truncated name.
     pub fn label(mut self, slot: Slot<S>) -> Self {
         self.shared.label = Some(slot);
@@ -201,6 +251,12 @@ impl<S: 'static> ListTable<S> {
     /// Hears new widths, once per resize or fit: the host keeps them for this scope.
     pub fn on_widths(mut self, f: impl Fn(&mut S, ColumnWidths, &mut Tx) + 'static) -> Self {
         self.shared.on_widths = Some(Rc::new(f));
+        self
+    }
+
+    /// Hears the sideways scroll viewport's laid-out rect in window points; return `true` if state changed.
+    pub fn on_viewport(mut self, f: impl Fn(&mut S, Rect, &mut Tx) -> bool + 'static) -> Self {
+        self.shared.on_viewport = Some(Rc::new(f));
         self
     }
 
@@ -254,11 +310,26 @@ impl<S: 'static> ListTable<S> {
         ColumnLayout::new(self.shared.columns.iter().map(|c| c.id.clone()))
     }
 
+    /// The currently visible columns with their resolved widths, in display order.
+    pub fn resolved_columns(&self, s: &S) -> Vec<ResolvedColumn> {
+        let resolved = self.resolved(s);
+        resolved
+            .cols
+            .iter()
+            .map(|p| ResolvedColumn {
+                id: p.id.clone(),
+                width: p.w,
+                primary: p.primary,
+                align: self.shared.columns[p.def].align,
+            })
+            .collect()
+    }
+
     /// The columns as `s` lays them out now.
     fn resolved(&self, s: &S) -> Rc<Resolved> {
         let parts = (self.shared.parts)(s);
         let look = parts.look;
-        let lead = strata_kit::slots::collection::row_inset(look) + look.space.xs;
+        let lead = strata_kit::slots::list::ROW_MARGIN;
         let live = parts.table.resize.as_ref().map(|r| (&r.column, r.live));
         Rc::new(resolve(
             &self.shared.columns,
@@ -266,7 +337,7 @@ impl<S: 'static> ListTable<S> {
                 layout: parts.layout,
                 widths: parts.widths,
                 live,
-                viewport: parts.table.width,
+                viewport: parts.table.viewport.w,
                 lead,
                 scale: text_scale(look),
             },
@@ -303,7 +374,8 @@ impl<S: 'static> ListTable<S> {
             .copied()
             .unwrap_or_default()
             .drag_selected_rows(false);
-        base.roles(Roles::LIST)
+        let mut coll = base
+            .roles(Roles::LIST)
             .settings(pointer)
             .on_scroll(move |p| {
                 feed.set(p);
@@ -314,9 +386,12 @@ impl<S: 'static> ListTable<S> {
                 let look = BarLook::list((edge_shared.parts)(s).look);
                 Some(edge_bar.build::<S>(&bar_key, &target, look))
             })
-            .row_height(|_: &S, look: &Look| strata_kit::slots::list::row_height(look))
-            .row_gap_y(1.0)
-            .label(self.shared.label.clone().unwrap_or_else(rows::label))
+            .row_height(|_: &S, look: &Look| {
+                strata_kit::slots::list::row_height(look) + 2.0 * ROW_GAP_Y
+            })
+            .row_gap_y(ROW_GAP_Y)
+            .row_insets(strata_kit::slots::list::ROW_MARGIN, 0.0)
+            .top_pad(TOP_PAD)
             .content(rows::content(
                 shared,
                 resolved,
@@ -327,9 +402,13 @@ impl<S: 'static> ListTable<S> {
                 if index >= parts.source.len() {
                     return crate::collection::element::Region::Gutter;
                 }
-                let name = parts.source.entry(index).name;
+                let name = parts.source.entry(index).shown_name();
                 rows::region(&region_resolved, parts.look, name, local)
-            })
+            });
+        if let Some(label) = self.shared.label.clone() {
+            coll = coll.label(label);
+        }
+        coll
     }
 
     /// The table: `base` with its parts and the heading strip.
@@ -339,8 +418,9 @@ impl<S: 'static> ListTable<S> {
         let strip = header::strip(&shared, &resolved, s);
         let strip = menu::headings(&shared, s, strip, layer);
         let header = Rc::new(RefCell::new(Some(strip)));
+        let unused = header.clone();
         let parts = (shared.parts)(s);
-        let width = parts.table.width;
+        let width = parts.table.viewport.w;
         let (bar, sideways_bar) = (parts.table.bar.clone(), parts.table.sideways_bar.clone());
         let sideways_look = BarLook::app(parts.look).horizontal();
         let sideways_overflows =
@@ -367,7 +447,7 @@ impl<S: 'static> ListTable<S> {
             .min_h(0.0)
             .min_w(0.0)
             .clip_soft(0.0)
-            .child(self.backdrop(parts.look))
+            .child(self.backdrop(parts.look, unused.borrow().is_none()))
             .child(scroll)
             .child(anchor(0.0, 0.0, sideways));
         bar.area(sideways_bar.area(content))
@@ -397,32 +477,38 @@ impl<S: 'static> ListTable<S> {
             })
             .on_layout_tx(move |s: &mut S, r, tx: &mut Tx| {
                 let st = (layout_shared.table_mut)(s);
-                if st.width == r[2] {
+                let rect = Rect::from(r);
+                let mut changed = st.viewport.w != rect.w;
+                st.viewport = rect;
+                if let Some(on_viewport) = &layout_shared.on_viewport {
+                    changed |= on_viewport(s, rect, tx);
+                }
+                if !changed {
                     tx.live_only();
-                } else {
-                    st.width = r[2];
                 }
             })
             .child(inner.child(list))
     }
 
-    fn backdrop(&self, look: &Look) -> El {
+    /// The heading strip's band shows only while the collection drew the strip.
+    fn backdrop(&self, look: &Look, headed: bool) -> El {
         let kit = &look.kit;
         let heading_h = strata_kit::slots::list::heading_height(look);
+        let band = headed.then(|| {
+            el().key(format!("{}-header-backdrop", self.shared.key))
+                .w_full()
+                .h(heading_h)
+                .fill(kit.c.bg_deep)
+                .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_base)
+                .a11y_hidden()
+                .inert()
+        });
         col()
             .key(format!("{}-backdrop", self.shared.key))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .a11y_hidden()
             .inert()
-            .child(
-                el().key(format!("{}-header-backdrop", self.shared.key))
-                    .w_full()
-                    .h(heading_h)
-                    .fill(kit.c.bg_deep)
-                    .border_sides([0.0, 0.0, 1.0, 0.0], kit.c.border_base)
-                    .a11y_hidden()
-                    .inert(),
-            )
+            .children(band)
             .child(
                 el().key(format!("{}-body-backdrop", self.shared.key))
                     .w_full()

@@ -30,7 +30,7 @@ fn zooms(m: rune::Mods) -> bool {
 }
 
 fn claims(app: &App, e: &WheelEvent) -> Option<Sizes> {
-    if !zooms(e.mods) {
+    if app.browser.is_chooser_mode() || !zooms(e.mods) {
         return None;
     }
     if !e.mods.shift {
@@ -63,7 +63,7 @@ pub(crate) fn heard(app: &mut App, e: WheelEvent, tx: &mut Tx) -> bool {
     let steps = zoom.steps.steps(&e);
     match (steps, sizes) {
         (0, _) => tx.live_only(),
-        (steps, Sizes::Text) => super::text_size::step(app, steps),
+        (steps, Sizes::Text) => super::text_size::step(app, steps, tx),
         (steps, Sizes::Tiles) => icons::size::step(app, steps, tx),
     }
     true

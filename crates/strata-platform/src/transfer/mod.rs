@@ -22,7 +22,7 @@ mod event;
 pub mod mime;
 pub(crate) mod pipe;
 pub(crate) mod wayland;
-mod windows;
+pub(crate) mod windows;
 pub(crate) mod x11;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -33,6 +33,8 @@ use rune::raw_window_handle::RawWindowHandle;
 pub use data::{ReadLimits, SourceSpec, Writer};
 pub use error::{Error, ReadError, Unsupported};
 pub use event::{Action, Event, Route, Selection, SelectionOffer, SourceId, Subscription};
+#[cfg(all(test, feature = "clipboard"))]
+pub(crate) use event::{Done, ReadOffer};
 pub use wayland::{DragOffer, Prefer};
 pub use x11::HandOff;
 
@@ -61,8 +63,10 @@ pub struct Wants {
     pub data_control: DataControl,
     pub prefer: Prefer,
     pub x11_fallback: bool,
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub as_if_no_shared_display: bool,
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub as_if_no_data_control: bool,
 }
@@ -74,7 +78,9 @@ impl Default for Wants {
             data_control: DataControl::default(),
             prefer: Prefer::default(),
             x11_fallback: false,
+            #[cfg(any(test, feature = "test-support"))]
             as_if_no_shared_display: false,
+            #[cfg(any(test, feature = "test-support"))]
             as_if_no_data_control: false,
         }
     }
@@ -136,9 +142,17 @@ pub struct Transfer(Arc<Hub>);
 
 impl Transfer {
     pub fn attach(window: &WindowHandle, wants: Wants) -> Result<(Transfer, bool), Error> {
+        Transfer::attach_for(window, wants, windows::DIRECT)
+    }
+
+    pub(crate) fn attach_for(
+        window: &WindowHandle,
+        wants: Wants,
+        owner: u8,
+    ) -> Result<(Transfer, bool), Error> {
         let mut hub = lock(&HUB);
         if let Some(h) = hub.as_ref() {
-            h.windows.attach(window.clone());
+            h.windows.attach_owner(window.clone(), owner);
             return Ok((Transfer(h.clone()), false));
         }
         let kind = window
@@ -150,7 +164,7 @@ impl Transfer {
             .map_err(Error::WindowClosed)?
             .map_err(|k| Error::Unsupported(Unsupported::NotLinux(k)))?;
         let windows = Arc::new(Windows::default());
-        windows.attach(window.clone());
+        windows.attach_owner(window.clone(), owner);
         let subs = Subscribers::default();
         let (backend, status) = match kind {
             "wayland" => wayland_backend(window, &windows, &subs, wants)?,
@@ -179,6 +193,15 @@ impl Transfer {
         Ok((Transfer(h), true))
     }
 
+    /// Drops the direct attachment for window `key`, removing it once no shim holds it.
+    pub fn detach(&self, key: &str) -> bool {
+        self.detach_for(key, windows::DIRECT)
+    }
+
+    pub(crate) fn detach_for(&self, key: &str, owner: u8) -> bool {
+        self.0.windows.detach_owner(key, owner)
+    }
+
     /// The substrate, if one is bound.
     pub fn current() -> Option<Transfer> {
         lock(&HUB).clone().map(Transfer)
@@ -201,6 +224,7 @@ impl Transfer {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn provoke_protocol_error_on_own_connection(&self) -> bool {
         match &self.0.backend {
@@ -209,6 +233,7 @@ impl Transfer {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn provoke_x11_connection_failure(&self) -> bool {
         match self.selections_x11() {
@@ -218,9 +243,41 @@ impl Transfer {
     }
 
     /// A test hook for strata-platform's own tests: how many windows the substrate tracks.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn attached_windows(&self) -> usize {
         self.0.windows.len()
+    }
+
+    #[cfg(all(test, any(feature = "clipboard", feature = "dnd")))]
+    pub(crate) fn stub_for_test(status: Status) -> Transfer {
+        Transfer(Arc::new(Hub {
+            ui: std::thread::current().id(),
+            status,
+            windows: Arc::new(Windows::default()),
+            subs: Subscribers::default(),
+            backend: Backend::Wayland {
+                shared: None,
+                own: None,
+                x11: None,
+            },
+            before_shutdown: Mutex::new(Vec::new()),
+        }))
+    }
+
+    #[cfg(all(test, any(feature = "clipboard", feature = "dnd")))]
+    pub(crate) fn attach_owner_unpruned(&self, window: WindowHandle, owner: u8) {
+        self.0.windows.attach_owner_unpruned(window, owner);
+    }
+
+    #[cfg(all(test, any(feature = "clipboard", feature = "dnd")))]
+    pub(crate) fn has_owner(&self, key: &str, owner: u8) -> bool {
+        self.0.windows.has_owner(key, owner)
+    }
+
+    #[cfg(all(test, feature = "dnd"))]
+    pub(crate) fn emit_for_test(&self, events: Vec<Event>) {
+        self.0.subs.emit(events);
     }
 
     /// The newest key or button serial on winit's display.
@@ -381,13 +438,6 @@ impl Transfer {
     }
 }
 
-#[cfg(feature = "foreign-parent")]
-impl Transfer {
-    pub(crate) fn detach(&self, key: &str) -> bool {
-        self.0.windows.detach(key)
-    }
-}
-
 #[cfg(feature = "dnd")]
 impl Transfer {
     /// The X11 side, on X11.
@@ -396,6 +446,11 @@ impl Transfer {
             Backend::X11(x) => Some(x),
             Backend::Wayland { .. } => None,
         }
+    }
+
+    /// Live seat keyboard modifiers on winit's Wayland display, when known.
+    pub(crate) fn wayland_mods(&self) -> Option<rune::Mods> {
+        self.shared().and_then(|c| c.mods())
     }
 }
 
@@ -407,38 +462,97 @@ impl Transfer {
     }
 }
 
+fn connect_shared(
+    window: &WindowHandle,
+    windows: &Arc<Windows>,
+    subs: &Subscribers,
+    wants: Wants,
+) -> Result<(Option<Arc<wayland::Conn>>, Option<Unsupported>), Error> {
+    if !wants.shared {
+        return Ok((None, None));
+    }
+    let on_shared = matches!(
+        wants.data_control,
+        DataControl::Shared | DataControl::SharedElseOwn
+    );
+    #[cfg(any(test, feature = "test-support"))]
+    let control = on_shared
+        .then_some(wants.prefer)
+        .filter(|_| !wants.as_if_no_data_control);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let control = on_shared.then_some(wants.prefer);
+    match wayland::Conn::shared(
+        window,
+        windows.clone(),
+        subs.clone(),
+        control,
+        #[cfg(any(test, feature = "test-support"))]
+        wants.as_if_no_shared_display,
+    ) {
+        Ok(c) => Ok((Some(c), None)),
+        Err(Error::Unsupported(u)) => Ok((None, Some(u))),
+        Err(e) => Err(e),
+    }
+}
+
+fn connect_own(
+    subs: &Subscribers,
+    wants: Wants,
+    has_shared: bool,
+) -> Result<(Option<Arc<wayland::Conn>>, Option<Unsupported>), Error> {
+    match wayland::Conn::own(
+        subs.clone(),
+        wants.prefer,
+        #[cfg(any(test, feature = "test-support"))]
+        wants.as_if_no_data_control,
+    ) {
+        Ok(c) => Ok((Some(c), None)),
+        Err(Error::Unsupported(u)) => Ok((None, Some(u))),
+        Err(e) if !has_shared => Err(e),
+        Err(_) => Ok((None, None)),
+    }
+}
+
+fn x11_fallback_backend(
+    subs: &Subscribers,
+    wants: Wants,
+    unsupported: Option<Unsupported>,
+) -> Result<(Backend, Status), Error> {
+    let why = unsupported.unwrap_or(Unsupported::NothingWanted);
+    let display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let try_x11 = wants.x11_fallback && display && why != Unsupported::NothingWanted;
+    if !try_x11 {
+        return Err(Error::Unsupported(why));
+    }
+    // No Xwayland to reach is the same answer as no fallback: no route here.
+    let Ok(x11) = x11::X11::start(subs.clone()) else {
+        return Err(Error::Unsupported(why));
+    };
+    let status = Status {
+        backend: "wayland",
+        shared: false,
+        own: false,
+        data_control: None,
+        unsupported: Some(why),
+        x11: true,
+    };
+    Ok((
+        Backend::Wayland {
+            shared: None,
+            own: None,
+            x11: Some(x11),
+        },
+        status,
+    ))
+}
+
 fn wayland_backend(
     window: &WindowHandle,
     windows: &Arc<Windows>,
     subs: &Subscribers,
     wants: Wants,
 ) -> Result<(Backend, Status), Error> {
-    let on_shared = matches!(
-        wants.data_control,
-        DataControl::Shared | DataControl::SharedElseOwn
-    );
-    let mut unsupported = None;
-    let shared = if wants.shared {
-        let control = on_shared
-            .then_some(wants.prefer)
-            .filter(|_| !wants.as_if_no_data_control);
-        match wayland::Conn::shared(
-            window,
-            windows.clone(),
-            subs.clone(),
-            control,
-            wants.as_if_no_shared_display,
-        ) {
-            Ok(c) => Some(c),
-            Err(Error::Unsupported(u)) => {
-                unsupported = Some(u);
-                None
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        None
-    };
+    let (shared, mut unsupported) = connect_shared(window, windows, subs, wants)?;
     let shared_control = shared.as_ref().and_then(|c| c.data_control());
     let want_own = match wants.data_control {
         DataControl::Own => true,
@@ -446,44 +560,16 @@ fn wayland_backend(
         DataControl::Off | DataControl::Shared => false,
     };
     let own = if want_own {
-        match wayland::Conn::own(subs.clone(), wants.prefer, wants.as_if_no_data_control) {
-            Ok(c) => Some(c),
-            Err(Error::Unsupported(u)) => {
-                unsupported.get_or_insert(u);
-                None
-            }
-            Err(e) if shared.is_none() => return Err(e),
-            Err(_) => None,
+        let (conn, own_unsupported) = connect_own(subs, wants, shared.is_some())?;
+        if let Some(u) = own_unsupported {
+            unsupported.get_or_insert(u);
         }
+        conn
     } else {
         None
     };
     if shared.is_none() && own.is_none() {
-        let why = unsupported.unwrap_or(Unsupported::NothingWanted);
-        let display = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
-        if !(wants.x11_fallback && display) || why == Unsupported::NothingWanted {
-            return Err(Error::Unsupported(why));
-        }
-        // No Xwayland to reach is the same answer as no fallback: no route here.
-        let Ok(x11) = x11::X11::start(subs.clone()) else {
-            return Err(Error::Unsupported(why));
-        };
-        let status = Status {
-            backend: "wayland",
-            shared: false,
-            own: false,
-            data_control: None,
-            unsupported: Some(why),
-            x11: true,
-        };
-        return Ok((
-            Backend::Wayland {
-                shared: None,
-                own: None,
-                x11: Some(x11),
-            },
-            status,
-        ));
+        return x11_fallback_backend(subs, wants, unsupported);
     }
     let status = Status {
         backend: "wayland",

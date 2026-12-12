@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{El, KeyEvent, Side, Tx, el, icon, row, text};
+use rune::{El, KeyEvent, Side, TextStyle, Tx, el, icon, row, text};
 use strata_kit::icons::IconName;
 use strata_kit::slots::sidebar as slot;
 
 use super::intent::{Section, SidebarIntent};
-use super::rows::{ACTION_SLOT, Ctx, action_icon_size, tenxer_key};
+use super::rows::{Ctx, action_icon_size_for, action_slot_for, tenxer_key};
+
+/// GTK's `0.78em`, less the height its hinting trims at fractional scales.
+const HEADING_EM: f32 = 0.74;
 
 /// Whether a heading draws its count: collapsed, with at least one row.
 pub(crate) fn shows_count(collapsed: bool, rows: usize) -> bool {
@@ -40,6 +43,8 @@ pub(crate) fn heading<S: 'static>(
     let access = ctx.access;
     let toggle = move |s: &mut S, tx: &mut Tx, emit: &super::Emit<S>| {
         let collapsed = access(s).toggle(section);
+        // A section opens and closes at once: its rows neither fade nor slide.
+        tx.instant();
         emit(s, SidebarIntent::SectionToggled { section, collapsed }, tx);
     };
     let press_emit = ctx.emit.clone();
@@ -70,7 +75,9 @@ fn heading_body<S>(
     } else {
         IconName::ChevronDown
     };
-    let chevron = icon(look.icon(chevron_name), action_icon_size(look))
+    let chevron_slot_size = action_slot_for(look, slot::heading_height(look));
+    let chevron_size = action_icon_size_for(look, chevron_slot_size);
+    let chevron = icon(look.icon(chevron_name), chevron_size)
         .key("chevron")
         .color(slot::row_icon(look))
         .opacity(0.65)
@@ -82,26 +89,33 @@ fn heading_body<S>(
             .help(ctx.labels.heading(section))
             .help_side(Side::Right);
     }
+    // GTK set the title over the row icons and ended the chevron 2 px inside the row.
+    let font = TextStyle {
+        size: look.kit.ty.ui.size * HEADING_EM,
+        weight: 700.0,
+        ..look.ty.heading
+    };
     let chevron_slot = row()
         .key("chevron-slot")
-        .size(ACTION_SLOT, ACTION_SLOT)
+        .w(chevron_size)
+        .h(chevron_slot_size)
+        .mr(2.0)
         .center()
         .child(chevron)
         .a11y_hidden();
     let mut h = h
-        .pl(slot::ROW_INSET)
-        .pr(super::build::full_row_trailing_pad(look))
-        .gap(look.space.sm)
+        .pl(((slot::icon_box(look) - slot::icon_glyph(look)) / 2.0).floor())
         .child(
             text(ctx.labels.heading(section))
                 .key("title")
-                .font(look.ty.heading)
+                .font(font)
                 .color(c.text_muted)
                 .a11y_hidden(),
         )
         .child(
             el().key("rule")
                 .h(1.0)
+                .mx(8.0)
                 .grow(1.0)
                 .fill(slot::divider_color(look))
                 .a11y_hidden(),
@@ -110,8 +124,8 @@ fn heading_body<S>(
         h = h.child(
             text(rows.to_string())
                 .key("count")
-                .font(look.ty.heading)
-                .color(c.text_faint)
+                .font(font)
+                .color(c.text_muted)
                 .a11y_hidden(),
         );
     }

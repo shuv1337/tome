@@ -4,7 +4,7 @@
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
     io,
     ops::ControlFlow,
@@ -26,7 +26,9 @@ use crate::{
         mount_watch,
     },
     model::Location,
-    services::{LocationValidationError, file_activity, io_error_detail},
+    services::{
+        ItemIdentity, LocationValidationError, file_activity, fold_for_search, io_error_detail,
+    },
 };
 
 #[derive(Debug)]
@@ -161,6 +163,48 @@ pub async fn presence(locations: &[Location], cancellable: &gio::Cancellable) ->
         .into_iter()
         .map(|answer| answer.unwrap_or(Presence::Unknown))
         .collect()
+}
+
+/// Returns the `(location, identity)` entries whose matching original is still in Trash,
+/// preserving the caller's order.
+pub async fn trashed_originals(
+    candidates: &[(Location, ItemIdentity)],
+    cancellable: &gio::Cancellable,
+) -> Vec<(Location, ItemIdentity)> {
+    if candidates.is_empty() || cancellable.is_cancelled() {
+        return Vec::new();
+    }
+    let locations: Vec<_> = candidates
+        .iter()
+        .map(|(location, _)| location.clone())
+        .collect();
+    let originals: HashMap<_, _> = candidates.iter().cloned().collect();
+    match super::restore::trashed_entries_for_originals(&locations, cancellable, &originals).await {
+        Ok(found) => candidates
+            .iter()
+            .zip(found)
+            .filter_map(|(candidate, entry)| entry.ok().map(|_| candidate.clone()))
+            .collect(),
+        Err(error) if super::was_cancelled(&error) => Vec::new(),
+        Err(_) => {
+            let mut present = Vec::new();
+            for (location, identity) in candidates {
+                if cancellable.is_cancelled() {
+                    break;
+                }
+                let found = super::restore::trashed_merge_original(
+                    location.clone(),
+                    cancellable.clone(),
+                    originals.clone(),
+                )
+                .await;
+                if found.is_ok() {
+                    present.push((location.clone(), *identity));
+                }
+            }
+            present
+        }
+    }
 }
 
 fn names_in(
@@ -331,7 +375,7 @@ pub async fn child_folders(
     include_hidden: bool,
     scanned: usize,
 ) -> Vec<String> {
-    let (folder, prefix) = (dir.to_owned(), prefix.to_lowercase());
+    let (folder, prefix) = (dir.to_owned(), fold_for_search(prefix));
     let kind = format!("folders named {prefix:?}…, hidden {include_hidden}, among {scanned}");
     mount_lanes::run_joined(dir, kind, move |progress, cancellable| {
         let real = folder.canonicalize().unwrap_or_else(|_| folder.clone());
@@ -353,7 +397,7 @@ pub async fn child_folders(
                 }
                 let shown = name.to_string_lossy();
                 if !include_hidden && shown.starts_with('.')
-                    || !shown.to_lowercase().starts_with(&prefix)
+                    || !fold_for_search(&shown).starts_with(&prefix)
                 {
                     continue;
                 }

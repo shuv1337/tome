@@ -478,18 +478,20 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
         let snap = dir.join(name);
         let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script.to_str().unwrap(),
             "--scale", "2", "--at", "0.5", "--snap", snap.to_str().unwrap()];
-        crate::try_run_windows_with_args(crate::RunOptions::default(), args.map(String::from), move |displays| {
+        let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.map(String::from), move |displays| {
             assert_eq!(displays[0].size, (240, 160), "one display the backdrop's size");
             [crate::WindowSpec::new("back", fill()).state(red).options(crate::WindowOptions {
                 position: Some((40, 40)), physical_size: Some((100, 60)), ..Default::default()
             }), crate::WindowSpec::new("panel", fill()).state(blue).configured_options(crate::WindowOptions {
                 borderless: true, position: Some((160, 100)), physical_size: Some((40, 40)), ..Default::default()
             }.macos(crate::MacWindowOptions::default().shadow(false)))]
-        }).unwrap();
-        std::fs::read(snap).unwrap()
+        }).unwrap().expect("desktop run returns headless report");
+        (std::fs::read(snap).unwrap(), run)
     };
-    let bytes = render("a.png");
-    assert_eq!(bytes, render("b.png"), "byte-identical across runs");
+    let (bytes, first_run) = render("a.png");
+    let (second_bytes, run) = render("b.png");
+    assert_eq!(bytes, second_bytes, "byte-identical across runs");
+    assert!(!std::ptr::eq(first_run, run), "consecutive runs return distinct reports");
     let png = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
     let px = |x: u32, y: u32| png.get_pixel(x, y).0;
     assert_eq!(png.dimensions(), (240, 160));
@@ -503,7 +505,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     assert!(below[0] < 112 && below[0] == below[2], "a soft shadow under the window: {below:?}");
     assert_eq!(px(180, 146), [128, 128, 128, 255], "no shadow when the window asks for none");
     assert_eq!(px(4, 156), [128, 128, 128, 255], "the backdrop elsewhere");
-    let run = headless_run().unwrap();
+    assert!(headless_run().is_none(), "try_run_windows_with_args_report must not leave headless_run() latched");
     assert_eq!(run.desktop(), Some(backdrop.as_path()));
     let frames = run.windows_at(0.5);
     let back = frames.iter().find(|f| f.key == "back").unwrap();
@@ -548,10 +550,10 @@ fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl
     let mut args = vec!["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--at", &at, "--snap", snap.to_str().unwrap()];
     args.extend_from_slice(extra);
-    crate::try_run_windows_with_args(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap();
+    let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap().unwrap();
     let png = ::image::open(&snap).unwrap().into_rgba8();
     std::fs::remove_dir_all(&dir).unwrap();
-    (png, headless_run().unwrap())
+    (png, run)
 }
 
 /// Window pixels at (20, 20) to (120, 80) of the output, and at (160, 40) to (220, 100).
@@ -580,7 +582,7 @@ fn desktop_frame_shows_what_a_handler_did_to_another_window_that_frame() {
     assert_eq!(*KEYED.lock().unwrap(), ["launcher"]);
     let p = png.get_pixel(70, 50).0;
     assert!(p[1] > 245 && p[0] < 10, "the note changed in this frame: {p:?}");
-    assert_eq!((focus_of(&run, 0.1, "notes"), focus_of(&run, 0.1, "launcher")), ((true, true), (false, false)));
+    assert_eq!((focus_of(run, 0.1, "notes"), focus_of(run, 0.1, "launcher")), ((true, true), (false, false)));
 }
 
 #[test]
@@ -594,8 +596,8 @@ fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
         let (a, _) = pair("a", RED, Some(handle), |b, _| b.focus(), left());
         vec![a.on_focus(|_, focused, tx| if !focused { tx.close_window() }).boxed(), b.boxed()]
     });
-    assert_eq!(focus_of(&run, 0.1, "a"), (true, true));
-    assert_eq!((focus_of(&run, 0.2, "a"), focus_of(&run, 0.2, "b")), ((false, false), (true, true)));
+    assert_eq!(focus_of(run, 0.1, "a"), (true, true));
+    assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((false, false), (true, true)));
     assert_eq!(png.get_pixel(40, 50).0, [128, 128, 128, 255], "a is gone from the frame");
 
     // The last shown window closes; losing the keyboard, it opens `c`, which shows at once.
@@ -605,7 +607,7 @@ fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
         let a = a.on_focus(|p, focused, _| if !focused && let Some(c) = &p.other { c.open() });
         vec![c.boxed(), a.boxed()]
     });
-    assert_eq!((focus_of(&run, 0.1, "a"), focus_of(&run, 0.1, "c")), ((false, false), (true, true)));
+    assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "c")), ((false, false), (true, true)));
     let p = png.get_pixel(190, 70).0;
     assert!(p[2] > 245 && p[0] < 10, "c draws in that frame: {p:?}");
 }
@@ -627,12 +629,12 @@ fn desktop_click_on_the_backdrop_deactivates_the_app_until_it_refocuses() {
     let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(tree["windows"][0]["focused"], json!(false), "--tree reports no focus while inactive");
-    assert_eq!(focus_of(&run, 0.0, "a"), (true, true));
-    assert_eq!(focus_of(&run, 0.2, "a"), (true, false));
+    assert_eq!(focus_of(run, 0.0, "a"), (true, true));
+    assert_eq!(focus_of(run, 0.2, "a"), (true, false));
     assert!(KEYED.lock().unwrap().is_empty(), "keys while inactive go to another app");
 
     let (_, run) = desktop_case("inactive", script, 0.5, &[], || vec![pair("a", RED, None, |_, _| {}, left()).0.boxed()]);
-    assert_eq!(focus_of(&run, 0.3, "a"), (true, true));
+    assert_eq!(focus_of(run, 0.3, "a"), (true, true));
     assert_eq!(*KEYED.lock().unwrap(), ["a"], "only the key after refocusing lands");
 }
 
@@ -648,7 +650,7 @@ fn desktop_click_through_window_never_takes_the_keyboard() {
         let (a, _) = pair("a", RED, Some(handle), |hud, _| { hud.open(); hud.focus(); }, left());
         vec![a.boxed(), hud.boxed()]
     });
-    assert_eq!((focus_of(&run, 0.1, "a"), focus_of(&run, 0.1, "hud")), ((true, true), (true, false)));
+    assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "hud")), ((true, true), (true, false)));
     assert_eq!(*KEYED.lock().unwrap(), ["a", "a"]);
 }
 
@@ -693,10 +695,10 @@ fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crat
     std::fs::write(&script_path, script).unwrap();
     let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--tree", tree.to_str().unwrap()];
-    let options = crate::RunOptions { accessory, ..Default::default() };
-    crate::try_run_windows_with_args(options, args.map(String::from), move |_| windows()).unwrap();
+    let options = crate::RunOptions { accessory };
+    let run = crate::try_run_windows_with_args_report(options, args.map(String::from), move |_| windows()).unwrap().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    headless_run().unwrap()
+    run
 }
 
 #[test]

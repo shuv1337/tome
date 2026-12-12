@@ -20,7 +20,7 @@ pub fn blank(view: &str) -> String {
     format!("{view}-blank")
 }
 
-/// The key of a column's header, under its collection: `{column}-header`.
+/// The key of a column's header, a sibling of `{column}` inside `{column}-body`: `{column}-header`.
 pub fn header(column: &str) -> String {
     format!("{column}-header")
 }
@@ -43,6 +43,11 @@ pub fn indicator(column: &str) -> String {
 /// The key of a column header's loading spinner.
 pub fn spinner(column: &str) -> String {
     format!("{column}-spinner")
+}
+
+/// The key of a column header's partial-listing warning icon.
+pub fn truncated(column: &str) -> String {
+    format!("{column}-truncated")
 }
 
 /// The key of the static vertical divider line along a column's right edge.

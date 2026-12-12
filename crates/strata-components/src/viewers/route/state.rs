@@ -13,6 +13,9 @@ pub const PLAYBACK_SECONDS: f64 = 15.0;
 /// The shortest time between two text commits during playback, in seconds: about 10 Hz.
 pub const TEXT_INTERVAL: f64 = 0.1;
 
+/// Maximum elapsed time applied in a single playback tick, in seconds.
+pub const MAX_TICK_DT: f64 = 0.25;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RouteData {
     /// The display name.
@@ -188,6 +191,14 @@ impl RouteState {
         &self.data
     }
 
+    pub fn set_position(&mut self, position: Option<Position>) -> bool {
+        if self.data.position == position {
+            return false;
+        }
+        self.data.position = position;
+        true
+    }
+
     pub fn labels(&self) -> &RouteLabels {
         &self.labels
     }
@@ -324,16 +335,22 @@ impl RouteState {
             return false;
         }
         tx.wake_after(std::time::Duration::from_millis(16));
+        if !now.is_finite() {
+            return false;
+        }
         if let Some(last) = self.last_tick.replace(now) {
-            let total = self.data.distance_m;
-            let to = self.distance() + (now - last).max(0.0) / PLAYBACK_SECONDS * total;
-            self.move_to(to.min(total));
-            if to >= total {
-                self.pause();
-                return self.stale();
+            let dt = (now - last).clamp(0.0, MAX_TICK_DT);
+            if dt > 0.0 {
+                let total = self.data.distance_m;
+                let to = self.distance() + dt / PLAYBACK_SECONDS * total;
+                self.move_to(to.min(total));
+                if to >= total {
+                    self.pause();
+                    return self.stale();
+                }
             }
         }
-        if self.stale() && now - self.text_at >= TEXT_INTERVAL {
+        if self.stale() && (now < self.text_at || now - self.text_at >= TEXT_INTERVAL) {
             self.text_at = now;
             return true;
         }

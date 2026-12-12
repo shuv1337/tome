@@ -77,6 +77,11 @@ pub(super) fn message(check: &Check) -> String {
             limit = integer(*limit)
         )
         .into_owned(),
+        Finding::KdeMtpConflict { daemon } => rust_i18n::t!(
+            "KDE's MTP service is also installed, and whichever claims a phone first leaves the other with no storage. If a phone appears empty, unplug it, run pkill -x %{daemon}, then reconnect it unlocked.",
+            daemon = daemon
+        )
+        .into_owned(),
         Finding::TerminalMissing => crate::terminal::no_terminal_message(),
         Finding::ActionsBroken {
             unavailable,
@@ -126,6 +131,7 @@ fn sentence(finding: &Finding) -> &'static str {
         Finding::SlowVideoThumbnails => {
             "ffmpegthumbnailer isn't installed, so video thumbnails use FFmpeg and load more slowly."
         }
+        Finding::NoAudioOutput => "No audio output is available.",
         Finding::NoRawConverter => {
             "No RAW converter was found, so RAW photos show only their embedded preview."
         }
@@ -148,9 +154,6 @@ fn sentence(finding: &Finding) -> &'static str {
         }
         Finding::BackendInstalled => "The GVfs backend is installed.",
         Finding::BackendMissing => "The GVfs backend isn't installed.",
-        Finding::KdeMtpConflict => {
-            "KDE's MTP service is also installed, and whichever claims a phone first leaves the other with no storage. If a phone appears empty, unplug it, run pkill -x kiod6, then reconnect it unlocked."
-        }
         Finding::RequiresGvfs => "Unavailable while GVfs isn't running.",
         Finding::DrivesReady => "UDisks2 and the GVfs volume monitor are available.",
         Finding::UdisksMissing => {
@@ -183,6 +186,7 @@ fn sentence(finding: &Finding) -> &'static str {
         | Finding::Missing(_)
         | Finding::AudioOutput { .. }
         | Finding::WatchLimitLow { .. }
+        | Finding::KdeMtpConflict { .. }
         | Finding::TerminalMissing
         | Finding::ActionsBroken { .. } => {
             unreachable!("{finding:?} has a formatted message")

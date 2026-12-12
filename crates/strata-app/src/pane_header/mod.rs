@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Drag, El, KeyEvent, Phase, PointerEvent, Tx, row, text};
+use rune::{Drag, El, Key, KeyEvent, Mods, Phase, PointerEvent, Tx, row, text};
 use strata_components::{
     context_menu::{ContextMenu, ContextMenuState, MenuIntent, MenuTarget, menu_chord},
     contract::Point,
     header,
+    scroll::WheelHandoff,
 };
 use strata_core::i18n::tr;
 use strata_desktop::keys::{
-    Keys,
-    bindings::{CONTEXT_MENU, HISTORY_BACK, HISTORY_FORWARD, PARENT_FOLDER},
+    Keys, Modifiers,
+    bindings::{
+        BACKSPACE, CONTEXT_MENU, DOWN, HISTORY_BACK, HISTORY_FORWARD, LEFT, PARENT_FOLDER, RIGHT,
+        UP,
+    },
 };
 use strata_kit::icons::IconName;
 
 use crate::{
     App, buttons,
-    commands::{self, Holds, On, Situation},
+    commands::{self, Action, Holds, On, Situation},
     location::labels::with_keys,
     shell,
     slots::{Frame, Part, Place, Setup},
@@ -24,8 +28,14 @@ use crate::{
 pub(crate) mod actions;
 mod empty_trash;
 mod history;
+mod leftovers;
+mod nav;
 mod refresh;
 mod thumbnail_size;
+
+pub(crate) use nav::{
+    column_filter_tab, focus_column_from_listing, focus_from_listing, is_column_control,
+};
 
 #[cfg(test)]
 mod tests;
@@ -41,12 +51,28 @@ pub(crate) struct PaneHeader {
     swallow: bool,
     /// Back's box in window points, where the history opens under it.
     back: [f32; 4],
+    /// Where keyboard focus returns when the non-modal history menu closes.
+    return_focus: Option<String>,
+    /// Whether the history menu was opened from the keyboard (controls focus ring on return).
+    opened_by_keys: bool,
     thumbnails: thumbnail_size::ThumbnailSize,
+    /// One-shot pass-through so a synthetic `Shift+Tab` from `"columns"` leaves before the strip.
+    pass_through_tab: bool,
 }
 
 /// The header's own words.
 struct Labels {
     empty_trash: String,
+    leftovers: String,
+    truncated: String,
+}
+
+/// Inputs for rendering the single-pane header bar in Icons and List views.
+pub(crate) struct PaneHeaderSpec<'a> {
+    pub(crate) view: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) truncated: bool,
+    pub(crate) own: Option<El>,
 }
 
 struct Button {
@@ -90,8 +116,9 @@ const BUTTONS: [Button; 3] = [
     },
 ];
 
-pub(crate) fn bar(app: &App, view: &str, title: &str, own: Option<El>) -> El {
+pub(crate) fn bar(app: &App, spec: PaneHeaderSpec<'_>) -> El {
     let look = &app.look;
+    let view = spec.view;
     let navigation = BUTTONS
         .iter()
         .fold(
@@ -101,20 +128,7 @@ pub(crate) fn bar(app: &App, view: &str, title: &str, own: Option<El>) -> El {
         .on_drag(|_: &mut App, _: &mut Drag, tx: &mut Tx| tx.live_only())
         .focusable(false)
         .preserve_focus_on_press(true);
-    let heading_font = rune::TextStyle {
-        weight: 600.0,
-        ..look.kit.ty.ui_medium
-    };
-    let heading = text(title.to_owned())
-        .font(heading_font)
-        .color(strata_kit::slots::chrome::current_text(look))
-        .truncate_middle()
-        .shrink()
-        .min_w(0.0)
-        .description(title.to_owned())
-        .on_drag(|_: &mut App, _: &mut Drag, tx: &mut Tx| tx.live_only())
-        .focusable(false)
-        .preserve_focus_on_press(true);
+    let heading_row = heading_row(app, &spec);
     let mut actions = row()
         .key(format!("{view}-header-actions"))
         .gap(look.frame.inset)
@@ -122,9 +136,11 @@ pub(crate) fn bar(app: &App, view: &str, title: &str, own: Option<El>) -> El {
         .children(actions::pane(app, view));
     if view == crate::icons::VIEW {
         actions = actions.child(thumbnail_size::button(app));
+    }
+    if view == crate::icons::VIEW || view == crate::list::VIEW {
         actions = actions.children(crate::sort::direction_and_menu(app, view));
     }
-    actions = actions.children(own);
+    actions = actions.children(spec.own);
     actions = actions
         .children(crate::filter::pane::toggle(app, view))
         .on_drag(|_: &mut App, _: &mut Drag, tx: &mut Tx| tx.live_only())
@@ -134,7 +150,8 @@ pub(crate) fn bar(app: &App, view: &str, title: &str, own: Option<El>) -> El {
         .key(format!("{view}-header"))
         .w_full()
         .h(look.frame.bar + 2.0 * look.frame.inset)
-        .px(look.space.sm)
+        .pl(look.space.sm)
+        .pr(header::trailing_inset(look))
         .gap(look.space.md)
         .items_center()
         .fill(look.kit.c.bg_deep)
@@ -146,8 +163,42 @@ pub(crate) fn bar(app: &App, view: &str, title: &str, own: Option<El>) -> El {
         .focusable(false)
         .preserve_focus_on_press(true)
         .child(navigation)
-        .child(row().grow(1.0).min_w(0.0).child(heading))
+        .child(heading_row)
         .child(actions)
+}
+
+fn heading_row(app: &App, spec: &PaneHeaderSpec<'_>) -> El {
+    let look = &app.look;
+    let heading_font = rune::TextStyle {
+        weight: 600.0,
+        ..look.kit.ty.ui_medium
+    };
+    let heading = text(spec.title.to_owned())
+        .font(heading_font)
+        .color(strata_kit::slots::chrome::current_text(look))
+        .truncate_middle()
+        .shrink()
+        .min_w(0.0)
+        .description(spec.title.to_owned())
+        .on_drag(|_: &mut App, _: &mut Drag, tx: &mut Tx| tx.live_only())
+        .focusable(false)
+        .preserve_focus_on_press(true);
+    let mut container = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(look.space.xs)
+        .items_center()
+        .child(heading);
+    if spec.truncated {
+        let key = format!("{}-truncated", spec.view);
+        let hint = header::warning_icon(look, key, &app.pane_header.labels.truncated)
+            .on_drag(|_: &mut App, _: &mut Drag, tx: &mut Tx| tx.live_only())
+            .focusable(false)
+            .preserve_focus_on_press(true);
+        container = container.child(hint);
+    }
+    container
 }
 
 fn navigation(app: &App, view: &str, button: &Button) -> El {
@@ -174,7 +225,9 @@ fn navigation(app: &App, view: &str, button: &Button) -> El {
     buttons::on_return(key, built)
         .on_layout_tx(|app: &mut App, rect, _: &mut Tx| app.pane_header.back = rect)
         .on_drag(held)
-        .on_secondary_press_local(|app: &mut App, _: PointerEvent, _: &mut Tx| open(app))
+        .on_secondary_press_local(|app: &mut App, _: PointerEvent, tx: &mut Tx| {
+            open(app, tx, false);
+        })
         .on_key(back_key)
 }
 
@@ -185,11 +238,14 @@ fn pressed(app: &mut App, command: &str, tx: &mut Tx) {
     commands::run(app, command, On::Focus, tx);
 }
 
-fn closed(app: &mut App) {
+fn closed(app: &mut App, tx: &mut Tx) {
     app.pane_header.swallow = false;
+    if let Some(key) = app.pane_header.return_focus.take() {
+        tx.focus(key, app.pane_header.opened_by_keys);
+    }
 }
 
-/// A press held on Back: its start, until it is let go.
+/// A press held on Back: its start, until it is let go or dragged past the threshold.
 fn held(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
     let header = &mut app.pane_header;
     match drag.phase {
@@ -198,7 +254,11 @@ fn held(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
             header.swallow = false;
             tx.wake_after(std::time::Duration::from_secs_f64(history::HOLD));
         }
-        Phase::Move => {}
+        Phase::Move => {
+            if drag.dx.hypot(drag.dy) > rune::drag_out::DRAG_THRESHOLD {
+                header.held = None;
+            }
+        }
         Phase::Up => header.held = None,
     }
 }
@@ -207,7 +267,7 @@ fn back_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let at = Situation::of(app, tx);
     if commands::read(app, event, &at, tx).is(CONTEXT_MENU) {
         if !tx.key_repeat() {
-            open(app);
+            open(app, tx, true);
         }
         return true;
     }
@@ -215,7 +275,7 @@ fn back_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Opens the back history under Back.
-fn open(app: &mut App) {
+fn open(app: &mut App, tx: &mut Tx, by_keys: bool) {
     let back = app.browser.back_locations();
     if back.is_empty() {
         return;
@@ -223,14 +283,17 @@ fn open(app: &mut App) {
     let home = glib::home_dir();
     let model = history::model(&app.pane_header.heading, &back, &home);
     let [x, y, _, h] = app.pane_header.back;
+    app.pane_header.return_focus = tx.focused().map(str::to_owned);
+    app.pane_header.opened_by_keys = by_keys;
     app.pane_header
         .menu
         .open(MenuTarget::Background, Point::new(x, y + h), model);
+    tx.focus("pane-history-item-back-0", by_keys);
 }
 
 /// A history entry was chosen: the browser goes back to it in one step.
 fn chosen(app: &mut App, intent: MenuIntent, tx: &mut Tx) {
-    closed(app);
+    closed(app, tx);
     let MenuIntent::Activate { action, .. } = intent;
     let Some(index) = history::index_of(&action) else {
         return;
@@ -240,15 +303,54 @@ fn chosen(app: &mut App, intent: MenuIntent, tx: &mut Tx) {
     shell::settle(app, tx);
 }
 
+const DISMISS_MODIFIERS: Modifiers = Modifiers::SHIFT_MASK.union(Modifiers::SUPER_MASK);
+
+/// Backspace closes the history menu and vim keys move between its items.
+fn history_menu_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let at = Situation::of(app, tx);
+    let press = commands::read(app, event, &at, tx);
+    if press.is(BACKSPACE.ignoring(DISMISS_MODIFIERS)) {
+        if !tx.key_repeat() && app.pane_header.menu.close().is_some() {
+            closed(app, tx);
+        }
+        return true;
+    }
+    let arrow = if press.is(DOWN.alternates()) {
+        Some(Key::Down)
+    } else if press.is(UP.alternates()) {
+        Some(Key::Up)
+    } else {
+        None
+    };
+    if let Some(key) = arrow {
+        tx.send_key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        return true;
+    }
+    press.is(LEFT.alternates()) || press.is(RIGHT.alternates())
+}
+
 /// The history's surfaces, in the layer while it is open.
 fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
+    let listing = shell::view_focus(app).and_then(|key| frame.cx.window_layout(key));
+    let viewports = shell::listing_viewports(app)
+        .into_iter()
+        .filter_map(|path| Some((path.clone(), frame.cx.window_layout(&path)?)))
+        .collect();
     let menu = ContextMenu::new(
         "pane-history",
         |app: &App| &app.pane_header.menu,
         |app: &mut App| &mut app.pane_header.menu,
     )
+    .name(tr("Back history"))
+    .max_height(history::MAX_HEIGHT)
+    .start_aligned(true)
+    .wheel_handoff(WheelHandoff::new(listing, viewports))
+    .before_keys(history_menu_key)
     .on_intent(chosen)
-    .on_dismiss(|app: &mut App, _| closed(app))
+    .on_dismiss_tx(|app: &mut App, _, tx| closed(app, tx))
     .build(app, &app.look, frame.layer);
     thumbnail_size::build(app, frame);
     Some(menu)
@@ -257,17 +359,32 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
 impl Part for PaneHeader {
     const PLACE: Place<App> = Place::Overlays(build);
 
+    const COMMANDS: &'static [Action<App>] = &[
+        nav::TO_LEFT,
+        nav::TO_RIGHT,
+        nav::TO_DOWN,
+        nav::COLUMNS_TAB_NEXT,
+        nav::COLUMNS_TAB_PREV,
+    ];
+
     fn new(_: &Setup<'_>) -> Self {
         Self {
             menu: ContextMenuState::default(),
             labels: Labels {
                 empty_trash: tr("Empty Trash"),
+                leftovers: tr("Items left by an interrupted operation"),
+                truncated: tr(
+                    "This directory has more entries than could be loaded; showing a partial listing.",
+                ),
             },
             heading: tr("BACK TO"),
             held: None,
             swallow: false,
             back: [0.0; 4],
+            return_focus: None,
+            opened_by_keys: false,
             thumbnails: thumbnail_size::ThumbnailSize::new(),
+            pass_through_tab: false,
         }
     }
 
@@ -283,7 +400,7 @@ impl Part for PaneHeader {
         }
         app.pane_header.held = None;
         app.pane_header.swallow = true;
-        open(app);
+        open(app, tx, false);
         true
     }
 

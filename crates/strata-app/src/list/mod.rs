@@ -23,7 +23,7 @@ mod part;
 mod thumbs;
 pub(crate) mod view;
 
-pub(crate) use columns::is_visible as is_column_visible;
+pub(crate) use columns::cell_texts;
 pub(crate) use part::tick_active;
 
 pub(crate) const VIEW: &str = "list";
@@ -111,6 +111,10 @@ impl List {
         &self.autoscroll
     }
 
+    pub(crate) fn viewport(&self) -> strata_components::contract::Rect {
+        self.table.viewport()
+    }
+
     pub(crate) fn sync_columns(&mut self, settings: &Preferences, chooser: bool) {
         self.layout = columns::layout(settings);
         self.widths = if chooser {
@@ -129,11 +133,26 @@ impl List {
     pub(crate) fn is_relative_dates(&self) -> bool {
         self.relative_dates
     }
+
+    pub(crate) fn cancel_thumbnails(&mut self, tickets: &[strata_components::thumbnails::Ticket]) {
+        self.thumbs.cancel(tickets);
+    }
+}
+
+pub(crate) fn locate_thumbnail(
+    app: &App,
+    id: strata_components::contract::EntryId,
+) -> Option<(usize, usize)> {
+    thumbs::locate(app, id)
 }
 
 pub(crate) fn customize_columns(app: &mut App, tx: &mut Tx) {
-    tx.focus(VIEW, true);
-    app.list.table.open_columns_menu(MenuAt::Headings(None));
+    let at = if app.filter.pane.shows() {
+        MenuAt::Button
+    } else {
+        MenuAt::Headings(None)
+    };
+    view::table(app).open_columns_menu(app, at, Some((VIEW.to_owned(), true)), tx);
 }
 
 #[cfg(test)]

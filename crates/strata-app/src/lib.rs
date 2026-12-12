@@ -21,6 +21,8 @@ mod pane;
 mod portal;
 #[cfg(feature = "qa")]
 mod qa;
+#[cfg(any(feature = "rune-tooling", all(feature = "qa", debug_assertions)))]
+mod rune_tool;
 mod settings;
 mod shell;
 mod single;
@@ -46,16 +48,23 @@ mod conflict_dialog;
 mod connect_server;
 mod custom_actions;
 mod customize;
+mod device_labels;
 mod dnd;
+mod drive_dialogs;
+mod drive_ops;
 mod drop_dialog;
 mod error_dialog;
 mod file_providers;
 mod filter;
 mod footer;
 mod icons;
+mod interface_font;
+mod leftovers;
 mod list;
 mod location;
 mod menus;
+mod missing_tools;
+mod motion;
 mod mount_prompts;
 mod new_item;
 mod new_window;
@@ -69,6 +78,7 @@ mod popover;
 mod preview;
 mod properties;
 mod raw_details;
+mod removable;
 mod rename;
 mod rename_failed;
 mod run;
@@ -93,10 +103,11 @@ slots::parts! {
     menu: menus::Menu,
     icons: icons::Icons,
     list: list::List,
-    mount_prompts: mount_prompts::MountPromptsPart,
     sidebar: sidebar::Sidebar,
     tab_strip: tab_strip::TabStrip,
     location: location::Bar,
+    open_argument: application::OpenArgument,
+    unlock_argument: sidebar::unlock_argument::UnlockArgument,
     open_failed: open_failed::OpenFailed,
     pane_header: pane_header::PaneHeader,
     run: run::Run,
@@ -108,6 +119,7 @@ slots::parts! {
     undo: undo::Undo,
     new_item: new_item::NewItem,
     trash: trash::Trash,
+    leftovers: leftovers::Leftovers,
     appearance: appearance::Appearance,
     pointer: pointer::Pointer,
     filter: filter::Filter,
@@ -118,6 +130,8 @@ slots::parts! {
     peek: peek::Peek,
     clipboard: clipboard::Clipboard,
     transfer: transfer::Transfer,
+    motion: motion::Motion,
+    progress_dock: transfer::ProgressDock,
     transfer_dialog: transfer::TransferDialog,
     conflict_dialog: conflict_dialog::ConflictDialog,
     archive: archive::Archive,
@@ -127,11 +141,14 @@ slots::parts! {
     terminal: terminal::Terminal,
     preview: preview::Preview,
     properties: properties::Properties,
+    drive_dialogs: drive_dialogs::DriveDialogs,
     settings_dialog: settings_dialog::SettingsDialog,
     dnd: dnd::Dnd,
     drop_dialog: drop_dialog::DropDialog,
     chooser: chooser::Chooser,
     chooser_dialog: chooser::ChooserDialog,
+    // Mount prompts stack above Connect to Server and other modals, below error dialogs.
+    mount_prompts: mount_prompts::MountPromptsPart,
     // Error and informational dialogs paint above Settings and every other modal.
     error_dialog: error_dialog::ErrorDialog,
     tenxer_fx: tenxer_fx::TenxerFxOverlay,

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{El, Key, KeyEvent, Tx, row};
+use rune::{El, Key, KeyEvent, PointerButton, Tx, row};
 use rune_kit::TextInput;
 use strata_kit::icons::IconName;
 
-use super::build::{Ctx, field_key, option_key, route};
+use super::build::{Ctx, field_key, option_key, pressed_inside, route};
 use super::completion::Command;
 use super::state::Polled;
 use crate::header;
@@ -19,7 +19,7 @@ pub(super) fn view<S: 'static>(cx: &Ctx<'_, S>) -> El {
         .highlighted()
         .filter(|_| open)
         .map(|i| option_key(cx.key, i));
-    let (change_emit, key_emit) = (cx.emit.clone(), cx.emit.clone());
+    let (change_emit, key_emit, outside_emit) = (cx.emit.clone(), cx.emit.clone(), cx.emit.clone());
     let complete = cx.complete.to_vec();
     let field = TextInput::new(&state.edit)
         .width(None)
@@ -28,6 +28,13 @@ pub(super) fn view<S: 'static>(cx: &Ctx<'_, S>) -> El {
         .placeholder(cx.labels.placeholder.clone())
         .active_descendant(active)
         .on_edit(move |s: &mut S| &mut access(s).edit)
+        // `LocationBarState::tick` decides whether focus loss closes editing after `hold(...)`.
+        .on_focus_change(|_: &mut S, focused, tx: &mut Tx| {
+            tx.live_only();
+            if !focused {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        })
         .on_change(move |s: &mut S, tx: &mut Tx| {
             let polled = access(s).edited();
             route(&change_emit, s, polled, tx);
@@ -56,6 +63,13 @@ pub(super) fn view<S: 'static>(cx: &Ctx<'_, S>) -> El {
         )
         .child(entry_button(cx, IconName::Check, "navigate", false))
         .child(entry_button(cx, IconName::Close, "cancel", true))
+        .on_any_press(move |s: &mut S, button, p, tx: &mut Tx| {
+            if button != PointerButton::Primary {
+                return;
+            }
+            let polled = access(s).outside_press(pressed_inside(&p));
+            route(&outside_emit, s, polled, tx);
+        })
 }
 
 fn entry_button<S: 'static>(cx: &Ctx<'_, S>, icon: IconName, suffix: &str, cancel: bool) -> El {

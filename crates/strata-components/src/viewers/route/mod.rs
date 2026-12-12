@@ -18,8 +18,8 @@ use crate::viewers::viewport::{Interaction, Viewport, ViewportState};
 
 pub use plot::PROFILE_HEIGHT;
 pub use state::{
-    PLAYBACK_SECONDS, Plot, RouteCommand, RouteData, RouteLabels, RouteState, Seek, TEXT_INTERVAL,
-    Units,
+    MAX_TICK_DT, PLAYBACK_SECONDS, Plot, RouteCommand, RouteData, RouteLabels, RouteState, Seek,
+    TEXT_INTERVAL, Units,
 };
 pub use trace::RouteSample;
 
@@ -188,19 +188,26 @@ impl<'a, S: 'static> RouteView<'a, S> {
                 .child(profile)
         });
 
-        let play = IconButton::new(look.icon(if st.playing() {
+        let mut play = IconButton::new(look.icon(if st.playing() {
             IconName::Pause
         } else {
             IconName::Play
         }))
         .variant(IconButtonVariant::Ghost)
-        .label(labels.play.clone())
-        .help(labels.play_tooltip.clone())
         .disabled(!st.playable())
-        .on_press_tx(move |s: &mut S, _tx: &mut Tx| access(s).toggle())
-        .build(&look.accent_icon_kit())
-        .key(format!("{key}-play"))
-        .checked(st.playing());
+        .on_press_tx(move |s: &mut S, _tx: &mut Tx| access(s).toggle());
+        play = if labels.play_tooltip.is_empty() {
+            play.label(labels.play.clone())
+        } else if labels.play_tooltip == labels.play {
+            play.help(labels.play_tooltip.clone())
+        } else {
+            play.label(labels.play.clone())
+                .help(labels.play_tooltip.clone())
+        };
+        let play = play
+            .build(&look.accent_icon_kit())
+            .key(format!("{key}-play"))
+            .checked(st.playing());
         let controls = row()
             .key(format!("{key}-controls"))
             .w_full()

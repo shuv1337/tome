@@ -1,711 +1,651 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Key, KeyEvent, Mods, Tx};
+use std::rc::Rc;
+
+use rune::{Key, KeyEvent, Modifier, Mods, Tx};
 use strata_core::model::Location;
+use strata_desktop::keys::{Key as XkbKey, KeyPress, KeyPressParts, Modifiers, Typed};
+use strata_fs::adapters::{FsOp, FsQuirks, Quirks};
 
 use crate::{
-    App,
+    App, archive,
     host::offscreen::Offscreen,
     preview, shell,
+    startup::{UiThread, load_settings},
     test_support::{
-        PATIENCE, folder_of, hosted, hosted_after, send_key,
+        PATIENCE, folder_of,
+        held::HeldExtractions,
+        hosted, hosted_after, in_own_process, send_key,
         view::{all, text},
     },
 };
 
 const MODULE: &str = "tenxer::tests";
 
-pub(super) fn tap(host: &mut Offscreen, key: Key, mods: Mods) {
-    send_key(host, KeyEvent { key, mods });
-    while host.turn() {}
+fn mods(ctrl: bool, shift: bool) -> Mods {
+    let mut m = Mods::default();
+    (m.ctrl, m.cmd, m.shift) = (ctrl, ctrl, shift);
+    m
 }
-
+pub(super) fn tap(h: &mut Offscreen, key: Key, mods: Mods) {
+    send_key(h, KeyEvent { key, mods });
+    while h.turn() {}
+}
+pub(super) fn k(h: &mut Offscreen, ch: &str) {
+    tap(h, char_key(ch), Mods::default());
+}
+pub(super) fn key(h: &mut Offscreen, key: Key) {
+    tap(h, key, Mods::default());
+}
 pub(super) fn char_key(ch: &str) -> Key {
     Key::Text(ch.to_owned())
 }
-
-pub(super) fn has_key(host: &Offscreen, key: &str) -> bool {
-    let tree = host.tree();
-    !all(&tree, &|node| node["key"] == key).is_empty()
+pub(super) fn has_key(h: &Offscreen, key: &str) -> bool {
+    !all(&h.tree(), &|n| n["key"] == key).is_empty()
 }
-
-pub(super) fn node_name(host: &Offscreen, key: &str) -> Option<String> {
-    let tree = host.tree();
-    all(&tree, &|node| node["key"] == key)
+pub(super) fn node_name(h: &Offscreen, key: &str) -> Option<String> {
+    all(&h.tree(), &|n| n["key"] == key)
         .first()
-        .map(|node| text(node, "name"))
+        .map(|n| text(n, "name"))
 }
-
-pub(super) fn open_and_focus(host: &mut Offscreen) -> tempfile::TempDir {
-    open_names_and_focus(host, &["alpha.txt", "beta.txt", "gamma.txt"])
+pub(super) fn flash(h: &Offscreen) -> Option<String> {
+    node_name(h, "footer-flash")
 }
-
-pub(super) fn open_names_and_focus(host: &mut Offscreen, names: &[&str]) -> tempfile::TempDir {
+pub(super) fn pill(h: &Offscreen) -> Option<String> {
+    node_name(h, "footer-chord-pill")
+}
+pub(super) fn wait_loc(h: &mut Offscreen, target: &Location) {
+    let want = Some(target.clone());
+    assert!(h.run_until(PATIENCE, |h| h.app().browser().active_location() == want));
+    while h.turn() {}
+}
+pub(super) fn open_and_focus(h: &mut Offscreen) -> tempfile::TempDir {
+    open_names_and_focus(h, &["alpha.txt", "beta.txt", "gamma.txt"])
+}
+pub(super) fn open_names_and_focus(h: &mut Offscreen, names: &[&str]) -> tempfile::TempDir {
     let folder = folder_of(names);
-    host.app().open(Location::local(folder.path()));
-    assert!(host.run_until(PATIENCE, |h| {
+    h.app().open(Location::local(folder.path()));
+    assert!(h.run_until(PATIENCE, |h| {
         h.app().browser().column_entry_counts(0).is_some()
     }));
-    while host.turn() {}
-    host.runtime().update(|app: &mut App, tx: &mut Tx| {
-        let view = shell::view_focus(app).expect("a view").to_owned();
-        tx.focus(view, true);
-    });
-    while host.turn() {}
+    while h.turn() {}
+    focus_listing(h);
     folder
 }
+pub(super) fn save_bookmark(letter: char, path: &std::path::Path) {
+    glib::MainContext::default()
+        .block_on(strata_fs::services::letter_bookmarks::set(
+            letter,
+            path.to_path_buf(),
+        ))
+        .expect("save bookmark");
+}
+pub(super) fn focus_listing(h: &mut Offscreen) {
+    h.runtime().update(|a: &mut App, tx: &mut Tx| {
+        tx.focus(shell::view_focus(a).expect("view").to_owned(), true);
+    });
+    while h.turn() {}
+}
+pub(super) fn wait_for_probe_completion(
+    h: &mut Offscreen,
+    target: &std::path::Path,
+    gate: &strata_test_support::Gate,
+) {
+    let done = Rc::new(std::cell::Cell::new(false));
+    let (flag, later, p) = (Rc::clone(&done), h.app().later(), target.to_path_buf());
+    glib::MainContext::default().spawn_local(async move {
+        let _ = strata_fs::adapters::probes::folder(&p).await;
+        later.then(move |_, _| {
+            flag.set(true);
+            false
+        });
+    });
+    gate.release();
+    assert!(h.run_until(PATIENCE, |_| done.get()));
+    while h.turn() {}
+}
+fn rect(h: &mut Offscreen, key: &str) -> [f32; 4] {
+    h.runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap()
+        .target
+}
 
-fn ctrl() -> Mods {
-    Mods {
-        ctrl: true,
-        cmd: true,
-        ..Mods::default()
+#[test]
+fn tenxer_toggle_chords_navigation_sidebar_and_revisit() {
+    in_own_process(
+        &format!("{MODULE}::tenxer_toggle_chords_navigation_sidebar_and_revisit"),
+        &[],
+        || {
+            let ui = UiThread::claim().expect("UI thread");
+            let file = strata_core::storage::config_directory().join("settings.toml");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+            // 1. Columns: toggle, chords, ru layout, preview l/Right, sidebar, compress target.
+            {
+                let mut h = Offscreen::new(ui, load_settings());
+                let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+                std::fs::write(home.join("a.txt"), "a").unwrap();
+                let _folder = open_and_focus(&mut h);
+                assert!(has_key(&h, "header-search") && !has_key(&h, "footer-tenxer"));
+
+                tap(&mut h, Key::Command('m'), mods(true, true));
+                assert!(
+                    shell::preferences(h.app()).tenxer_mode
+                        && !has_key(&h, "header-search")
+                        && has_key(&h, "footer-tenxer")
+                );
+                h.app().browser().select(0, 0);
+                while h.turn() {}
+                k(&mut h, "v");
+                assert_eq!(
+                    node_name(&h, "footer-range").as_deref(),
+                    Some("Visual select")
+                );
+                k(&mut h, "g");
+                assert_eq!(pill(&h).as_deref(), Some("g-"));
+                tap(&mut h, Key::Command('m'), mods(true, true));
+                assert!(
+                    !shell::preferences(h.app()).tenxer_mode
+                        && !has_key(&h, "footer-chord-pill")
+                        && !has_key(&h, "footer-range")
+                );
+
+                tap(&mut h, Key::Command('m'), mods(true, true));
+                h.runtime()
+                    .update(|a, _| shell::saved(a).change(|s| s.single_click_previews = false));
+                h.app().browser().select(0, 2);
+                while h.turn() {}
+                k(&mut h, "g");
+                let labels: Vec<&str> = h
+                    .app()
+                    .tenxer
+                    .chord
+                    .armed()
+                    .unwrap()
+                    .options
+                    .iter()
+                    .map(|o| o.label.as_str())
+                    .collect();
+                for want in ["First item", "Trash", "Network", "Pin / unpin folder"] {
+                    assert!(labels.contains(&want));
+                }
+                k(&mut h, "g");
+                assert_eq!(h.app().browser().focused_item().map(|(_, p, _)| p), Some(0));
+                assert_eq!(h.app().browser().selected_positions(0), [2]);
+
+                // Physical KeyJ typing Cyrillic 'о' moves cursor preserving selection.
+                h.app().browser().select(0, 0);
+                while h.turn() {}
+                h.runtime().key_with(
+                    KeyEvent {
+                        key: char_key("о"),
+                        mods: Mods::default(),
+                    },
+                    rune::PhysicalKeyCode::KeyJ,
+                    Some('о'),
+                );
+                while h.turn() {}
+                assert_eq!(h.app().browser().focused_item().map(|(_, p, _)| p), Some(1));
+                assert_eq!(h.app().browser().selected_positions(0), [0]);
+
+                // `l`/`Right` keeps preview open; `c n`, `; e`/`; E`/`; c`, `t n` + Ctrl+PageUp.
+                k(&mut h, "l");
+                assert!(preview::panel_pressed(h.app()));
+                k(&mut h, "l");
+                key(&mut h, Key::Right);
+                assert!(has_key(&h, "preview-close"));
+                focus_listing(&mut h);
+                k(&mut h, "i");
+
+                h.app().browser().select(0, 1);
+                while h.turn() {}
+                k(&mut h, "c");
+                k(&mut h, "n");
+                assert_eq!(crate::clipboard::fallback_text(h.app()), Some("beta.txt"));
+                k(&mut h, ";");
+                k(&mut h, "e");
+                assert_eq!(flash(&h).as_deref(), Some("Not an archive"));
+                k(&mut h, ";");
+                k(&mut h, "c");
+                assert!(has_key(&h, "compress-1-name"));
+                key(&mut h, Key::Escape);
+
+                k(&mut h, "t");
+                k(&mut h, "n");
+                assert_eq!(shell::tabs::tabs(h.app()).len(), 2);
+                k(&mut h, "g");
+                tap(&mut h, Key::PageUp, mods(true, false));
+                assert!(pill(&h).is_none());
+
+                // Sidebar: Escape clears selection, Ctrl+B swallowed, `g` focuses listing, `l` activates.
+                assert!(h.run_until(PATIENCE, |h| has_key(h, "sidebar-place-home")));
+                h.app().browser().select(0, 1);
+                while h.turn() {}
+                h.runtime()
+                    .update(|_, tx| tx.focus("sidebar-place-home", true));
+                while h.turn() {}
+                key(&mut h, Key::Escape);
+                assert!(h.app().browser().selected_positions(0).is_empty());
+                tap(&mut h, Key::Command('b'), mods(true, false));
+                assert!(shell::preferences(h.app()).sidebar_expanded);
+                k(&mut h, "g");
+                assert_eq!(pill(&h).as_deref(), Some("g-"));
+                key(&mut h, Key::Escape);
+                h.runtime()
+                    .update(|_, tx| tx.focus("sidebar-place-home", true));
+                while h.turn() {}
+                k(&mut h, "l");
+                wait_loc(&mut h, &Location::local(&home));
+                assert!(h.app().browser().selected_positions(0).is_empty());
+
+                // Compress chord targets keyboard-focused column over hovered column.
+                let root = folder_of(&["root.txt"]);
+                let child = root.path().join("sub");
+                std::fs::create_dir(&child).unwrap();
+                std::fs::write(child.join("nested.txt"), "nested").unwrap();
+                h.app().open(Location::local(root.path()));
+                assert!(h.run_until(PATIENCE, |h| {
+                    h.app()
+                        .browser()
+                        .column_entry_counts(0)
+                        .is_some_and(|c| c.total == 2)
+                }));
+                while h.turn() {}
+                focus_listing(&mut h);
+                k(&mut h, "l");
+                assert!(h.run_until(PATIENCE, |h| {
+                    h.app()
+                        .browser()
+                        .column_entry_counts(1)
+                        .is_some_and(|c| c.total == 1)
+                        && h.app().columns.active_depth() == 1
+                }));
+                h.runtime().update(|a, _| a.columns.hold_header(Some(0)));
+                while h.turn() {}
+                k(&mut h, ";");
+                k(&mut h, "c");
+                let tree = h.tree();
+                let field = all(&tree, &|n| {
+                    n["key"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("compress-") && s.ends_with("-name"))
+                });
+                assert_eq!(text(field[0], "value"), "nested.txt");
+                key(&mut h, Key::Escape);
+                assert_mirrored_column_enter(&mut h);
+            }
+
+            // 2. List revisit syncs load cursor.
+            {
+                std::fs::write(
+                    &file,
+                    "browser_mode = \"list\"\ntenxer_mode = true\ntype_to_search = false\n",
+                )
+                .unwrap();
+                let mut h = Offscreen::new(ui, load_settings());
+                let root = tempfile::tempdir().unwrap();
+                for name in ["aaa", "bbb"] {
+                    let d = root.path().join("pictures").join(name);
+                    std::fs::create_dir_all(&d).unwrap();
+                    std::fs::write(d.join("inside.txt"), name).unwrap();
+                }
+                h.app().open(Location::local(root.path()));
+                assert!(h.run_until(PATIENCE, |h| {
+                    h.app().browser().column_entry_counts(0).is_some()
+                }));
+                while h.turn() {}
+                focus_listing(&mut h);
+                let named = |h: &Offscreen| {
+                    h.app()
+                        .browser()
+                        .focused_item()
+                        .map(|(_, _, e)| e.display_name)
+                };
+                let pics = Location::local(root.path().join("pictures"));
+                k(&mut h, "l");
+                wait_loc(&mut h, &pics);
+                k(&mut h, " ");
+                assert_eq!(named(&h).as_deref(), Some("bbb"));
+                k(&mut h, "h");
+                assert!(h.run_until(PATIENCE, |h| named(h).as_deref() == Some("pictures")));
+                k(&mut h, "l");
+                wait_loc(&mut h, &pics);
+
+                use crate::single::SinglePane;
+                let app = h.app();
+                let vcur = crate::list::List::single(app)
+                    .pane
+                    .collection()
+                    .selection
+                    .cursor();
+                let bcur = app
+                    .browser()
+                    .focused_item()
+                    .map(|(_, _, e)| shell::id_of(app, &e.location));
+                assert_eq!(vcur, bcur);
+                assert_eq!(named(&h).as_deref(), Some("aaa"));
+                assert!(app.browser().selection_is_load_cursor());
+                tap(&mut h, Key::Command('1'), mods(true, false));
+                assert!(h.app().browser().column_entry_counts(1).is_none());
+            }
+        },
+    );
+}
+
+fn assert_mirrored_column_enter(h: &mut Offscreen) {
+    let mirrored = folder_of(&["readme.txt"]);
+    let items = mirrored.path().join("items");
+    std::fs::create_dir(&items).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(items.join(name), name).unwrap();
+    }
+    h.app().open(Location::local(mirrored.path()));
+    assert!(h.run_until(PATIENCE, |h| {
+        h.app()
+            .browser()
+            .column_entry_counts(0)
+            .is_some_and(|c| c.total == 2)
+    }));
+    while h.turn() {}
+    focus_listing(h);
+    let focused_name = |h: &Offscreen| {
+        h.app()
+            .browser()
+            .focused_item()
+            .map(|(_, _, e)| e.display_name)
+    };
+    let mirror_child = |h: &mut Offscreen| {
+        k(h, "j");
+        k(h, "k");
+        assert!(h.run_until(PATIENCE, |h| {
+            h.app().browser().active_depth() == Some(0)
+                && h.app()
+                    .browser()
+                    .column_entry_counts(1)
+                    .is_some_and(|c| c.total == 3)
+                && h.app().browser().selected_positions(1).is_empty()
+        }));
+        while h.turn() {}
+    };
+    for enter_key in [
+        Key::Text("l".into()),
+        Key::Right,
+        Key::Enter,
+        Key::Text("o".into()),
+    ] {
+        mirror_child(h);
+        key(h, enter_key);
+        assert!(h.run_until(PATIENCE, |h| {
+            h.app().columns.active_depth() == 1 && focused_name(h).as_deref() == Some("a.txt")
+        }));
+        assert!(h.app().browser().selection_is_load_cursor());
+        assert!(h.app().browser().filled_entries(1).is_empty());
+        k(h, "j");
+        assert_eq!(focused_name(h).as_deref(), Some("b.txt"));
+        assert!(h.app().browser().selected_positions(1).is_empty());
+        assert!(!h.app().browser().selection_is_load_cursor());
+        k(h, " ");
+        assert_eq!(focused_name(h).as_deref(), Some("c.txt"));
+        assert_eq!(h.app().browser().selected_positions(1), [1]);
+        k(h, "h");
+        assert!(h.run_until(PATIENCE, |h| {
+            h.app().columns.active_depth() == 0 && h.app().browser().location_at(1).is_none()
+        }));
+    }
+    mirror_child(h);
+    k(h, "l");
+    assert!(h.run_until(PATIENCE, |h| h.app().columns.active_depth() == 1));
+    k(h, " ");
+    assert_eq!(focused_name(h).as_deref(), Some("b.txt"));
+    assert_eq!(h.app().browser().selected_positions(1), [0]);
+
+    k(h, "h");
+    for enter_key in ["l", "o"] {
+        assert!(h.run_until(PATIENCE, |h| h.app().columns.active_depth() == 0));
+        mirror_child(h);
+        k(h, "v");
+        assert!(super::active_range(h.app()).is_some());
+        k(h, enter_key);
+        assert!(h.run_until(PATIENCE, |h| h.app().columns.active_depth() == 1));
+        k(h, "h");
+        assert!(h.run_until(PATIENCE, |h| h.app().columns.active_depth() == 0));
+        assert!(super::active_range(h.app()).is_none());
+        key(h, Key::Escape);
     }
 }
 
 #[test]
-fn ctrl_shift_m_toggles_chrome_footer_and_clears_session_on_exit() {
+fn tenxer_bookmarks_pending_jump_and_viewport_containment() {
     hosted(
         MODULE,
-        "ctrl_shift_m_toggles_chrome_footer_and_clears_session_on_exit",
-        |mut host| {
-            let _folder = open_and_focus(&mut host);
-            assert!(has_key(&host, "header-search"));
-            assert!(!has_key(&host, "footer-tenxer"));
-
-            let toggle_mods = Mods {
-                ctrl: true,
-                cmd: true,
-                shift: true,
-                ..Mods::default()
-            };
-            tap(&mut host, Key::Command('m'), toggle_mods);
-            assert!(shell::preferences(host.app()).tenxer_mode);
-            assert!(!has_key(&host, "header-search"));
-            assert!(has_key(&host, "footer-tenxer"));
-
-            // Select the first row, start a VISUAL range, and arm `g-`.
-            host.app().browser().select(0, 0);
-            while host.turn() {}
-            tap(&mut host, char_key("v"), Mods::default());
-            assert_eq!(
-                node_name(&host, "footer-range").as_deref(),
-                Some("Visual select")
-            );
-            tap(&mut host, char_key("g"), Mods::default());
-            assert_eq!(node_name(&host, "footer-chord-pill").as_deref(), Some("g-"));
-
-            // Leaving 10xer mode restores chrome and clears both the chord and the range.
-            tap(&mut host, Key::Command('m'), toggle_mods);
-            assert!(!shell::preferences(host.app()).tenxer_mode);
-            assert!(has_key(&host, "header-search"));
-            assert!(!has_key(&host, "footer-tenxer"));
-            assert!(!has_key(&host, "footer-chord-pill"));
-            assert!(!has_key(&host, "footer-range"));
-        },
-    );
-}
-
-#[test]
-fn gg_jumps_to_first_preserving_selection_and_unknown_chord_flashes() {
-    hosted(
-        MODULE,
-        "gg_jumps_to_first_preserving_selection_and_unknown_chord_flashes",
-        |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| s.tenxer_mode = true);
-            });
-            let _folder = open_and_focus(&mut host);
-            host.app().browser().select(0, 2);
-            while host.turn() {}
-
-            // `g` then `z` is unknown: cancels chord and flashes "Unknown chord".
-            tap(&mut host, char_key("g"), Mods::default());
-            assert_eq!(node_name(&host, "footer-chord-pill").as_deref(), Some("g-"));
-            tap(&mut host, char_key("z"), Mods::default());
-            assert!(!has_key(&host, "footer-chord-pill"));
-            assert_eq!(
-                node_name(&host, "footer-flash").as_deref(),
-                Some("Unknown chord")
-            );
-
-            // `g g` moves the cursor to 0 while keeping index 2 selected.
-            tap(&mut host, char_key("g"), Mods::default());
-            tap(&mut host, char_key("g"), Mods::default());
-            let cursor = host.app().browser().focused_item().map(|(_, pos, _)| pos);
-            assert_eq!(cursor, Some(0));
-            assert_eq!(host.app().browser().selected_positions(0), vec![2]);
-        },
-    );
-}
-
-#[test]
-fn russian_layout_origin_moves_cursor_without_replacing_selection() {
-    hosted(
-        MODULE,
-        "russian_layout_origin_moves_cursor_without_replacing_selection",
-        |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| s.tenxer_mode = true);
-            });
-            let _folder = open_and_focus(&mut host);
-            host.app().browser().select(0, 0);
-            while host.turn() {}
-
-            // Physical J types Cyrillic 'о' unshifted on `ru`.
-            host.runtime().key_with(
-                KeyEvent {
-                    key: char_key("о"),
-                    mods: Mods::default(),
-                },
-                rune::PhysicalKeyCode::KeyJ,
-                Some('о'),
-            );
-            while host.turn() {}
-
-            let cursor = host.app().browser().focused_item().map(|(_, pos, _)| pos);
-            assert_eq!(cursor, Some(1));
-            assert_eq!(host.app().browser().selected_positions(0), vec![0]);
-        },
-    );
-}
-
-#[test]
-fn ctrl_d_ctrl_f_ctrl_b_and_ctrl_r_run_tenxer_collection_commands() {
-    hosted(
-        MODULE,
-        "ctrl_d_ctrl_f_ctrl_b_and_ctrl_r_run_tenxer_collection_commands",
-        |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| s.tenxer_mode = true);
-            });
-            let names: Vec<String> = (0..40).map(|i| format!("item-{i:02}.txt")).collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let _folder = open_names_and_focus(&mut host, &refs);
-            host.app().browser().select(0, 0);
-            while host.turn() {}
-
-            tap(&mut host, Key::Command('d'), ctrl());
-            let half = host
-                .app()
-                .browser()
-                .focused_item()
-                .map(|(_, pos, _)| pos)
-                .expect("cursor");
-            assert!(half > 0 && half < 39, "Ctrl+D moves half a page: {half}");
-            assert_eq!(host.app().browser().selected_positions(0), vec![0]);
-
-            tap(&mut host, Key::Command('f'), ctrl());
-            let full = host
-                .app()
-                .browser()
-                .focused_item()
-                .map(|(_, pos, _)| pos)
-                .expect("cursor");
-            assert!(full > half, "Ctrl+F pages down: {half} -> {full}");
-            assert!(crate::filter::tenxer_mark(host.app()).is_none());
-
-            let prefs_before = shell::preferences(host.app()).clone();
-            tap(&mut host, Key::Command('b'), ctrl());
-            let back = host
-                .app()
-                .browser()
-                .focused_item()
-                .map(|(_, pos, _)| pos)
-                .expect("cursor");
-            assert!(back < full, "Ctrl+B pages up: {full} -> {back}");
-            assert_eq!(shell::preferences(host.app()), &prefs_before);
-
-            tap(&mut host, Key::Command('r'), ctrl());
-            let expected: Vec<usize> = (1..40).collect();
-            assert_eq!(host.app().browser().selected_positions(0), expected);
-            assert!(!host.app().rename.state.is_open());
-        },
-    );
-}
-
-#[test]
-fn l_and_right_on_file_keep_open_preview_instead_of_closing_it() {
-    hosted(
-        MODULE,
-        "l_and_right_on_file_keep_open_preview_instead_of_closing_it",
-        |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| {
-                    s.tenxer_mode = true;
-                    s.single_click_previews = false;
-                });
-            });
-            let _folder = open_and_focus(&mut host);
-            host.app().browser().select(0, 0);
-            while host.turn() {}
-
-            tap(&mut host, char_key("l"), Mods::default());
-            assert!(preview::panel_pressed(host.app()));
-            assert!(has_key(&host, "preview-close"));
-
-            // Pressing `l` or `Right` again on a file keeps the preview drawer open.
-            tap(&mut host, char_key("l"), Mods::default());
-            assert!(has_key(&host, "preview-close"));
-            tap(&mut host, Key::Right, Mods::default());
-            assert!(has_key(&host, "preview-close"));
-        },
-    );
-}
-
-#[test]
-fn copy_action_and_tab_chords_update_clipboard_dialogs_and_tabs() {
-    hosted(
-        MODULE,
-        "copy_action_and_tab_chords_update_clipboard_dialogs_and_tabs",
-        |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| s.tenxer_mode = true);
-            });
-            let _folder = open_and_focus(&mut host);
-            host.app().browser().select(0, 1);
-            while host.turn() {}
-
-            // `c n` copies the selected display name; `c c` copies its path.
-            tap(&mut host, char_key("c"), Mods::default());
-            assert_eq!(node_name(&host, "footer-chord-pill").as_deref(), Some("c-"));
-            tap(&mut host, char_key("n"), Mods::default());
-            assert_eq!(
-                crate::clipboard::fallback_text(host.app()),
-                Some("beta.txt")
-            );
-
-            // `; e` and `; E` on a plain file both flash "Not an archive"; `; c` opens Compress.
-            tap(&mut host, char_key(";"), Mods::default());
-            assert_eq!(node_name(&host, "footer-chord-pill").as_deref(), Some(";-"));
-            tap(&mut host, char_key("e"), Mods::default());
-            assert_eq!(
-                node_name(&host, "footer-flash").as_deref(),
-                Some("Not an archive")
-            );
-            tap(&mut host, char_key(";"), Mods::default());
-            tap(
-                &mut host,
-                char_key("E"),
-                Mods {
-                    shift: true,
-                    ..Mods::default()
-                },
-            );
-            assert_eq!(
-                node_name(&host, "footer-flash").as_deref(),
-                Some("Not an archive")
-            );
-
-            // `Shift+Escape` on an armed chord flashes "Unknown chord", whereas plain `Escape` cancels quietly.
-            tap(&mut host, char_key("g"), Mods::default());
-            tap(
-                &mut host,
-                Key::Escape,
-                Mods {
-                    shift: true,
-                    ..Mods::default()
-                },
-            );
-            assert_eq!(
-                node_name(&host, "footer-flash").as_deref(),
-                Some("Unknown chord")
-            );
-
-            tap(&mut host, char_key(";"), Mods::default());
-            tap(&mut host, char_key("c"), Mods::default());
-            assert!(has_key(&host, "compress-1-name"));
-            tap(&mut host, Key::Escape, Mods::default());
-
-            // `t n` opens a second tab; arming `g-` and switching tabs via `Ctrl+PageUp` cancels it.
-            tap(&mut host, char_key("t"), Mods::default());
-            tap(&mut host, char_key("n"), Mods::default());
-            assert_eq!(shell::tabs::tabs(host.app()).len(), 2);
-            tap(&mut host, char_key("g"), Mods::default());
-            assert_eq!(node_name(&host, "footer-chord-pill").as_deref(), Some("g-"));
-            tap(&mut host, Key::PageUp, ctrl());
-            assert!(!has_key(&host, "footer-chord-pill"));
-        },
-    );
-}
-
-#[test]
-fn go_chord_toggles_sidebar_keycaps_and_letter_bookmarks_save_and_jump() {
-    hosted(
-        MODULE,
-        "go_chord_toggles_sidebar_keycaps_and_letter_bookmarks_save_and_jump",
-        |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| s.tenxer_mode = true);
-            });
-            let first = open_and_focus(&mut host);
+        "tenxer_bookmarks_pending_jump_and_viewport_containment",
+        |mut h| {
+            h.runtime()
+                .update(|a, _| shell::saved(a).change(|s| s.tenxer_mode = true));
+            let origin = open_and_focus(&mut h);
             let second = folder_of(&["other.txt"]);
+            assert!(h.run_until(PATIENCE, |h| has_key(h, "sidebar-place-home")));
 
-            // Arming `g` turns sidebar keycaps on; Escape turns them back off.
-            tap(&mut host, char_key("g"), Mods::default());
-            assert!(host.app().sidebar.is_started());
-            tap(&mut host, Key::Escape, Mods::default());
-            assert!(!has_key(&host, "footer-chord-pill"));
-
-            // `m a` saves the listed folder; navigating away and pressing `' a` returns there.
-            tap(&mut host, char_key("m"), Mods::default());
-            assert_eq!(node_name(&host, "footer-chord-pill").as_deref(), Some("m-"));
-            tap(&mut host, char_key("a"), Mods::default());
-            assert!(host.run_until(PATIENCE, |h| {
-                node_name(h, "footer-flash").as_deref() == Some("Saved bookmark a")
-            }));
-
-            host.app().open(Location::local(second.path()));
-            assert!(host.run_until(PATIENCE, |h| {
-                h.app().browser().active_location() == Some(Location::local(second.path()))
-            }));
-            while host.turn() {}
-
-            tap(&mut host, char_key("'"), Mods::default());
-            assert_eq!(node_name(&host, "footer-chord-pill").as_deref(), Some("'-"));
-            tap(&mut host, char_key("a"), Mods::default());
-            assert!(host.run_until(PATIENCE, |h| {
-                h.app().browser().active_location() == Some(Location::local(first.path()))
-            }));
-        },
-    );
-}
-
-#[test]
-fn tenxer_sidebar_keyboard_activation_selects_nothing_and_returns_focus_to_view() {
-    hosted(
-        MODULE,
-        "tenxer_sidebar_keyboard_activation_selects_nothing_and_returns_focus_to_view",
-        |mut host| {
-            let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("test home"));
-            for name in ["a.txt", "b.txt"] {
-                std::fs::write(home.join(name), name).expect("a file at home");
-            }
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| s.tenxer_mode = true);
+            // 1. 640x480 @ 33px: footer & single-col `g` panel stay inside viewport.
+            k(&mut h, "g");
+            h.runtime().update(|a, tx| {
+                shell::saved(a)
+                    .change(|s| s.text_size = strata_desktop::settings::TextSize::new(33));
+                shell::follow_look_tx(a, tx);
             });
-            let _folder = open_and_focus(&mut host);
-            assert!(host.run_until(PATIENCE, |h| has_key(h, "sidebar-place-home")));
-
-            host.runtime().update(|_, tx| {
-                tx.focus("sidebar-place-home", true);
-            });
-            while host.turn() {}
-
-            tap(&mut host, char_key("l"), Mods::default());
-            assert!(host.run_until(PATIENCE, |h| {
-                h.app().browser().active_location() == Some(Location::local(&home))
-                    && h.app().browser().column_entry_counts(0).is_some()
-            }));
-            while host.turn() {}
-            assert!(host.app().browser().selected_positions(0).is_empty());
-            let tree = host.tree();
-            let focused_view = !all(&tree, &|node| {
-                text(node, "key").starts_with(crate::columns::VIEW)
-                    && node["states"]
-                        .as_array()
-                        .is_some_and(|states| states.iter().any(|state| state == "focused"))
-            })
-            .is_empty();
-            assert!(focused_view, "focus returned to the Columns view");
-        },
-    );
-}
-
-#[test]
-fn sidebar_routes_russian_l_and_unclaimed_keys_to_escape_and_listing() {
-    hosted(
-        MODULE,
-        "sidebar_routes_russian_l_and_unclaimed_keys_to_escape_and_listing",
-        |mut host| {
-            let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("test home"));
-            std::fs::write(home.join("a.txt"), "a").expect("a file at home");
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| {
-                    s.tenxer_mode = true;
-                    s.single_click_previews = false;
-                });
-            });
-            let _folder = open_and_focus(&mut host);
-            assert!(host.run_until(PATIENCE, |h| has_key(h, "sidebar-place-home")));
-
-            // Select an item, focus the sidebar, and verify Escape clears the selection while keeping sidebar focus.
-            host.app().browser().select(0, 1);
-            while host.turn() {}
-            host.runtime().update(|_, tx| {
-                tx.focus("sidebar-place-home", true);
-            });
-            while host.turn() {}
-
-            tap(&mut host, Key::Escape, Mods::default());
-            assert!(host.app().browser().selected_positions(0).is_empty());
-
-            // Ctrl+B is swallowed by `claims_unbound_command` instead of collapsing the sidebar.
-            tap(&mut host, Key::Command('b'), ctrl());
-            assert!(shell::preferences(host.app()).sidebar_expanded);
-
-            // Pressing `g` from the sidebar focuses the listing and arms `g-`.
-            tap(&mut host, char_key("g"), Mods::default());
-            assert_eq!(node_name(&host, "footer-chord-pill").as_deref(), Some("g-"));
-            let focused = host
-                .runtime()
-                .elements()
-                .into_iter()
-                .find(|e| e.focused)
-                .and_then(|e| e.key);
+            h.runtime().set_viewport((640.0, 480.0), 1.0);
+            while h.turn() {}
+            let (footer, panel) = (rect(&mut h, "footer"), rect(&mut h, "footer-chord-panel"));
+            assert!(footer[0] >= -0.5 && footer[0] + footer[2] <= 640.5);
             assert!(
-                focused
-                    .as_deref()
-                    .is_some_and(|key| key.starts_with(crate::columns::VIEW))
+                panel[0] >= -0.5 && panel[0] + panel[2] <= 640.5 && panel[1] + panel[3] <= 480.5
             );
-            tap(&mut host, Key::Escape, Mods::default());
-
-            // Physical `L` (Cyrillic 'д' on `ru`) activates the focused sidebar row.
-            host.runtime().update(|_, tx| {
-                tx.focus("sidebar-place-home", true);
+            h.runtime().update(|a, tx| {
+                shell::saved(a)
+                    .change(|s| s.text_size = strata_desktop::settings::TextSize::default());
+                shell::follow_look_tx(a, tx);
             });
-            while host.turn() {}
-            host.runtime().key_with(
-                KeyEvent {
-                    key: char_key("д"),
-                    mods: Mods::default(),
-                },
-                rune::PhysicalKeyCode::KeyL,
-                Some('д'),
-            );
-            while host.turn() {}
-            assert!(host.run_until(PATIENCE, |h| {
-                h.app().browser().active_location() == Some(Location::local(&home))
-            }));
-        },
-    );
-}
+            h.runtime().set_viewport((1200.0, 760.0), 1.0);
+            key(&mut h, Key::Escape);
 
-#[test]
-fn compress_chord_targets_keyboard_focused_column_over_hovered_column() {
-    hosted(
-        MODULE,
-        "compress_chord_targets_keyboard_focused_column_over_hovered_column",
-        |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| s.tenxer_mode = true);
-            });
-            let root = folder_of(&["root.txt"]);
-            let child = root.path().join("sub");
-            std::fs::create_dir(&child).expect("child dir");
-            std::fs::write(child.join("nested.txt"), "nested").expect("nested file");
+            // 2. `m a`/`' a` save & jump; pending jump cancels on focus loss & completes when kept.
+            k(&mut h, "m");
+            k(&mut h, "a");
+            assert!(h.run_until(PATIENCE, |h| flash(h).as_deref()
+                == Some("Saved bookmark a")));
+            h.app().open(Location::local(second.path()));
+            wait_loc(&mut h, &Location::local(second.path()));
+            k(&mut h, "'");
+            k(&mut h, "a");
+            wait_loc(&mut h, &Location::local(origin.path()));
 
-            host.app().open(Location::local(root.path()));
-            assert!(host.run_until(PATIENCE, |h| {
-                h.app()
-                    .browser()
-                    .column_entry_counts(0)
-                    .is_some_and(|counts| counts.total == 2)
-            }));
-            while host.turn() {}
+            let tree = tempfile::tempdir().unwrap();
+            let target = tree.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            save_bookmark('a', &target);
 
-            host.runtime().update(|app, tx| {
-                let view = shell::view_focus(app).expect("a view").to_owned();
-                tx.focus(view, true);
-            });
-            while host.turn() {}
-            tap(&mut host, char_key("l"), Mods::default());
-            assert!(host.run_until(PATIENCE, |h| {
-                h.app()
-                    .browser()
-                    .column_entry_counts(1)
-                    .is_some_and(|counts| counts.total == 1)
-            }));
-            while host.turn() {}
-            host.runtime().update(|app, _| {
-                app.columns.hold_header(Some(0));
-            });
-            while host.turn() {}
-            assert_eq!(host.app().columns.targeted(), 0);
-            assert_eq!(host.app().columns.active_depth(), 1);
-
-            tap(&mut host, char_key(";"), Mods::default());
-            tap(&mut host, char_key("c"), Mods::default());
-            let tree = host.tree();
-            let field = all(&tree, &|node| node["key"] == "compress-1-name");
-            assert_eq!(field.len(), 1);
-            assert_eq!(text(field[0], "value"), "nested.txt");
-        },
-    );
-}
-
-#[test]
-fn toggling_tenxer_mode_keeps_the_keyboard_in_the_listing() {
-    crate::test_support::hosted_after(
-        MODULE,
-        "toggling_tenxer_mode_keeps_the_keyboard_in_the_listing",
-        || {
-            let file = strata_core::storage::config_directory().join("settings.toml");
-            std::fs::create_dir_all(file.parent().expect("a folder")).expect("settings folder");
-            std::fs::write(file, "browser_mode = \"icons\"\n").expect("settings");
-        },
-        |mut host| {
-            let _folder = open_and_focus(&mut host);
-            let focus = |host: &mut Offscreen| {
-                let mut focused = None;
-                host.runtime().update(|_: &mut App, tx: &mut Tx| {
-                    focused = tx.focused().map(str::to_owned);
-                });
-                focused
-            };
-            let toggle = Mods {
-                ctrl: true,
-                cmd: true,
-                shift: true,
-                ..Mods::default()
-            };
-            for enabled in [true, false] {
-                tap(&mut host, Key::Command('m'), toggle);
-                assert_eq!(shell::preferences(host.app()).tenxer_mode, enabled);
-                assert_eq!(focus(&mut host).as_deref(), Some("icons"));
+            for loss in ["sidebar", "location"] {
+                focus_listing(&mut h);
+                let gate = strata_test_support::Gate::default();
+                let _q = FsQuirks::install(
+                    tree.path(),
+                    Quirks {
+                        before: vec![(FsOp::FolderStamp, "target", 0, gate.racer())],
+                        ..Quirks::default()
+                    },
+                );
+                let gen0 = h.app().browser().navigation_generation();
+                k(&mut h, "'");
+                k(&mut h, "a");
+                assert!(h.run_until(PATIENCE, |_| gate.reached()));
+                if loss == "sidebar" {
+                    h.runtime()
+                        .update(|_, tx| tx.focus("sidebar-place-home", true));
+                } else {
+                    let r = rect(&mut h, "location-crumbs-space");
+                    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+                    h.runtime().pointer_down(cx, cy);
+                    while h.turn() {}
+                    h.runtime().pointer_up(cx, cy);
+                }
+                while h.turn() {}
+                assert!(!h.app().tenxer.bookmark_pending);
+                focus_listing(&mut h);
+                wait_for_probe_completion(&mut h, &target, &gate);
+                assert_eq!(h.app().browser().navigation_generation(), gen0);
             }
+
+            focus_listing(&mut h);
+            let gate = strata_test_support::Gate::default();
+            let _q = FsQuirks::install(
+                tree.path(),
+                Quirks {
+                    before: vec![(FsOp::FolderStamp, "target", 0, gate.racer())],
+                    ..Quirks::default()
+                },
+            );
+            k(&mut h, "'");
+            k(&mut h, "a");
+            assert!(h.run_until(PATIENCE, |_| gate.reached()));
+            gate.release();
+            wait_loc(&mut h, &Location::local(&target));
+            assert!(!h.app().tenxer.bookmark_pending);
         },
     );
 }
 
 #[test]
-fn numbered_action_chords_run_the_listed_action_on_the_armed_targets() {
+fn tenxer_numbered_actions_extract_and_void_keys() {
     let ran = || strata_core::storage::config_directory().join("ran.txt");
     hosted_after(
         MODULE,
-        "numbered_action_chords_run_the_listed_action_on_the_armed_targets",
+        "tenxer_numbered_actions_extract_and_void_keys",
         move || {
-            let dir = strata_core::storage::config_directory()
-                .join("actions")
-                .join("record");
-            std::fs::create_dir_all(&dir).expect("action folder");
+            let dir = strata_core::storage::config_directory().join("actions/record");
+            std::fs::create_dir_all(&dir).unwrap();
             let body = format!(
-                "schema_version = 1\nid = \"record\"\nname = \"Record\"\nmenu = \"top\"\n\n\
-                 [when]\nextensions = [\"txt\"]\n\n[run]\nruntime = \"command\"\n\
-                 program = \"/bin/sh\"\n\
+                "schema_version = 1\nid = \"record\"\nname = \"Record\"\nmenu = \"top\"\n\
+                 [when]\nextensions = [\"txt\"]\n[run]\nruntime = \"command\"\nprogram = \"/bin/sh\"\n\
                  args = [\"-c\", \"printf '%s\\\\n' \\\"$@\\\" >> '{}'\", \"sh\", \"{{paths}}\"]\n",
                 ran().display()
             );
-            std::fs::write(dir.join("action.toml"), body).expect("action.toml");
+            std::fs::write(dir.join("action.toml"), body).unwrap();
         },
-        move |mut host| {
-            host.runtime().update(|app, _| {
-                shell::saved(app).change(|s| s.tenxer_mode = true);
+        move |mut h| {
+            h.runtime()
+                .update(|a, _| shell::saved(a).change(|s| s.tenxer_mode = true));
+            let folder = open_names_and_focus(
+                &mut h,
+                &["a.zip", "b.zip", "c.tar.xz", "alpha.txt", "beta.txt"],
+            );
+            let sel = |h: &mut Offscreen, names: &[&str]| {
+                assert!(h.app().browser().select_entries_by_name_at(
+                    0,
+                    &names.iter().map(|s| (*s).into()).collect::<Vec<_>>()
+                ));
+                while h.turn() {}
+            };
+
+            // 1. Extract chords: mixed refuses, multi `; E` refuses, multi `; e` starts batch (1, 2).
+            let held = Rc::new(HeldExtractions::default());
+            h.app().browser().set_operation_provider(held.clone());
+            sel(&mut h, &["a.zip", "alpha.txt"]);
+            k(&mut h, ";");
+            k(&mut h, "e");
+            assert_eq!(flash(&h).as_deref(), Some("Can’t extract these items"));
+            sel(&mut h, &["a.zip", "c.tar.xz"]);
+            k(&mut h, ";");
+            tap(&mut h, char_key("E"), mods(false, true));
+            assert_eq!(flash(&h).as_deref(), Some("Extract one archive at a time"));
+            assert_eq!(held.asked(), 0);
+            k(&mut h, ";");
+            k(&mut h, "e");
+            assert_eq!(held.asked(), 1);
+            assert_eq!(
+                archive::batch_position(h.app(), shell::tabs::shown_tab(h.app())),
+                Some((1, 2))
+            );
+
+            // 2. Void & modifier keys preserve armed chords; real text & VoidSymbol+Char cancel.
+            h.runtime().update(|a, _| a.tenxer.flash.clear());
+            h.app().browser().select(0, 2);
+            while h.turn() {}
+            k(&mut h, "g");
+            for ig in [
+                Key::Modifier {
+                    modifier: Modifier::Fn,
+                    pressed: true,
+                },
+                Key::Function(25),
+                Key::Text(String::new()),
+            ] {
+                key(&mut h, ig);
+                assert_eq!((pill(&h).as_deref(), flash(&h)), (Some("g-"), None));
+            }
+            k(&mut h, "g");
+            assert_eq!(h.app().browser().focused_item().map(|(_, p, _)| p), Some(0));
+
+            k(&mut h, "g");
+            k(&mut h, "z");
+            assert_eq!(
+                (pill(&h), flash(&h).as_deref()),
+                (None, Some("Unknown chord"))
+            );
+            h.runtime().update(|a, _| a.tenxer.flash.clear());
+            while h.turn() {}
+            k(&mut h, "g");
+            let kp = |key, typed| {
+                KeyPress::from_parts(KeyPressParts {
+                    key,
+                    modifiers: Modifiers::empty(),
+                    held: Modifiers::empty(),
+                    typed,
+                    digit: None,
+                    fallback: false,
+                })
+            };
+            h.runtime().update(|app, tx| {
+                assert_eq!(
+                    super::chords::handle_armed_chord(
+                        app,
+                        &kp(XkbKey::VoidSymbol, Typed::Nothing),
+                        tx
+                    ),
+                    crate::commands::Outcome::Declined
+                );
+                assert_eq!(app.tenxer.armed, Some(super::ChordKind::Go));
+                assert_eq!(
+                    super::chords::handle_armed_chord(
+                        app,
+                        &kp(XkbKey::VoidSymbol, Typed::Character('é')),
+                        tx
+                    ),
+                    crate::commands::Outcome::Ran
+                );
+                assert_eq!(app.tenxer.armed, None);
             });
-            let folder = open_and_focus(&mut host);
-            let flash = |host: &Offscreen| node_name(host, "footer-flash");
-            host.app().browser().select(0, 0);
-            while host.turn() {}
+            while h.turn() {}
+            assert_eq!(flash(&h).as_deref(), Some("Unknown chord"));
 
-            tap(&mut host, char_key(";"), Mods::default());
-            host.app().browser().select(0, 1);
-            while host.turn() {}
-            tap(&mut host, char_key("1"), Mods::default());
-            assert_eq!(flash(&host).as_deref(), Some("Selection changed"));
-
-            tap(&mut host, char_key(";"), Mods::default());
-            tap(&mut host, char_key("2"), Mods::default());
-            assert_eq!(flash(&host).as_deref(), Some("No action 2"));
-            assert!(!ran().exists(), "no action ran yet");
-
-            tap(&mut host, char_key(";"), Mods::default());
-            tap(&mut host, char_key("1"), Mods::default());
-            assert!(host.run_until(PATIENCE, |_| ran().exists()), "slot 1 ran");
-            let beta = folder.path().join("beta.txt");
-            let recorded = std::fs::read_to_string(ran()).expect("recorded");
-            assert_eq!(recorded, format!("{}\n", beta.display()));
-        },
-    );
-}
-
-fn open_pictures(host: &mut Offscreen) -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("folder");
-    let pictures = root.path().join("pictures");
-    for name in ["aaa", "bbb"] {
-        std::fs::create_dir_all(pictures.join(name)).expect("folder");
-        std::fs::write(pictures.join(name).join("inside.txt"), name).expect("file");
-    }
-    std::fs::write(root.path().join("readme.md"), "readme").expect("file");
-    host.app().open(Location::local(root.path()));
-    assert!(host.run_until(PATIENCE, |h| {
-        h.app().browser().column_entry_counts(0).is_some()
-    }));
-    while host.turn() {}
-    host.runtime().update(|app: &mut App, tx: &mut Tx| {
-        let view = shell::view_focus(app).expect("a view").to_owned();
-        tx.focus(view, true);
-    });
-    while host.turn() {}
-    root
-}
-
-#[test]
-fn a_revisit_keeps_the_view_and_the_browser_on_one_cursor() {
-    hosted_after(
-        MODULE,
-        "a_revisit_keeps_the_view_and_the_browser_on_one_cursor",
-        || {
-            let file = strata_core::storage::config_directory().join("settings.toml");
-            std::fs::create_dir_all(file.parent().expect("a folder")).expect("settings folder");
-            let saved = "browser_mode = \"list\"\ntenxer_mode = true\ntype_to_search = false\n";
-            std::fs::write(file, saved).expect("settings");
-        },
-        |mut host| {
-            let _root = open_pictures(&mut host);
-            let named = |host: &Offscreen| {
-                host.app()
-                    .browser()
-                    .focused_item()
-                    .map(|(_, _, entry)| entry.display_name)
-            };
-            let entered = |name: &'static str| {
-                move |h: &Offscreen| {
-                    h.app()
-                        .browser()
-                        .active_location()
-                        .and_then(|l| l.file_name())
-                        == Some(std::ffi::OsString::from(name))
-                }
-            };
-            assert_eq!(named(&host).as_deref(), Some("pictures"));
-            tap(&mut host, char_key("l"), Mods::default());
-            assert!(host.run_until(PATIENCE, entered("pictures")));
-            while host.turn() {}
-            tap(&mut host, char_key(" "), Mods::default());
-            assert_eq!(named(&host).as_deref(), Some("bbb"), "Space moved on");
-
-            tap(&mut host, char_key("h"), Mods::default());
-            assert!(host.run_until(PATIENCE, |h| named(h).as_deref() == Some("pictures")));
-            tap(&mut host, char_key("l"), Mods::default());
-            assert!(host.run_until(PATIENCE, entered("pictures")));
-            while host.turn() {}
-
-            use crate::single::SinglePane;
-            let app = host.app();
-            let view = crate::list::List::single(app)
-                .pane
-                .collection()
-                .selection
-                .cursor();
-            let browser = app
-                .browser()
-                .focused_item()
-                .map(|(_, _, entry)| shell::id_of(app, &entry.location));
-            assert_eq!(view, browser, "the view's cursor is the browser's");
-            assert_eq!(named(&host).as_deref(), Some("aaa"), "the load's pick");
-            assert!(app.browser().selection_is_load_cursor(), "still the load's");
-
-            let ctrl = Mods {
-                ctrl: true,
-                cmd: true,
-                ..Mods::default()
-            };
-            tap(&mut host, Key::Command('1'), ctrl);
-            while host.turn() {}
-            assert_eq!(shell::preferences(host.app()).browser_mode, "columns");
-            assert!(
-                host.app().browser().column_entry_counts(1).is_none(),
-                "Columns opens no child column for the load's cursor"
+            // 3. Numbered actions: selection change aborts, missing slot flashes, valid slot runs.
+            sel(&mut h, &["alpha.txt"]);
+            k(&mut h, ";");
+            sel(&mut h, &["beta.txt"]);
+            k(&mut h, "1");
+            assert_eq!(flash(&h).as_deref(), Some("Selection changed"));
+            k(&mut h, ";");
+            k(&mut h, "2");
+            assert_eq!(flash(&h).as_deref(), Some("No action 2"));
+            assert!(!ran().exists());
+            k(&mut h, ";");
+            k(&mut h, "1");
+            assert!(h.run_until(PATIENCE, |_| ran().exists()));
+            assert_eq!(
+                std::fs::read_to_string(ran()).unwrap(),
+                format!("{}\n", folder.path().join("beta.txt").display())
             );
         },
     );

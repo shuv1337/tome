@@ -111,7 +111,7 @@ impl<S: 'static> Shield<S> {
             .absolute(viewport.x, viewport.y)
             .size(viewport.w.max(0.0), viewport.h.max(0.0))
             .clip_soft(0.0)
-            .cursor(Cursor::Move)
+            .cursor(Cursor::AllScroll)
             // The dialog is what assistive technology hears; this is pointer-only.
             .a11y_hidden()
             .child(marker);
@@ -129,7 +129,7 @@ impl<S: 'static> Shield<S> {
             .presses(col())
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .a11y_hidden();
-        Some(
+        Some(crate::key_preview::attach_modal_key_preview(
             col()
                 .key(KEY)
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -143,6 +143,6 @@ impl<S: 'static> Shield<S> {
                 })
                 .child(window)
                 .child(listing),
-        )
+        ))
     }
 }

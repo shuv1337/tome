@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+use std::cell::Cell;
+
 use rune::{
-    Color, Cursor, El, Key, KeyEvent, ScrollSpec, Side, TextEdit, Tx, col, el, icon, row, text,
+    Color, Cursor, El, KeyEvent, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, icon, row,
+    text,
 };
 use rune_kit::{Placement, popover};
 use strata_components::{
@@ -9,13 +12,16 @@ use strata_components::{
         number_field::{NumberFieldState, Range},
         settings_search::{SearchIndex, SettingsSearchState},
     },
-    dialog::DialogShell,
+    dialog::{ClosingShield, DialogShell},
     scroll::{Bar, overlay},
 };
 use strata_core::i18n::tr;
 use strata_desktop::{
     build_info::updater_enabled,
-    keys::{Modifiers, bindings::SETTINGS},
+    keys::{
+        Active, Modifiers,
+        bindings::{ESCAPE_ANY, SETTINGS},
+    },
     settings::{
         CornerRoundness, MAX_PREVIEW_VIDEO_START, Preferences, ScrollbarHoverWidth, TextSize,
     },
@@ -24,7 +30,7 @@ use strata_kit::icons::IconName;
 
 use crate::{
     App, buttons,
-    commands::{Action, Call, Holds, Keys, Outcome as CommandOutcome, Situation, Stage},
+    commands::{self, Action, Call, Holds, Keys, Outcome as CommandOutcome, Situation, Stage},
     shell,
     slots::{Frame, Part, Place, Scope, Setup},
 };
@@ -32,24 +38,44 @@ use crate::{
 mod actions;
 mod appearance_page;
 mod controls;
+mod desktop_integration;
 mod diagnostics;
 mod exclusions;
 mod folder_picker;
+mod font_picker;
+mod fonts;
 mod general;
 mod general_more;
 mod install_command;
 mod integrations;
 mod keyboard;
-mod message;
 mod notice;
 mod pages;
 mod responsive;
 mod search_index;
 mod slider_field;
+mod surfaces;
+mod terminal_section;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+mod theme_editor;
 mod transparency_section;
 mod updates;
+
+pub(crate) use notice::deliver as deliver_save_notice;
+pub(crate) use updates::{
+    AvailableUpdate, available_update, register_window as register_updates_window,
+    schedule_rollback_cleanup, schedule_startup_check as schedule_startup_update_check,
+    shutdown as shutdown_updates,
+};
+
+pub(crate) fn sync_update_preferences(app: &mut App) {
+    updates::sync_observed_preferences(app);
+}
+
+pub(crate) fn is_capturing_shortcut(app: &App, tx: &Tx) -> bool {
+    app.settings_dialog.is_open() && keyboard::is_capturing(app, tx)
+}
 
 use controls::PageCtx;
 use responsive::{DIALOG_HEIGHT, DIALOG_WIDTH, ResponsiveLayout};
@@ -58,6 +84,7 @@ pub(super) const COMPACT_SEARCH_KEY: &str = "settings-search-compact";
 pub(super) const COMPACT_SEARCH_POPOVER_KEY: &str = "settings-search-popover";
 const COMPACT_SEARCH_POPOVER_WIDTH: f32 = 260.0;
 const RAIL_SCROLL: &str = "settings-rail-scroll";
+pub(super) const STACKED_CLOSING_SHIELD_KEY: &str = "settings-stacked-closing-shield";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum PageId {
@@ -88,7 +115,7 @@ const NAVIGATION: [NavEntry; 8] = [
         label: "General",
         subtitle: "Browsing, search, files",
         accessible: "General",
-        icon: IconName::Settings,
+        icon: IconName::Sliders,
     },
     NavEntry {
         id: PageId::Appearance,
@@ -96,7 +123,7 @@ const NAVIGATION: [NavEntry; 8] = [
         label: "Appearance",
         subtitle: "Theme, text, motion",
         accessible: "Appearance settings",
-        icon: IconName::Eye,
+        icon: IconName::Palette,
     },
     NavEntry {
         id: PageId::Actions,
@@ -120,7 +147,7 @@ const NAVIGATION: [NavEntry; 8] = [
         label: "Integrations",
         subtitle: "Apps and services",
         accessible: "Integrations",
-        icon: IconName::Properties,
+        icon: IconName::Blocks,
     },
     NavEntry {
         id: PageId::Updates,
@@ -136,7 +163,7 @@ const NAVIGATION: [NavEntry; 8] = [
         label: "Diagnostics",
         subtitle: "Troubleshooting",
         accessible: "Diagnostics",
-        icon: IconName::Info,
+        icon: IconName::Stethoscope,
     },
     NavEntry {
         id: PageId::About,
@@ -144,7 +171,7 @@ const NAVIGATION: [NavEntry; 8] = [
         label: "About",
         subtitle: "Version and links",
         accessible: "About",
-        icon: IconName::Help,
+        icon: IconName::Info,
     },
 ];
 
@@ -181,7 +208,7 @@ impl PageId {
         }
     }
 
-    fn nav_key(self) -> String {
+    pub(super) fn nav_key(self) -> String {
         format!("settings-nav-{}", self.key())
     }
 }
@@ -192,13 +219,16 @@ fn entry_shown(entry: &NavEntry) -> bool {
 
 pub(crate) struct SettingsDialog {
     open: bool,
+    /// True while the Settings layer is mounted in Rune's last built tree, so
+    /// focus-blur observers wait for the unmount commit's `focus_return` pass.
+    in_tree: Cell<bool>,
+    return_focus: Option<String>,
     page: PageId,
-    opened_page: PageId,
     open_choice: Option<&'static str>,
     search_popover_open: bool,
     search: SettingsSearchState,
     index: SearchIndex,
-    indexed_locale: String,
+    index_stamp: search_index::IndexStamp,
     workers: NumberFieldState,
     video_start: NumberFieldState,
     text_size: NumberFieldState,
@@ -207,6 +237,8 @@ pub(crate) struct SettingsDialog {
     transparency: transparency_section::TransparencySliders,
     theme_query: TextEdit,
     theme_filter: appearance_page::ThemeFilter,
+    theme_editor: theme_editor::ThemeEditorState,
+    font_picker: font_picker::FontPickerState,
     page_bar: Bar,
     rail_bar: Bar,
     theme_bar: Bar,
@@ -214,68 +246,101 @@ pub(crate) struct SettingsDialog {
     notice: notice::NoticeState,
     later: crate::slots::Later<App>,
     exclusions: exclusions::ExclusionsState,
+    terminal: terminal_section::TerminalState,
     updates: updates::UpdatesState,
     actions: actions::ActionsState,
     keyboard: keyboard::KeyboardState,
     integrations: integrations::IntegrationsState,
     diagnostics: diagnostics::DiagnosticsState,
+    desktop_integration: desktop_integration::DesktopIntegrationState,
+    stacked_shield: ClosingShield,
     #[cfg(test)]
     folder_picker: Option<folder_picker::FolderPickerOverride>,
+    #[cfg(test)]
+    restart_hook: Option<std::rc::Rc<dyn Fn() -> bool>>,
+}
+
+struct InitialFields {
+    workers: NumberFieldState,
+    video_start: NumberFieldState,
+    text_size: NumberFieldState,
+    roundness: NumberFieldState,
+    scrollbar_hover_width: slider_field::SliderFieldState,
+}
+
+impl InitialFields {
+    fn from_preferences(prefs: &Preferences) -> Self {
+        Self {
+            workers: NumberFieldState::new(
+                prefs.thumbnail_workers as f64,
+                Range::new(1.0, 16.0, 1.0),
+            ),
+            video_start: NumberFieldState::new(
+                f64::from(prefs.preview_video_start),
+                Range::new(0.0, f64::from(MAX_PREVIEW_VIDEO_START), 5.0),
+            ),
+            text_size: NumberFieldState::new(
+                f64::from(prefs.text_size.root_font_px()),
+                Range::new(f64::from(TextSize::MIN), f64::from(TextSize::MAX), 1.0),
+            ),
+            roundness: NumberFieldState::new(
+                f64::from(prefs.corner_roundness.percent()),
+                Range::new(
+                    f64::from(CornerRoundness::MIN),
+                    f64::from(CornerRoundness::MAX),
+                    f64::from(CornerRoundness::STEP),
+                ),
+            ),
+            scrollbar_hover_width: slider_field::SliderFieldState::new(
+                f64::from(prefs.scrollbar_hover_width.get()),
+                Range::new(
+                    f64::from(ScrollbarHoverWidth::MIN),
+                    f64::from(ScrollbarHoverWidth::MAX),
+                    1.0,
+                )
+                .page(4.0),
+                " px",
+            ),
+        }
+    }
 }
 
 impl SettingsDialog {
     fn from_preferences(prefs: &Preferences, later: crate::slots::Later<App>) -> Self {
         let locale = rust_i18n::locale().to_string();
+        let updates = updates::UpdatesState::new(prefs);
         let avail = search_index::Availability {
             system: true,
             omarchy: false,
+            udiskie: !strata_desktop::build_info::runtime_integrations_enabled(),
+            update_channel: updates.has_release_channel(),
+            update_release: updates.has_release_picker(),
+            update_notes: updates.has_release_notes(),
         };
-        let index = search_index::build_index(1, avail);
-        let workers =
-            NumberFieldState::new(prefs.thumbnail_workers as f64, Range::new(1.0, 16.0, 1.0));
-        let video_start = NumberFieldState::new(
-            f64::from(prefs.preview_video_start),
-            Range::new(0.0, f64::from(MAX_PREVIEW_VIDEO_START), 5.0),
-        );
-        let text_size = NumberFieldState::new(
-            f64::from(prefs.text_size.root_font_px()),
-            Range::new(f64::from(TextSize::MIN), f64::from(TextSize::MAX), 1.0),
-        );
-        let roundness = NumberFieldState::new(
-            f64::from(prefs.corner_roundness.percent()),
-            Range::new(
-                f64::from(CornerRoundness::MIN),
-                f64::from(CornerRoundness::MAX),
-                f64::from(CornerRoundness::STEP),
-            ),
-        );
-        let scrollbar_hover_width = slider_field::SliderFieldState::new(
-            f64::from(prefs.scrollbar_hover_width.get()),
-            Range::new(
-                f64::from(ScrollbarHoverWidth::MIN),
-                f64::from(ScrollbarHoverWidth::MAX),
-                1.0,
-            )
-            .page(4.0),
-            " px",
-        );
+        let keymap = strata_desktop::keys::Keymap::defaults();
+        let index = search_index::build_index(1, avail, &keymap, None);
+        let index_stamp = search_index::IndexStamp::new(locale, avail, None, None);
+        let fields = InitialFields::from_preferences(prefs);
         Self {
             open: false,
+            in_tree: Cell::new(false),
+            return_focus: None,
             page: PageId::General,
-            opened_page: PageId::General,
             open_choice: None,
             search_popover_open: false,
             search: SettingsSearchState::new(),
             index,
-            indexed_locale: locale,
-            workers,
-            video_start,
-            text_size,
-            roundness,
-            scrollbar_hover_width,
+            index_stamp,
+            workers: fields.workers,
+            video_start: fields.video_start,
+            text_size: fields.text_size,
+            roundness: fields.roundness,
+            scrollbar_hover_width: fields.scrollbar_hover_width,
             transparency: transparency_section::TransparencySliders::new(),
             theme_query: TextEdit::default(),
             theme_filter: appearance_page::ThemeFilter::All,
+            theme_editor: theme_editor::ThemeEditorState::new(later.clone()),
+            font_picker: font_picker::FontPickerState::new(later.clone()),
             page_bar: controls::settings_bar(),
             rail_bar: controls::settings_bar(),
             theme_bar: controls::settings_bar(),
@@ -283,13 +348,18 @@ impl SettingsDialog {
             notice: notice::NoticeState::default(),
             later: later.clone(),
             exclusions: exclusions::ExclusionsState::new(),
-            updates: updates::UpdatesState::new(),
+            terminal: terminal_section::TerminalState::new(),
+            updates,
             actions: actions::ActionsState::new(later.clone()),
             keyboard: keyboard::KeyboardState::default(),
             integrations: integrations::IntegrationsState::new(later.clone()),
-            diagnostics: diagnostics::DiagnosticsState::new(later),
+            diagnostics: diagnostics::DiagnosticsState::new(later.clone()),
+            desktop_integration: desktop_integration::DesktopIntegrationState::new(later),
+            stacked_shield: ClosingShield::new(STACKED_CLOSING_SHIELD_KEY),
             #[cfg(test)]
             folder_picker: None,
+            #[cfg(test)]
+            restart_hook: None,
         }
     }
 
@@ -299,6 +369,16 @@ impl SettingsDialog {
 
     pub(super) fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Whether Settings is open or still mounted in Rune's last built tree awaiting unmount.
+    pub(crate) fn holds_focus_until_unmount(&self) -> bool {
+        self.open || self.in_tree.get()
+    }
+
+    /// Whether Settings, its save-failure notice, or the standalone update dialog is open.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.open || self.notice.is_open() || self.updates.dialog_open()
     }
 
     pub(super) fn select_page(&mut self, page: PageId, tenxer_mode: bool) -> bool {
@@ -317,11 +397,16 @@ impl SettingsDialog {
         if self.page != page {
             self.page = page;
             self.open_choice = None;
+            self.font_picker.close();
+            self.updates.close_release_picker();
             self.page_bar.release();
             self.theme_bar.release();
             self.choice_bar.release();
             self.exclusions.release_bar();
             self.keyboard.end_capture();
+            if page != PageId::Integrations {
+                self.integrations.clear_pending_focus();
+            }
         }
     }
 
@@ -330,6 +415,8 @@ impl SettingsDialog {
         self.rail_bar.release();
         self.theme_bar.release();
         self.choice_bar.release();
+        self.font_picker.release_bar();
+        self.updates.release_picker_bar();
         self.exclusions.release_bar();
     }
 
@@ -340,10 +427,11 @@ impl SettingsDialog {
         self.roundness.hold(held);
         self.scrollbar_hover_width.hold(held);
         self.transparency.hold(held);
+        self.theme_editor.hold_fields(held);
     }
 
-    fn text_field_focused(&self) -> bool {
-        let number_focused = [
+    fn numeric_field_focused(&self) -> bool {
+        [
             &self.workers,
             &self.video_start,
             &self.text_size,
@@ -352,11 +440,21 @@ impl SettingsDialog {
         .iter()
         .any(|field| field.edit().focused)
             || self.scrollbar_hover_width.focused()
-            || self.transparency.has_focused_field();
+            || self.transparency.has_focused_field()
+    }
+
+    fn appearance_field_focused(&self) -> bool {
+        self.theme_query.focused
+            || (self.page == PageId::Appearance
+                && (self.theme_editor.has_focused_field() || self.font_picker.has_focused_field()))
+    }
+
+    fn text_field_focused(&self) -> bool {
         self.search.edit().focused
-            || self.theme_query.focused
+            || self.appearance_field_focused()
             || self.exclusions.focused()
-            || number_focused
+            || self.terminal.input.focused
+            || self.numeric_field_focused()
             || self.keyboard.query.focused
             || self.actions.has_focused_field()
     }
@@ -367,7 +465,12 @@ impl SettingsDialog {
     }
 
     fn popover_open(&self) -> bool {
-        self.choice_menu_open() || (self.open && self.actions.popover_open())
+        self.choice_menu_open()
+            || (self.open
+                && (self.actions.popover_open()
+                    || (self.page == PageId::Appearance
+                        && (self.theme_editor.popover_open() || self.font_picker.is_open()))
+                    || (self.page == PageId::Updates && self.updates.release_picker_open())))
     }
 
     fn modal_field_active(&self) -> bool {
@@ -375,7 +478,7 @@ impl SettingsDialog {
     }
 
     fn message_open(&self) -> bool {
-        self.notice.is_open() || self.keyboard.confirm_open()
+        self.notice.is_open() || self.keyboard.confirm_open() || self.theme_editor.confirm_open()
     }
 }
 
@@ -394,52 +497,86 @@ fn open_command(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> CommandOutcome {
     CommandOutcome::Ran
 }
 
+fn initial_focus_key(app: &App) -> String {
+    let search = controls::search_handle();
+    if search.shows_page(app, app.settings_dialog.page.key()) {
+        app.settings_dialog.page.nav_key()
+    } else if ResponsiveLayout::for_app(app).compact_nav {
+        COMPACT_SEARCH_KEY.to_owned()
+    } else {
+        search.field_key()
+    }
+}
+
 pub(crate) fn open_settings_tx(app: &mut App, tx: &mut Tx) {
     if app.settings_dialog.open {
         return;
     }
-    let avail = search_index::Availability {
-        system: shell::themes(app).system_available(),
-        omarchy: shell::themes(app).omarchy_available(),
-    };
+    let return_focus = crate::filter::focused_field_key(app, tx.focused());
+    actions::ensure_observing(app);
+    if updater_enabled() {
+        updates::ensure_method_detected(app);
+    }
+    sync_search_index(app);
+    controls::search_handle().refresh(app, tx);
+    follow_visible_search_page(app, tx);
+    keyboard::follow_search(app, false);
     let prefs = shell::preferences(app).clone();
     let transparency = shell::transparency(app);
     let state = &mut app.settings_dialog;
-    controls::sync_search_index_if_needed(&mut state.index, &mut state.indexed_locale, avail);
     general::sync_general_fields(&mut state.workers, &mut state.video_start, &prefs);
     appearance_page::sync_appearance_fields(state, &prefs);
+    terminal_section::sync_field(&mut state.terminal, &prefs);
     state.transparency.sync(transparency);
     state.open = true;
+    state.return_focus = return_focus;
     state.open_choice = None;
+    state.font_picker.close();
+    state.updates.close_release_picker();
     state.search_popover_open = false;
-    state.opened_page = state.page;
-    let nav_key = state.page.nav_key();
-    let on_actions = state.page == PageId::Actions;
     let on_integrations = state.page == PageId::Integrations;
     let on_updates = state.page == PageId::Updates;
     if on_integrations {
         state.integrations.mark_needs_scan();
     }
-    if on_actions {
-        actions::ensure_observing(app);
-    }
+    desktop_integration::on_open(app);
+    terminal_section::on_open(app);
     if on_integrations {
         integrations::ensure_scanned(app);
     }
     if on_updates {
-        updates::ensure_method_detected(app);
+        updates::on_updates_page_shown(app);
     }
-    tx.focus_when_shown(nav_key, tx.focus_visible() || tx.by_keys());
+    tx.focus_when_shown(initial_focus_key(app), tx.focus_visible() || tx.by_keys());
+}
+
+pub(crate) fn open_diagnostics_tx(app: &mut App, tx: &mut Tx) {
+    open_settings_tx(app, tx);
+    on_nav_press(app, PageId::Diagnostics, tx);
+    tx.focus_when_shown(
+        PageId::Diagnostics.nav_key(),
+        tx.focus_visible() || tx.by_keys(),
+    );
+}
+
+pub(crate) fn open_update_dialog_tx(app: &mut App, opener: Option<String>, tx: &mut Tx) {
+    if !updater_enabled() {
+        return;
+    }
+    updates::dialog::open_available_tx(app, opener, tx);
 }
 
 pub(super) fn close_settings(app: &mut App) {
+    theme_editor::closed(app);
     let state = &mut app.settings_dialog;
     state.open = false;
+    state.return_focus = None;
     state.open_choice = None;
+    state.font_picker.closed();
     state.search_popover_open = false;
     state.release_bars();
     state.hold_number_fields(false);
-    state.search = SettingsSearchState::new();
+    state.search.edit_mut().focused = false;
     state.theme_query.replace_text("");
     state.theme_filter = appearance_page::ThemeFilter::All;
     state.exclusions.closed();
@@ -448,15 +585,29 @@ pub(super) fn close_settings(app: &mut App) {
     state.keyboard.closed();
     state.integrations.closed();
     state.diagnostics.closed();
+    state.desktop_integration.closed();
 }
 
 fn dismiss_settings_or_notice(app: &mut App, tx: &mut Tx) {
     if app.settings_dialog.notice.is_open() {
-        notice::dismiss_tx(app, tx);
+        notice::dismiss(app);
         return;
     }
     if app.settings_dialog.keyboard.confirm_open() {
-        keyboard::reset_all::dismiss(app, tx);
+        keyboard::reset_all::dismiss(app);
+        return;
+    }
+    if app.settings_dialog.theme_editor.confirm_open() {
+        theme_editor::dismiss_delete(app);
+        return;
+    }
+    if app.settings_dialog.page == PageId::Appearance
+        && (font_picker::close_open_popover(app, true, tx)
+            || theme_editor::close_open_popover(app, true, tx))
+    {
+        return;
+    }
+    if app.settings_dialog.page == PageId::Updates && updates::close_release_picker(app, true, tx) {
         return;
     }
     if app.settings_dialog.search_popover_open {
@@ -478,8 +629,11 @@ impl Part for SettingsDialog {
 
     fn keyboard(app: &App) -> Option<Holds> {
         let dialog = &app.settings_dialog;
-        if !dialog.open && !dialog.notice.is_open() {
+        if !dialog.open && !dialog.notice.is_open() && !dialog.updates.dialog_open() {
             return None;
+        }
+        if dialog.updates.dialog_open() || dialog.message_open() {
+            return Some(Holds::Modal { field: false });
         }
         if dialog.popover_open() {
             return Some(Holds::Popover);
@@ -490,15 +644,16 @@ impl Part for SettingsDialog {
     }
 
     fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
-        let mut changed = notice::poll(app, tx);
         if !app.settings_dialog.open {
-            if app.settings_dialog.updates.is_installing() {
-                changed |= updates::poll(app, tx);
-            }
-            return changed;
+            app.settings_dialog.stacked_shield.disarm();
+            return updates::poll_background(app, tx);
         }
+        let mut changed = false;
+        changed |= app.settings_dialog.stacked_shield.poll::<App>(clock, tx);
         changed |= sync_open_settings(app);
         changed |= controls::search_handle().tick(app, clock, tx);
+        changed |= follow_visible_search_page(app, tx);
+        changed |= keyboard::follow_search(app, false);
         let hold_fields = crate::menus::field_menu_open(app, tx);
         app.settings_dialog.hold_number_fields(hold_fields);
         changed |= general_more::workers_field().poll(app, tx);
@@ -506,20 +661,90 @@ impl Part for SettingsDialog {
         changed |= appearance_page::text_size_field().poll(app, tx);
         changed |= appearance_page::roundness_field().poll(app, tx);
         changed |= appearance_page::scrollbar_hover_width_field().poll(app, tx);
+        if app.settings_dialog.page != PageId::Appearance
+            && app.settings_dialog.theme_editor.popover_open()
+        {
+            changed |= theme_editor::close_open_popover(app, false, tx);
+        }
+        changed |= theme_editor::poll(app, tx);
         changed |= transparency_section::poll(app, tx);
         changed |= actions::poll(app, tx);
         changed |= keyboard::poll(app, tx);
         changed |= integrations::poll(app, clock, tx);
         changed |= diagnostics::poll(app, clock, tx);
+        changed |= desktop_integration::poll(app, clock, tx);
         changed |= updates::poll(app, tx);
         let prefs = shell::preferences(app).clone();
         let transparency = shell::transparency(app);
         let state = &mut app.settings_dialog;
         general::sync_general_fields(&mut state.workers, &mut state.video_start, &prefs);
         appearance_page::sync_appearance_fields(state, &prefs);
+        terminal_section::sync_field(&mut state.terminal, &prefs);
         state.transparency.sync(transparency);
         changed
     }
+}
+
+pub(crate) fn on_omarchy_removed(app: &mut App, was_following: bool) {
+    if was_following {
+        app.settings_dialog.theme_editor.clear_preview_tracking();
+    }
+    if app.settings_dialog.open_choice == Some("omarchy-variant") {
+        app.settings_dialog.open_choice = None;
+    }
+}
+
+fn search_availability(app: &App) -> search_index::Availability {
+    search_index::Availability {
+        system: shell::themes(app).system_available(),
+        omarchy: shell::themes(app).omarchy_available(),
+        udiskie: app.settings_dialog.desktop_integration.udiskie_available(),
+        update_channel: app.settings_dialog.updates.has_release_channel(),
+        update_release: app.settings_dialog.updates.has_release_picker(),
+        update_notes: app.settings_dialog.updates.has_release_notes(),
+    }
+}
+
+fn sync_search_index(app: &mut App) {
+    let avail = search_availability(app);
+    let keymap = shell::live_keys(app).keymap();
+    let catalog = app
+        .custom_actions
+        .catalog()
+        .or_else(|| app.settings_dialog.actions.loaded_catalog());
+    let state = &mut app.settings_dialog;
+    controls::sync_search_index_if_needed(
+        &mut state.index,
+        &mut state.index_stamp,
+        search_index::IndexInputs {
+            avail,
+            keymap: &keymap,
+            catalog: catalog.as_ref(),
+        },
+    );
+}
+
+fn follow_visible_search_page(app: &mut App, tx: &mut Tx) -> bool {
+    if !app.settings_dialog.search.searching() || app.settings_dialog.search.no_results() {
+        return false;
+    }
+    let search = controls::search_handle();
+    if search.shows_page(app, app.settings_dialog.page.key()) {
+        return false;
+    }
+    let Some(next) = NAVIGATION
+        .iter()
+        .find(|entry| entry_shown(entry) && search.shows_page(app, entry.key))
+        .map(|entry| entry.id)
+    else {
+        return false;
+    };
+    let tenxer_mode = shell::preferences(app).tenxer_mode;
+    if app.settings_dialog.select_page(next, tenxer_mode) {
+        tx.scroll_to_instant(controls::PAGE_SCROLL, 0.0, 0.0);
+        return true;
+    }
+    false
 }
 
 fn sync_open_settings(app: &mut App) -> bool {
@@ -528,20 +753,28 @@ fn sync_open_settings(app: &mut App) -> bool {
         app.settings_dialog.search_popover_open = false;
         changed = true;
     }
-    let avail = search_index::Availability {
-        system: shell::themes(app).system_available(),
-        omarchy: shell::themes(app).omarchy_available(),
-    };
+    let avail = search_availability(app);
+    if app.settings_dialog.open_choice == Some("omarchy-variant")
+        && (!avail.omarchy || shell::preferences(app).mode != "omarchy")
     {
-        let state = &mut app.settings_dialog;
-        controls::sync_search_index_if_needed(&mut state.index, &mut state.indexed_locale, avail);
+        app.settings_dialog.open_choice = None;
+        changed = true;
     }
+    if app.settings_dialog.open_choice == Some("release-channel") && !avail.update_channel {
+        app.settings_dialog.open_choice = None;
+        changed = true;
+    }
+    if app.settings_dialog.updates.release_picker_open() && !avail.update_release {
+        app.settings_dialog.updates.close_release_picker();
+        changed = true;
+    }
+    sync_search_index(app);
     match app.settings_dialog.page {
-        PageId::Actions if !app.settings_dialog.actions.is_observing() => {
+        PageId::Actions | PageId::Keyboard if !app.settings_dialog.actions.is_observing() => {
             actions::ensure_observing(app);
         }
         PageId::Integrations => integrations::ensure_scanned(app),
-        PageId::Updates => updates::ensure_method_detected(app),
+        PageId::Updates => updates::on_updates_page_shown(app),
         _ => {}
     }
     changed
@@ -549,9 +782,13 @@ fn sync_open_settings(app: &mut App) -> bool {
 
 fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     if !app.settings_dialog.open {
-        notice::standalone_dialog(app, frame);
+        app.settings_dialog.in_tree.set(false);
+        app.settings_dialog.stacked_shield.disarm();
+        notice::build_dialog(app, frame);
+        updates::dialog::build(app, frame);
         return None;
     }
+    app.settings_dialog.in_tree.set(true);
     let layout = ResponsiveLayout::for_app(app);
     let search = controls::search_handle();
     let mut menu_layer = Vec::new();
@@ -560,8 +797,7 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     if layout.compact_nav && app.settings_dialog.search_popover_open {
         menu_layer.push(build_compact_search_popover(app, &search));
     }
-    let notice_open = app.settings_dialog.message_open();
-    let mut body = row()
+    let body = row()
         .key("settings-body")
         .w_full()
         .grow(1.0)
@@ -569,37 +805,58 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
         .instant_changes()
         .child(rail)
         .child(main);
-    if notice_open {
-        body = body.inert();
-    }
-    let mut stack = col()
-        .key("settings-stack")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(body);
-    if let Some(overlay) = notice::inline_overlay(app).or_else(|| keyboard::reset_all_overlay(app))
-    {
-        stack = stack.child(overlay);
-    }
+    let mut stacked_layer = Vec::new();
+    let animate_stacked = app.look.animations && !frame.cx.is_reduced_motion();
+    let ((), stacked_shield) =
+        app.settings_dialog
+            .stacked_shield
+            .scope::<App, _>(animate_stacked, || {
+                let mut stacked_frame = Frame {
+                    cx: frame.cx,
+                    layer: &mut stacked_layer,
+                };
+                actions::build_overlays(app, stacked_frame.layer);
+                keyboard::build_reset_all_dialog(app, &mut stacked_frame);
+                theme_editor::build_delete_dialog(app, &mut stacked_frame);
+                notice::build_dialog(app, &mut stacked_frame);
+                updates::dialog::build(app, &mut stacked_frame);
+            });
+    let stacked = crate::transfer::dialog_open(app) || crate::conflict_dialog::is_open(app);
     let mut shell = DialogShell::new("settings", tr("Settings"), close_settings)
         .on_dismiss_tx(dismiss_settings_or_notice)
         .open(true)
-        .fade_only()
+        .blocking(app.settings_dialog.stacked_shield.is_closing())
+        .stacked(stacked)
+        .instant()
         .reduced_motion(frame.cx.is_reduced_motion())
         .width(DIALOG_WIDTH)
         .height(DIALOG_HEIGHT)
         .margin(app.look.space.xxl)
         .fill(app.look.transparency.overlay_color(app.look.kit.c.bg_base))
         .panel_radius(app.look.kit.radius.xl)
-        .child(stack);
-    if let Some(view) = shell::view_focus(app) {
-        shell = shell.return_focus(view);
+        .child(body);
+    if let Some(stacked_shield) = stacked_shield {
+        shell = shell.child(strata_platform::dnd::pass_through(stacked_shield));
+    }
+    if let Some(target) = return_focus_target(app) {
+        shell = shell.return_focus(target);
     }
     shell.build(&app.look, frame.layer);
     frame.layer.extend(menu_layer);
-    actions::build_overlays(app, frame.layer);
+    frame.layer.extend(stacked_layer);
     None
+}
+
+/// Closing Settings returns focus to the active file view, never header or sidebar chrome;
+/// the one exception is a pane-filter field that held focus when Settings opened and is still
+/// mounted (filter results share the file view's focus key).
+fn return_focus_target(app: &App) -> Option<String> {
+    app.settings_dialog
+        .return_focus
+        .as_deref()
+        .filter(|key| crate::filter::shown_field_key(app).as_deref() == Some(*key))
+        .map(str::to_owned)
+        .or_else(|| shell::view_focus(app).map(str::to_owned))
 }
 
 fn build_rail(
@@ -609,58 +866,73 @@ fn build_rail(
 ) -> El {
     let look = &app.look;
     let compact = layout.compact_nav;
-    let nav_items: Vec<El> = NAVIGATION
+    let visible_entries: Vec<&NavEntry> = NAVIGATION
         .iter()
         .filter(|entry| entry_shown(entry) && search.shows_page(app, entry.key))
+        .collect();
+    let nav_keys: Vec<String> = visible_entries
+        .iter()
+        .map(|entry| entry.id.nav_key().to_owned())
+        .collect();
+    let nav_items: Vec<El> = visible_entries
+        .into_iter()
         .map(|entry| nav_button(app, entry, compact))
         .collect();
-    let nav_list = rail_nav_list(app, nav_items, compact);
+    let nav_list = rail_nav_list(app, nav_items, nav_keys, compact);
     let rail = col()
         .key("settings-rail")
         .w(layout.rail_width())
         .h_full()
         .min_h(0.0)
-        .border_sides([0.0, 1.0, 0.0, 0.0], controls::panel_border(look));
+        // The dialog's own border is drawn over the rail's first column.
+        .pl(1.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], controls::panel_border(look))
+        .border_layout();
     if compact {
-        rail.pt(look.space.md)
-            .gap(look.space.sm)
+        rail.pt(12.0)
+            .gap(10.0)
             .items_center()
             .child(compact_search_button(app))
             .child(nav_list)
     } else {
-        rail.pt(look.space.xl)
-            .gap(look.space.lg)
+        // GTK's heading sits 2 px down and its search 1 px closer than its 12 px margin implies.
+        rail.pt(18.0)
+            .gap(13.0)
             .child(
                 text(tr("SETTINGS"))
-                    .font(look.ty.heading)
+                    .font(TextStyle {
+                        tracking: 2.0,
+                        ..fonts::heading(look)
+                    })
                     .color(look.kit.c.text_muted)
-                    .px(look.space.lg + 10.0)
-                    .pt(2.0),
+                    .mt(2.0)
+                    .px(22.0),
             )
             .child(
                 col()
                     .w_full()
-                    .px(look.space.lg)
-                    .pb(2.0)
+                    .px(12.0)
+                    .pb(3.0)
                     .child(search.field(app, look)),
             )
             .child(nav_list)
     }
 }
 
-fn rail_nav_list(app: &App, nav_items: Vec<El>, compact: bool) -> El {
+fn rail_nav_list(app: &App, nav_items: Vec<El>, nav_keys: Vec<String>, compact: bool) -> El {
     let look = &app.look;
     let rail_bar = &app.settings_dialog.rail_bar;
     let mut inner = col()
         .w_full()
         .min_w(0.0)
-        .px(if compact { 8.0 } else { look.space.lg })
-        .pb(look.space.xl)
-        .gap(look.space.xs)
+        .px(if compact { 8.0 } else { 12.0 })
+        .pb(if compact { 12.0 } else { 16.0 })
+        .gap(2.0)
         .children(nav_items);
     if compact {
         inner = inner.items_center();
     }
+    let inner = buttons::vertical_arrows::<App>(inner, nav_keys, RAIL_SCROLL);
     let viewport = col()
         .key(RAIL_SCROLL)
         .w_full()
@@ -694,53 +966,51 @@ fn compact_search_button(app: &App) -> El {
     let kit = &look.kit;
     let c = &kit.c;
     let open = app.settings_dialog.search_popover_open;
-    let active = open || app.settings_dialog.search.searching();
-    let (fill, hover, icon_color) = if active {
-        (
-            kit.alpha(c.bg_accent, 0.18),
-            kit.alpha(c.bg_accent, 0.24),
-            c.icon_accent,
-        )
-    } else {
-        (
-            Color::TRANSPARENT,
-            c.hover,
-            kit.alpha(strata_kit::slots::chrome::action_icon(look), 0.65),
-        )
-    };
     let label = tr("Search settings");
-    let mut btn = el()
+    let btn = el()
         .role("button")
         .label(label.clone())
         .help(label)
         .help_side(Side::Right)
         .expanded(open)
-        .size(40.0, 40.0)
+        .size(42.0, 42.0)
         .center()
         .radius(look.round(8.0))
-        .fill(fill)
-        .hover(hover)
-        .press(c.pressed)
+        .fill(look.fill.muted)
+        .border(1.0, controls::control_border(look))
+        .hover_fill(kit.alpha(c.bg_accent, 0.14))
+        .hover_border(c.border_active)
+        .press_fill(look.fill.highlight)
+        .press_scale(controls::PRESS_SCALE)
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
         .child(
-            icon(look.icon(IconName::Search), 18.0)
-                .color(icon_color)
+            icon(look.icon(IconName::Search), fonts::icon_size(look, 18.0))
+                .color(kit.alpha(strata_kit::slots::chrome::action_icon(look), 0.65))
                 .a11y_hidden(),
         )
         .on_press_tx(|app: &mut App, tx: &mut Tx| {
-            let next = !app.settings_dialog.search_popover_open;
-            app.settings_dialog.search_popover_open = next;
-            app.settings_dialog.open_choice = None;
-            if next {
-                tx.focus_when_shown(controls::search_handle().field_key(), true);
+            if app.settings_dialog.search_popover_open {
+                app.settings_dialog.search_popover_open = false;
+            } else {
+                open_compact_search_popover(app, tx);
             }
         });
-    if active {
-        btn = btn.border(1.0, c.border_active);
-    }
+    let btn = buttons::open_on_down(
+        btn,
+        |app: &App| app.settings_dialog.search_popover_open,
+        open_compact_search_popover,
+    );
     buttons::on_return(COMPACT_SEARCH_KEY, btn)
+}
+
+fn open_compact_search_popover(app: &mut App, tx: &mut Tx) {
+    app.settings_dialog.search_popover_open = true;
+    app.settings_dialog.open_choice = None;
+    app.settings_dialog.font_picker.close();
+    app.settings_dialog.updates.close_release_picker();
+    tx.focus_when_shown(controls::search_handle().field_key(), true);
 }
 
 fn build_compact_search_popover(
@@ -751,11 +1021,15 @@ fn build_compact_search_popover(
     let kit = &look.kit;
     let body = col()
         .key(COMPACT_SEARCH_POPOVER_KEY)
+        .role("dialog")
+        .label(tr("Search settings"))
         .w(COMPACT_SEARCH_POPOVER_WIDTH)
         .padding(look.space.sm)
         .focus_return(COMPACT_SEARCH_KEY)
+        .on_key_preview(commands::key_preview)
         .on_key(|app: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.key == Key::Escape {
+            let at = Situation::of(app, tx);
+            if commands::read(app, ev, &at, tx).untyped().is(ESCAPE_ANY) {
                 app.settings_dialog.search_popover_open = false;
                 tx.focus(COMPACT_SEARCH_KEY, true);
                 return true;
@@ -785,7 +1059,6 @@ struct NavColors {
     hover: Color,
     icon: Color,
     title: Color,
-    subtitle: Color,
 }
 
 fn nav_colors(look: &strata_kit::look::Look, active: bool) -> NavColors {
@@ -793,19 +1066,17 @@ fn nav_colors(look: &strata_kit::look::Look, active: bool) -> NavColors {
     let c = &kit.c;
     if active {
         NavColors {
-            fill: kit.alpha(c.bg_accent, 0.14),
+            fill: kit.alpha(c.bg_accent, 0.10),
             hover: kit.alpha(c.bg_accent, 0.18),
             icon: c.icon_accent,
             title: c.text_base,
-            subtitle: kit.alpha(c.text_base, 0.78),
         }
     } else {
         NavColors {
             fill: Color::TRANSPARENT,
-            hover: c.hover,
+            hover: kit.alpha(c.bg_accent, 0.15),
             icon: kit.alpha(strata_kit::slots::chrome::action_icon(look), 0.65),
             title: c.text_muted,
-            subtitle: c.text_muted,
         }
     }
 }
@@ -815,16 +1086,18 @@ fn nav_button(app: &App, entry: &NavEntry, compact: bool) -> El {
     let kit = &look.kit;
     let colors = nav_colors(look, app.settings_dialog.page == entry.id);
     let page = entry.id;
-    let mut btn = nav_button_body(look, entry, &colors, compact)
+    let show_badge = entry.id == PageId::Updates && updates::available_update(app).is_some();
+    let mut btn = nav_button_body(look, entry, &colors, (compact, show_badge))
         .radius(look.round(8.0))
         .fill(colors.fill)
-        .hover(colors.hover)
-        .press(kit.c.pressed)
+        .hover_group()
+        .hover_fill(colors.hover)
+        .press_scale(controls::PRESS_SCALE)
         .focusable(true)
         .focus_ring(2.0, -2.0, kit.c.border_focus)
         .cursor(Cursor::Pointer)
         .on_press_tx(move |app: &mut App, tx: &mut Tx| on_nav_press(app, page, tx));
-    if entry.id == app.settings_dialog.opened_page {
+    if entry.id == app.settings_dialog.page {
         btn = btn.autofocus();
     }
     buttons::on_return(entry.id.nav_key(), btn)
@@ -834,29 +1107,33 @@ fn nav_button_body(
     look: &strata_kit::look::Look,
     entry: &NavEntry,
     colors: &NavColors,
-    compact: bool,
+    (compact, show_badge): (bool, bool),
 ) -> El {
     let kit = &look.kit;
-    let glyph = icon(look.icon(entry.icon), 18.0)
+    let glyph = icon(look.icon(entry.icon), fonts::icon_size(look, 18.0))
         .color(colors.icon)
         .a11y_hidden();
     if compact {
-        return el()
+        let mut body = el()
             .role("button")
             .label(tr(entry.accessible))
             .help(tr(entry.label))
             .help_side(Side::Right)
-            .size(40.0, 40.0)
+            .size(44.0, 44.0)
             .center()
             .child(glyph);
+        if show_badge {
+            body = body.child(nav_badge_dot(kit, entry.key).pin(None, Some(6.0), Some(6.0), None));
+        }
+        return body;
     }
-    row()
+    let mut body = row()
         .role("button")
         .label(tr(entry.accessible))
         .w_full()
         .min_h(46.0)
         .px(11.0)
-        .py(7.0)
+        .py(4.0)
         .gap(10.0)
         .items_center()
         .child(glyph)
@@ -864,34 +1141,52 @@ fn nav_button_body(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
                 .child(
                     text(tr(entry.label))
-                        .font(kit.ty.ui_medium)
+                        .font(fonts::title(look))
                         .color(colors.title)
+                        .group_color(kit.c.text_base)
                         .truncate()
                         .a11y_hidden(),
                 )
                 .child(
                     text(tr(entry.subtitle))
-                        .font(kit.ty.small)
-                        .color(colors.subtitle)
+                        .font(fonts::nav_subtitle(look))
+                        .color(colors.title)
+                        .group_color(kit.c.text_base)
                         .truncate()
                         .a11y_hidden(),
                 ),
-        )
+        );
+    if show_badge {
+        body = body.child(nav_badge_dot(kit, entry.key));
+    }
+    body
+}
+
+fn nav_badge_dot(kit: &rune_kit::Kit, page_key: &str) -> El {
+    el().key(format!("settings-nav-{page_key}-badge"))
+        .size(6.0, 6.0)
+        .radius(3.0)
+        .fill(kit.c.icon_accent)
+        .a11y_hidden()
 }
 
 fn on_nav_press(app: &mut App, page: PageId, tx: &mut Tx) {
     app.settings_dialog.search_popover_open = false;
+    app.settings_dialog.integrations.clear_pending_focus();
     let tenxer_mode = shell::preferences(app).tenxer_mode;
     if app.settings_dialog.select_page(page, tenxer_mode) {
         tx.scroll_to_instant(controls::PAGE_SCROLL, 0.0, 0.0);
     }
     match page {
+        PageId::General => desktop_integration::on_page_selected(app, page),
         PageId::Actions => actions::ensure_observing(app),
+        PageId::Keyboard => {
+            keyboard::on_shown(app, false);
+        }
         PageId::Integrations => integrations::ensure_scanned(app),
-        PageId::Updates => updates::ensure_method_detected(app),
+        PageId::Updates => updates::on_updates_page_shown(app),
         _ => {}
     }
 }
@@ -903,17 +1198,20 @@ fn close_button(look: &strata_kit::look::Look) -> El {
         "settings-close",
         el().role("button")
             .label(tr("Close settings"))
-            .size(28.0, 28.0)
+            .padding(4.0)
+            .min_w(32.0)
+            .min_h(32.0)
             .center()
             .radius(kit.radius.sm)
             .fill(Color::TRANSPARENT)
-            .hover(c.hover)
-            .press(c.pressed)
+            .hover_fill(kit.alpha(c.bg_accent, 0.15))
+            .press_fill(kit.alpha(c.bg_accent, 0.22))
+            .press_scale(controls::PRESS_SCALE)
             .focusable(true)
             .focus_ring(2.0, -2.0, c.border_focus)
             .cursor(Cursor::Pointer)
             .child(
-                icon(look.icon(IconName::Close), 18.0)
+                icon(look.icon(IconName::Close), fonts::icon_size(look, 18.0))
                     .color(kit.alpha(strata_kit::slots::chrome::action_icon(look), 0.65))
                     .a11y_hidden(),
             )
@@ -937,6 +1235,7 @@ fn build_main_column(
     };
     let topbar = row()
         .w_full()
+        .h(58.0)
         .pl(24.0)
         .pr(12.0)
         .py(12.0)
@@ -945,7 +1244,7 @@ fn build_main_column(
         .border_sides([0.0, 0.0, 1.0, 0.0], controls::panel_border(look))
         .child(
             text(heading)
-                .font(look.ty.title)
+                .font(fonts::page_title(look))
                 .color(c.text_base)
                 .grow(1.0),
         )
@@ -1034,32 +1333,10 @@ fn build_page_content(ctx: PageCtx<'_>, page: PageId, menu_layer: &mut Vec<El>) 
 }
 
 pub(super) fn restart_process(app: &mut App, tx: &mut Tx) {
-    #[cfg(not(test))]
-    spawn_relaunch_after_exit();
-    shell::close_window(app, tx);
-}
-
-#[cfg(not(test))]
-fn spawn_relaunch_after_exit() {
-    use std::{
-        os::unix::process::CommandExt,
-        process::{Command, Stdio},
-    };
-    let Ok(exe) = std::env::current_exe() else {
+    #[cfg(test)]
+    if let Some(hook) = app.settings_dialog.restart_hook.clone() {
+        shell::restart_application(app, tx, move || hook());
         return;
-    };
-    let pid = std::process::id().to_string();
-    let _ = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\"",
-            "strata-restart",
-        ])
-        .arg(pid)
-        .arg(exe)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
+    }
+    updates::restart::restart(app, tx);
 }

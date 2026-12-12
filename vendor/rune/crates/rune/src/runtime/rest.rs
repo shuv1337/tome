@@ -34,23 +34,38 @@ fn run_thread_rest_hooks() {
     }
 }
 
-fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
+pub(in crate::runtime) fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
     if v.capacity() > cap {
         v.shrink_to(cap);
     }
 }
 
-fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
+pub(in crate::runtime) fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
+    v.clear();
+    if v.capacity() > floor {
+        v.shrink_to(floor);
+    }
+}
+
+pub(in crate::runtime) fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
     let cap = (m.len().saturating_mul(2)).max(floor);
     if m.capacity() > cap {
         m.shrink_to(cap);
     }
 }
 
+pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(s: &mut std::collections::HashSet<K, S>, floor: usize) {
+    let cap = (s.len().saturating_mul(2)).max(floor);
+    if s.capacity() > cap {
+        s.shrink_to(cap);
+    }
+}
+
 impl types::TreeState {
     pub(super) fn rest(&mut self) {
         let live = self.nodes.len();
+        let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
         // Keep spare_nodes large enough to ping-pong the current tree without reallocating on
         // the next commit, while releasing excess capacity from an earlier large view.
@@ -63,7 +78,15 @@ impl types::TreeState {
         shrink_vec(&mut self.built_ids, 64);
         shrink_map(&mut self.path_ids, 64);
         shrink_vec(&mut self.aspect_snap, 16);
+        self.exit_mask.rest(live);
+        shrink_vec(&mut self.versioned_shape_nodes, 16);
+        self.input_indices.rest();
+        if input_fresh {
+            let nodes_gen = self.nodes_gen();
+            self.input_indices.mark_fresh(nodes_gen, &self.nodes);
+        }
         self.key_index.rest();
+        self.lists.rest();
     }
 }
 
@@ -75,6 +98,8 @@ impl hit::HitState {
         shrink_vec(&mut self.overlay_hits, 32);
         shrink_vec(&mut self.help_hits, 32);
         shrink_vec(&mut self.drop_hits, 32);
+        self.clear_disabled_cursor_cache();
+        self.clear_grids();
     }
 }
 
@@ -83,36 +108,160 @@ impl requests::ScrollTables {
         shrink_vec(&mut self.stuck, 32);
         shrink_vec(&mut self.sticky_frame, 32);
         shrink_vec(&mut self.sticky_bands, 32);
+        shrink_map(&mut self.fold_sections, 16);
         shrink_map(&mut self.scrolls, 16);
+        self.requests.rest();
     }
 }
 
+fn node_has_pixels(n: &Node) -> bool {
+    n.vis.cold.get().is_some_and(|v| v.pixels.is_some() || v.image_menu.is_some())
+        || n.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
+        || n.input.as_ref().is_some_and(|i| i.has_pixel_closures())
+}
+
 impl RuntimeCore {
-    /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
-    /// thread-local caches not needed to redraw the current view. Called once when a window or
-    /// overlay rests (`window::rest`).
-    pub(crate) fn rest(&mut self) {
-        self.text.rest();
-        self.images.rest();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(rewind) = self.motion.rewind() {
-            rewind.rest();
+    /// Drops uploaded image atlas pages and every `Pixels` / `Image` reference kept in the last
+    /// committed tree, spare node buffer, memo cache and virtual list tables, marking the view
+    /// dirty so the next visible frame rebuilds and re-uploads any image the view still shows.
+    ///
+    /// Called when a window or overlay hides, goes unseen/rested, or changes state while hidden,
+    /// so `Pixels` handles the app drops while hidden are freed immediately without showing the
+    /// window. Does nothing (and leaves memos and `dirty` untouched) when the runtime holds no
+    /// image pages or `Pixels` references.
+    pub(crate) fn drop_images(&mut self) {
+        let mut dropped = self.images.clear();
+        if !self.tree.spare_nodes.is_empty() {
+            let had_spare = self.tree.spare_nodes.iter().any(node_has_pixels);
+            self.tree.spare_nodes.clear();
+            dropped |= had_spare;
         }
-        self.prune_path_ids();
-        self.tree.rest();
-        self.commit.rest();
+        let has_tree_pixels = self.tree.nodes.iter().any(node_has_pixels);
+        let has_memo_pixels = self.commit.memo_has_pixels();
+        let has_virtual_pixels = self.commit.virtual_inputs.values().any(|i| i.has_pixel_closures())
+            || self.commit.virtuals.values().any(|v| {
+                v.selection.stored.values().any(crate::memo::el_has_pixels)
+                    || v.selection.pins.has_pill_images()
+            });
+        if dropped || has_tree_pixels || has_memo_pixels || has_virtual_pixels {
+            // Clear memos first so `Cold` / `SharedBox` refcounts drop to 1 before mutating in place.
+            self.commit.clear_memo();
+        }
+        if has_tree_pixels {
+            for node in &mut self.tree.nodes {
+                if node.vis.cold.get().is_some_and(|v| v.pixels.is_some() || v.image_menu.is_some())
+                    && let Some(vis) = node.vis.cold.get_mut_if_some()
+                {
+                    vis.pixels = None;
+                    vis.image_menu = None;
+                }
+                if node.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
+                    && let Some(text) = node.text.as_mut()
+                    && let Some(cold) = text.cold.get_mut_if_some()
+                {
+                    for pill in &mut cold.pills {
+                        pill.image = None;
+                        if let Some(bare) = pill.bare.as_mut() {
+                            bare.image = None;
+                        }
+                    }
+                }
+                if let Some(input) = node.input_mut() {
+                    input.clear_pixel_closures();
+                }
+            }
+            dropped = true;
+        }
+        if has_virtual_pixels {
+            for input in self.commit.virtual_inputs.values_mut() {
+                input.clear_pixel_closures();
+            }
+            for v in self.commit.virtuals.values_mut() {
+                if v.selection.stored.values().any(crate::memo::el_has_pixels) {
+                    v.selection.stored.clear();
+                }
+                v.selection.pins.clear_pill_images();
+            }
+            dropped = true;
+        }
+        if dropped || has_memo_pixels {
+            self.paint.fast.invalidate_idle();
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Drops in-flight text flights, cached glyph and icon masks, outline records, cached glyph
+    /// runs and cached text quads when a hidden non-prewarmed overlay gives its GPU surface back.
+    /// The next visible frame places what it draws again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_hidden_masks(&mut self) {
+        self.paint.fast.invalidate_idle();
+        self.motion.clear_flights();
+        self.text.release_masks();
+        self.paint.text_quads.clear();
+        self.paint.gradient_glyphs.clear();
+    }
+
+    fn shrink_frame_tables(&mut self) {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
         shrink_vec(&mut self.instances, live_inst.max(128));
         shrink_vec(&mut self.marks, live_inst.max(128));
         shrink_vec(&mut self.surfaces, 16);
         self.hit.rest(live_nodes);
+        if let Some(scope) = self.kbd.modal_scope.as_mut() {
+            scope.rest();
+        }
         self.scroll.rest();
-        self.paint.rest(live_nodes, live_inst, &self.tree.node_index);
+        self.paint.rest(live_nodes, live_inst, &self.tree);
+        self.pointer.rest();
+        self.edit.rest();
+        self.frame.rest();
+        shrink_vec(&mut self.events, 32);
         self.scene.shrink_to_live();
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();
         }
+    }
+
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
+    /// stale text layouts (keeping the last commit and every layout or elision still held by a
+    /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
+    /// rects, live shelf row heights, and shared animated decoders), orphaned path IDs, oversized
+    /// node/commit/paint/motion/a11y scratch capacity (with 2x live headroom), and dormant scene
+    /// slots (when no spring, exit, or travel is running). Keeps in-grace cold memos and parked
+    /// virtual lists warm, skips companion thread-local rest hooks (which clear caches globally
+    /// across windows/overlays), rewind-tape compaction, and `App::on_rest`, never disturbs
+    /// active loops or springs, and never marks the view dirty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trim_unused(&mut self) {
+        // Release `spare_nodes` before trimming text/images so stale `Rc<Layout>` references from
+        // prior commits drop their strong counts on this pass.
+        self.prune_path_ids();
+        self.tree.rest();
+        self.commit.trim_unused();
+        self.text.trim_unused();
+        self.images.trim_unused();
+        self.motion.rest(&self.tree.node_index);
+        self.shrink_frame_tables();
+    }
+
+    /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
+    /// thread-local caches not needed to redraw the current view. Called once when a window or
+    /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call
+    /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
+    pub(crate) fn rest(&mut self) {
+        self.prune_path_ids();
+        self.tree.rest();
+        self.commit.rest();
+        self.text.rest();
+        self.images.rest();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rewind) = self.motion.rewind() {
+            rewind.rest();
+        }
+        self.motion.rest(&self.tree.node_index);
+        self.shrink_frame_tables();
         run_thread_rest_hooks();
     }
 }

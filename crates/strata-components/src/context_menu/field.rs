@@ -316,9 +316,14 @@ impl<S: 'static, F: Copy + PartialEq + 'static> FieldMenu<S, F> {
             sections: &sections,
             open: &[],
             top_width: width(look, &[], &sections),
+            max_height: None,
             keeps_text_selection: false,
+            full_width_separators: false,
+            start_aligned: false,
+            wheel_handoff: None,
             scroll_bars: vec![scroll_bar],
             look,
+            before_keys: None,
             on_select: Rc::new(move |s: &mut S, path: &[usize], tx: &mut Tx| {
                 let command = path.first().and_then(|&i| commands.get(i)).map(|c| c.0);
                 if let Some(c) = command {
@@ -328,6 +333,7 @@ impl<S: 'static, F: Copy + PartialEq + 'static> FieldMenu<S, F> {
             on_submenu: Rc::new(|_: &mut S, _| {}),
             close_to: Rc::new(|_: &mut S, _| {}),
             on_dismiss: Rc::new(move |s: &mut S, _: &mut Tx| dismiss.finish(s, field)),
+            hover: None,
         }
         .build(layer)
     }

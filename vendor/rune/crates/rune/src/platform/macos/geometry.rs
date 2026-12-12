@@ -83,6 +83,16 @@ pub(crate) fn outer_size(window: &winit::window::Window, (w, h): (f32, f32)) -> 
     Some((frame.size.width as f32, frame.size.height as f32))
 }
 
+/// The window's current outer frame size in AppKit logical points (`NSWindow.frame.size`),
+/// following any adopting `NSPanel`. Returns `None` off the main thread or when no native
+/// window is attached.
+pub(crate) fn current_outer_size(window: &winit::window::Window) -> Option<(f32, f32)> {
+    let _mtm = MainThreadMarker::new()?;
+    let ns = ns_window(window)?;
+    let size = ns.frame().size;
+    (size.width.is_finite() && size.height.is_finite()).then_some((size.width as f32, size.height as f32))
+}
+
 /// Moves a window's outer frame to `rect` (top-down global points) without drawing: the
 /// caller draws its content at the new size in the same frame.
 pub(crate) fn set_window_frame(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) {
@@ -92,11 +102,56 @@ pub(crate) fn set_window_frame(window: &winit::window::Window, [x, y, w, h]: [f3
     if ns.frame() != rect { ns.setFrame_display(rect, false); }
 }
 
+/// Moves and resizes `window`'s outer frame (or its adopting `NSPanel`) atomically in top-down
+/// global desktop points via `NSWindow::setFrame:display:`, returning the resulting logical
+/// content size.
+pub(crate) fn set_outer_frame(
+    window: &winit::window::Window,
+    position: (f64, f64),
+    size: (f32, f32),
+) -> Option<(f32, f32)> {
+    let mtm = MainThreadMarker::new()?;
+    let ns = ns_window(window)?;
+    let primary = NSScreen::screens(mtm).iter().next()?.frame().size.height;
+    let [x, y, w, h] = crate::window::handle::top_down_to_appkit_rect(primary, position, size);
+    let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    if ns.frame() != rect {
+        ns.setFrame_display(rect, true);
+    }
+    let content = ns.contentRectForFrameRect(ns.frame()).size;
+    Some((content.width.max(1.0) as f32, content.height.max(1.0) as f32))
+}
+
 #[allow(unsafe_code)]
 pub(crate) fn display_bounds(id: u32) -> [f64; 4] {
     // SAFETY: `CGDisplayBounds` is a pure CoreGraphics query accepting any `CGDirectDisplayID` (zero rect if invalid).
     let r = unsafe { CGDisplayBounds(id) };
     [r.origin.x, r.origin.y, r.size.width, r.size.height]
+}
+
+/// Whether the connected macOS screen matching `id` can represent Display P3.
+pub(crate) fn display_wide_color(id: u32) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    NSScreen::screens(mtm)
+        .iter()
+        .find(|s| screen_id(s) == id)
+        .is_some_and(|s| s.canRepresentDisplayGamut(objc2_app_kit::NSDisplayGamut::P3))
+}
+
+/// The usable work area (`NSScreen.visibleFrame`, excluding the menu bar and Dock) of the
+/// connected macOS screen matching `id`, in top-down physical desktop pixels matching
+/// `Display::position` and `Display::size`.
+pub(crate) fn display_work_area(id: u32) -> Option<((i32, i32), (u32, u32))> {
+    let mtm = MainThreadMarker::new()?;
+    let screens = NSScreen::screens(mtm);
+    let primary_height = screens.iter().next()?.frame().size.height;
+    let screen = screens.iter().find(|s| screen_id(s) == id)?;
+    let vf = screen.visibleFrame();
+    Some(crate::window::spec::macos_visible_frame_to_work_area(
+        primary_height,
+        [vf.origin.x, vf.origin.y, vf.size.width, vf.size.height],
+        screen.backingScaleFactor(),
+    ))
 }
 
 /// Connected macOS displays' global top-left point bounds (`CGDisplayBounds`) and backing scale
@@ -152,9 +207,9 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc
     let screens = NSScreen::screens(mtm);
     let pointer = NSEvent::mouseLocation();
     screens.iter().find(|screen| match &options.display {
-        DisplayTarget::UnderPointer => contains_pointer(&screen, pointer),
+        DisplayTarget::UnderPointer => contains_pointer(screen, pointer),
         DisplayTarget::Id(_) | DisplayTarget::Native(_) => {
-            let native = screen_id(&screen);
+            let native = screen_id(screen);
             match options.display {
                 DisplayTarget::Id(ref id) => native == id.0.native_id(),
                 DisplayTarget::Native(crate::NativeDisplayId::MacOS(id)) => native == id,
@@ -162,7 +217,7 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc
             }
         }
         DisplayTarget::Primary => false,
-    }).or_else(|| screens.iter().find(|s| options.display == DisplayTarget::UnderPointer && previous == Some(screen_id(&s))))
+    }).or_else(|| screens.iter().find(|s| options.display == DisplayTarget::UnderPointer && previous == Some(screen_id(s))))
         .or_else(|| screens.iter().next())
 }
 
@@ -181,7 +236,20 @@ pub(super) fn overlay_rect_on(at: crate::overlay::Placement, options: &OverlayOp
 
 pub(super) fn overlay_rect_on_sized(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>, sizing: crate::ContentSizing) -> Option<NSRect> {
     let frame = target_screen(options, previous)?.frame();
-    let [x, y, w, h] = crate::overlay::sizing::local_rect_for(at, options.placement, (frame.size.width as f32, frame.size.height as f32), sizing);
+    let pointer = matches!(options.placement, Some(crate::OverlayPlacement::AtPointer { .. })).then(|| {
+        let p = NSEvent::mouseLocation();
+        contains_appkit_rect(frame, p).then_some((
+            (p.x - frame.origin.x) as f32,
+            (frame.origin.y + frame.size.height - p.y) as f32,
+        ))
+    }).flatten();
+    let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer(
+        at,
+        options.placement,
+        (frame.size.width as f32, frame.size.height as f32),
+        sizing,
+        pointer,
+    );
     Some(NSRect::new(NSPoint::new(frame.origin.x + x as f64, frame.origin.y + frame.size.height - (y + h) as f64), NSSize::new(w as f64, h as f64)))
 }
 

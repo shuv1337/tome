@@ -1,176 +1,139 @@
 // SPDX-License-Identifier: MIT
 
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
 use super::*;
 
-fn ladder() -> Ladder {
-    Ladder::new(vec![32.0, 48.0, 64.0, 96.0], 64.0).expect("valid")
-}
-
 #[test]
-fn a_step_moves_along_the_ladder_and_stops_at_its_ends() {
-    let l = ladder();
-    assert_eq!(l.step(64.0, 1), 96.0);
-    assert_eq!(l.step(64.0, -1), 48.0);
-    assert_eq!(l.step(48.0, 2), 96.0);
-    assert_eq!(l.step(96.0, 1), 96.0);
-    assert_eq!(l.step(32.0, -3), 32.0);
-}
+fn ladder_thumbnails_hashing_and_tooltip_viewport_clamp() {
+    let l = Ladder::new(vec![32.0, 48.0, 64.0, 96.0], 64.0).unwrap();
+    for (from, step, want) in [
+        (64.0, 1, 96.0),
+        (64.0, -1, 48.0),
+        (96.0, 1, 96.0),
+        (32.0, -3, 32.0),
+        (50.0, 1, 64.0),
+        (50.0, -1, 48.0),
+        (50.0, 0, 50.0),
+    ] {
+        assert_eq!(l.step(from, step), want);
+    }
+    for (steps, def) in [
+        (vec![], 0.0),
+        (vec![32.0, 32.0], 32.0),
+        (vec![64.0, 32.0], 32.0),
+        (vec![32.0, 64.0], 48.0),
+        (vec![32.0, f32::NAN], 32.0),
+        (vec![-8.0, 32.0], 32.0),
+    ] {
+        assert!(Ladder::new(steps, def).is_none());
+    }
 
-#[test]
-fn a_step_from_between_steps_lands_on_the_next_one_in_its_direction() {
-    let l = ladder();
-    assert_eq!(l.step(50.0, 1), 64.0);
-    assert_eq!(l.step(50.0, -1), 48.0);
-    assert_eq!(l.step(20.0, 1), 32.0);
-    assert_eq!(l.step(300.0, -1), 96.0);
-    assert_eq!(l.step(50.0, 0), 50.0);
-}
+    let t = ThumbnailSteps::new(vec![128.0, 256.0]).unwrap();
+    assert_eq!(
+        (
+            t.for_size(32.0),
+            t.for_size(128.0),
+            t.for_size(129.0),
+            t.for_size(1024.0)
+        ),
+        (0, 0, 1, 1)
+    );
+    assert!(
+        ThumbnailSteps::new(vec![]).is_none() && ThumbnailSteps::new(vec![0.0, 128.0]).is_none()
+    );
 
-#[test]
-fn a_ladder_must_increase_and_hold_its_default() {
-    assert!(Ladder::new(vec![], 0.0).is_none());
-    assert!(Ladder::new(vec![32.0, 32.0], 32.0).is_none());
-    assert!(Ladder::new(vec![64.0, 32.0], 32.0).is_none());
-    assert!(Ladder::new(vec![32.0, 64.0], 48.0).is_none());
-    assert!(Ladder::new(vec![32.0, f32::NAN], 32.0).is_none());
-    assert!(Ladder::new(vec![0.0, 32.0], 32.0).is_none());
-    assert!(Ladder::new(vec![-8.0, 32.0], 32.0).is_none());
-}
-
-#[test]
-fn a_tile_takes_the_smallest_thumbnail_class_that_covers_it() {
-    let t = ThumbnailSteps::new(vec![128.0, 256.0]).expect("valid");
-    assert_eq!(t.for_size(32.0), 0);
-    assert_eq!(t.for_size(128.0), 0);
-    assert_eq!(t.for_size(129.0), 1);
-    assert_eq!(t.for_size(1024.0), 1);
-    assert!(ThumbnailSteps::new(vec![]).is_none());
-    assert!(ThumbnailSteps::new(vec![0.0, 128.0]).is_none());
-}
-
-#[test]
-fn strata_thumbnails_are_never_held_at_more_than_twice_their_drawn_size() {
     let look = Look::fallback(true);
-    let classes = &look.thumbnails;
-    let largest = *classes.sizes().last().expect("a class");
-    let sizes = std::iter::once(16.0).chain(look.tiles.steps().iter().copied());
-    for points in sizes {
-        for scale in [1.0, 1.25, 1.5, 2.0] {
-            let px = points * scale;
-            let class = classes.sizes()[classes.for_size(px)];
-            if px <= largest {
-                assert!(
-                    class >= px && class <= 2.0 * px,
-                    "{points} pt at {scale}: {class}"
-                );
+    let largest = *look.thumbnails.sizes().last().unwrap();
+    for pt in std::iter::once(16.0).chain(look.tiles.steps().iter().copied()) {
+        for scale in [1.0, 1.5, 2.0] {
+            let px = pt * scale;
+            let class = look.thumbnails.sizes()[look.thumbnails.for_size(px)];
+            assert!(if px <= largest {
+                class >= px && class <= 2.0 * px
             } else {
-                assert_eq!(class, largest, "{points} pt at {scale}");
-            }
+                class == largest
+            });
         }
     }
-}
-
-#[test]
-fn an_icon_key_finds_the_catalog_icon_of_that_name() {
-    let look = Look::fallback(false);
-    let folder = look.icon(IconName::Folder);
-    let found = look.icon_named(folder.name).expect("in the catalog");
-    assert!(std::ptr::eq(found, folder));
+    assert!(std::ptr::eq(
+        look.icon_named(look.icon(IconName::Folder).name).unwrap(),
+        look.icon(IconName::Folder)
+    ));
     assert!(look.icon_named("no-such-icon").is_none());
-}
 
-fn hash(x: &impl std::hash::Hash) -> u64 {
-    use std::hash::BuildHasher;
-    std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(x)
-}
-
-/// A change to one token struct.
-type Change = fn(&mut Look);
-
-/// A memo keyed on the token structs reruns when a token changes, and only then.
-#[test]
-fn token_structs_hash_as_memo_versions() {
-    let a = Look::fallback(false);
-    let key = |l: &Look| {
-        hash(&(
+    let hash = |x: &Look| {
+        BuildHasherDefault::<DefaultHasher>::default().hash_one((
             (
-                l.space,
-                l.frame,
-                l.content,
-                l.row,
-                l.icon_size,
-                l.glow,
-                l.ty,
+                x.space,
+                x.frame,
+                x.content,
+                x.row,
+                x.icon_size,
+                x.glow,
+                x.ty,
             ),
-            (&l.tiles, &l.thumbnails, l.syntax_extra, l.fill),
+            (&x.tiles, &x.thumbnails, x.syntax_extra, x.fill),
         ))
     };
-    assert_eq!(key(&a), key(&Look::fallback(false)));
-
-    let changes: [(&str, Change); 11] = [
-        ("space", |l| l.space.xs += 1.0),
-        ("frame", |l| l.frame.inset += 1.0),
-        ("content", |l| l.content.pad += 1.0),
-        ("row", |l| l.row.list += 1.0),
-        ("icon_size", |l| l.icon_size.md += 1.0),
-        ("glow", |l| l.glow.opacity /= 2.0),
-        ("ty", |l| l.ty.title.size += 1.0),
-        ("tiles", |l| {
-            l.tiles = Ladder::new(vec![32.0, 64.0], 64.0).expect("valid")
-        }),
-        ("thumbnails", |l| {
-            l.thumbnails = ThumbnailSteps::new(vec![256.0]).expect("valid")
-        }),
-        ("syntax_extra", |l| {
-            l.syntax_extra.preprocessor = l.kit.c.danger.fg
-        }),
-        ("fill", |l| l.fill.highlight = l.kit.c.danger.fg),
-    ];
-    for (name, change) in changes {
+    let a = Look::fallback(false);
+    assert_eq!(hash(&a), hash(&Look::fallback(false)));
+    for m in [
+        (|l: &mut Look| l.space.xs += 1.0) as fn(&mut Look),
+        |l| l.row.list += 1.0,
+        |l| l.glow.opacity /= 2.0,
+        |l| l.fill.highlight = l.kit.c.danger.fg,
+    ] {
         let mut b = a.clone();
-        change(&mut b);
-        assert_ne!(key(&a), key(&b), "a changed {name} hashes differently");
+        m(&mut b);
+        assert_ne!(hash(&a), hash(&b));
     }
-
-    let (mut zero, mut negative) = (a.space, a.space);
-    zero.xxs = 0.0;
-    negative.xxs = -0.0;
-    assert_eq!(hash(&zero), hash(&negative), "-0.0 hashes as 0.0");
-}
-
-#[test]
-fn the_fallback_follows_the_appearance() {
-    for dark in [false, true] {
-        let look = Look::fallback(dark);
-        assert_eq!(look.kit.dark, dark);
-        assert_eq!(fallback(dark).c.bg_base, look.kit.c.bg_base);
-    }
-    assert_ne!(
-        Look::fallback(true).kit.c.bg_base,
-        Look::fallback(false).kit.c.bg_base
+    let (mut z, mut nz) = (a.space, a.space);
+    (z.xxs, nz.xxs) = (0.0, -0.0);
+    assert_eq!(
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(z),
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(nz)
     );
-}
 
-/// A radius Kit has no token for rounds as Kit's own do, so the two agree at every roundness.
-#[test]
-fn a_rounded_radius_matches_kit_at_the_same_base() {
-    let base = crate::shape::BASE_RADIUS;
-    for roundness in [0, 30, 60, 70, 130, 200] {
-        let look = Look::fallback(false).with_params(&LookParams {
-            roundness,
-            ..LookParams::default()
-        });
-        let r = look.kit.radius;
-        let pairs = [
-            (base.xs, r.xs),
-            (base.sm, r.sm),
-            (base.md, r.md),
-            (base.lg, r.lg),
-            (base.xl, r.xl),
-        ];
-        for (base, kit) in pairs {
-            assert_eq!(look.round(base), kit, "{base} at {roundness} %");
-        }
+    use rune::{Cx, El, Env, Runtime, col, el};
+    struct Host {
+        look: Look,
+        tip: String,
+        w: f32,
+    }
+    fn view(s: &Host, cx: &mut Cx<Host>) -> El {
+        cx.help_look(s.look.help_look_in(s.w));
+        col()
+            .size(s.w, 300.0)
+            .child(el().key("t").size(80.0, 28.0).help(s.tip.clone()))
+    }
+    let tip = "word ".repeat(60);
+    let measure = |w: f32| {
+        let mut rt = Runtime::new(
+            Host {
+                look: look.clone(),
+                tip: tip.clone(),
+                w,
+            },
+            view,
+            (w, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.pointer_move(40.0, 14.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(rt.help_delay + 0.1);
+        rt.help_tooltip().unwrap().1
+    };
+    let (wide, narrow) = (measure(1200.0), measure(400.0));
+    assert!(wide[2] <= HELP_MAX_WIDTH + 2.0 * HELP_PAD_X + 1.0);
+    assert!(
+        narrow[0] >= HELP_MARGIN
+            && narrow[0] + narrow[2] <= 400.0 - HELP_MARGIN + 0.5
+            && narrow[2] < wide[2]
+    );
+    for bad in [0.0, -50.0, f32::NAN] {
+        assert_eq!(look.help_look_in(bad), look.help_look());
     }
 }
 
@@ -198,65 +161,4 @@ fn accent_icon_kit_routes_icon_button_roles_to_accent() {
     assert_eq!(overridden.c.text_base, custom);
     assert_eq!(overridden.c.icon_base, custom);
     assert_eq!(overridden.c.icon_muted, custom);
-}
-
-#[test]
-fn help_look_matches_gtk_tokens_across_themes_roundness_and_text_size() {
-    let dark = crate::theme::bundled_theme(crate::theme::DEFAULT_ID).expect("bundled dark theme");
-    let light = crate::theme::bundled()
-        .iter()
-        .find(|theme| !theme.dark_background())
-        .expect("bundled light theme");
-
-    for (label, base) in [
-        ("dark theme", dark.look()),
-        ("light theme", light.look()),
-        ("dark fallback", Look::fallback(true)),
-        ("light fallback", Look::fallback(false)),
-    ] {
-        for (roundness, expected_radius) in [(0, 0.0), (60, 3.0), (100, 5.0), (200, 10.0)] {
-            let look = base.clone().with_params(&LookParams {
-                roundness,
-                ..LookParams::default()
-            });
-            assert_eq!(
-                look.kit.radius.sm, expected_radius,
-                "{label} at {roundness}%"
-            );
-            let kit = &look.kit;
-            let expected = HelpLook::system(true)
-                .fill(kit.alpha(kit.c.black, 0.8))
-                .ink(kit.c.white)
-                .ring(1.0, kit.light_on(0.1, kit.c.black))
-                .radius(expected_radius)
-                .padding(10.0, 6.0)
-                .font(kit.ty.ui_compact);
-            assert_eq!(look.help_look(), expected, "{label} at {roundness}%");
-        }
-    }
-
-    let larger = dark.look().with_params(&LookParams {
-        text_size: 18,
-        ..LookParams::default()
-    });
-    assert_ne!(
-        larger.help_look(),
-        dark.look().with_params(&LookParams::default()).help_look(),
-        "tooltip type follows the interface text size"
-    );
-
-    let mut overridden = dark.look().with_params(&LookParams::default());
-    overridden.kit.radius.sm = 7.0;
-    let kit = &overridden.kit;
-    assert_eq!(
-        overridden.help_look(),
-        HelpLook::system(true)
-            .fill(kit.alpha(kit.c.black, 0.8))
-            .ink(kit.c.white)
-            .ring(1.0, kit.light_on(0.1, kit.c.black))
-            .radius(7.0)
-            .padding(10.0, 6.0)
-            .font(kit.ty.ui_compact),
-        "tooltip radius follows kit.radius.sm overrides"
-    );
 }

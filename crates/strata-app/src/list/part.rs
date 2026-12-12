@@ -7,8 +7,8 @@ use std::{
     time::Duration,
 };
 
-use rune::Tx;
-use strata_components::contract::EntrySource;
+use rune::{Align, Tx};
+use strata_components::{contract::EntrySource, list_table::MenuAt, scroll::Autoscroll};
 use strata_fs::app::VisibleDepths;
 
 use super::{List, VIEW, view};
@@ -16,6 +16,7 @@ use super::{List, VIEW, view};
 use crate::slots::Probe;
 use crate::{
     App,
+    commands::Holds,
     rename::Rename,
     shell,
     single::{self, Single, SinglePane},
@@ -62,12 +63,20 @@ fn shows(mode: &str) -> bool {
 impl SinglePane for List {
     const KEY: &'static str = VIEW;
 
+    fn rename_align(_: &App, _: f32) -> Align {
+        Align::Start
+    }
+
     fn single(app: &App) -> &Single {
         &app.list.single
     }
 
     fn single_mut(app: &mut App) -> &mut Single {
         &mut app.list.single
+    }
+
+    fn autoscroll(app: &App) -> &Autoscroll {
+        app.list.autoscroll()
     }
 
     fn fills_mut(app: &mut App) -> &mut crate::fills::Fills {
@@ -92,6 +101,20 @@ impl SinglePane for List {
             .to_bits()
             .hash(&mut hasher);
         hasher.finish()
+    }
+
+    fn loading_skeleton(app: &App, label: &str) -> rune::El {
+        let columns: Vec<_> = view::table(app)
+            .resolved_columns(app)
+            .into_iter()
+            .map(|col| {
+                let bar_width = super::columns::skeleton_bar_width(col.id.as_str());
+                strata_components::skeleton::ListSkeletonColumn::from_resolved(&col, bar_width)
+            })
+            .collect();
+        strata_components::skeleton::ListSkeleton::new("list-skeleton", &columns)
+            .label(label)
+            .build(&app.look)
     }
 }
 
@@ -161,6 +184,15 @@ impl Part for List {
         fill(app, clock, tx);
         let pruned = super::thumbs::poll(app, clock, tx);
         ticked | said | pruned | redate(app, clock, tx)
+    }
+
+    fn keyboard(app: &App) -> Option<Holds> {
+        let open = match app.list.table.columns_menu() {
+            Some(MenuAt::Button) => true,
+            Some(MenuAt::Headings(_)) => !app.filter.pane.shows(),
+            None => false,
+        };
+        open.then_some(Holds::Popover)
     }
 }
 

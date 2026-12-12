@@ -83,23 +83,20 @@ pub struct Announcement {
     pub total: usize,
 }
 
-/// The default wording: a count once more than one entry is selected (one selected entry says so itself.
-pub fn default_announcement(a: &Announcement) -> String {
-    if a.selected > 1 {
-        format!("{} items selected", a.selected)
-    } else {
-        String::new()
+pub(super) fn status(line: &str) -> Option<El> {
+    if line.is_empty() {
+        return None;
     }
-}
-
-pub(super) fn status(line: &str) -> El {
-    el().pin(Some(0.0), Some(0.0), None, None)
-        .w(1.0)
-        .h(1.0)
-        .clip_soft(0.0)
-        .child(
-            text(line.to_owned())
-                .key(STATUS)
-                .live_region(LiveRegion::Polite),
-        )
+    Some(
+        el().pin(Some(0.0), Some(0.0), None, None)
+            .w(1.0)
+            .h(1.0)
+            .clip_soft(0.0)
+            .child(
+                text(line.to_owned())
+                    .key(STATUS)
+                    .role("status")
+                    .live_region(LiveRegion::Polite),
+            ),
+    )
 }

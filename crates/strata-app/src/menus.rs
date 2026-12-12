@@ -11,7 +11,7 @@ use strata_components::{
 };
 use strata_core::{
     i18n::{count, tr},
-    model::{ArchiveFormat, EntryKind, FileEntry, Location},
+    model::{ArchiveFormat, FileEntry, Location, administrator_access_available},
 };
 use strata_desktop::keys::{
     self, Binding, Command, Key as DesktopKey, Keys, Map, Shown, bindings as key,
@@ -20,12 +20,15 @@ use strata_kit::icons::IconName;
 
 use crate::{
     App,
+    clipboard::paths,
     commands::{self, Action, Holds, On},
     rename, shell,
+    sidebar::PinState,
     slots::{Frame, Part, Place, Setup},
 };
 
 mod field;
+mod send_to;
 
 pub(crate) use field::{
     build as build_field_menu, is_open as field_menu_open, open as open_field_menu,
@@ -38,10 +41,16 @@ pub(crate) struct Menu {
     depth: usize,
     /// Index in `MenuModel::sections` where external file-provider sections are spliced.
     provider_slot: usize,
+    /// Active `Send to…` destinations and actions for the currently open item menu.
+    send_to: send_to::OpenSendTo,
+    /// Keeps the removable-destination watcher live while the window exists.
+    _removable_watch: Option<crate::removable::RemovableWatch>,
     /// What assistive technology hears the menu called: its entry or its folder.
     name: String,
     /// In-window text-field context menu opened through Rune's `App::on_field_menu`.
     field: field::FieldMenu,
+    /// Frame clock when `state` closed; focus returns to the previous widget after the view rebuilds.
+    closing_at: Option<f64>,
 }
 
 /// A menu to open: what it is for, and what it lists.
@@ -52,6 +61,7 @@ struct Opening {
     custom_slot: Option<usize>,
     provider_slot: usize,
     provider_paths: Option<Vec<std::path::PathBuf>>,
+    send_to_sources: Option<Vec<Location>>,
     background: bool,
 }
 
@@ -89,43 +99,73 @@ fn can_create_in_pane(app: &App, depth: usize, id: EntryId) -> bool {
     if crate::filter::targets::at(app, depth, id).is_some() {
         return false;
     }
-    app.browser.location_at(depth).is_some_and(|location| {
-        !crate::clipboard::paths::is_trash(&location) && !location.is_recent_location()
-    })
+    app.browser
+        .location_at(depth)
+        .is_some_and(|location| !paths::is_trash(&location) && !location.is_recent_location())
+}
+
+/// What a chooser entry's menu is built from.
+pub(crate) struct ChooserEntryTarget<'a> {
+    pub(crate) entry: &'a FileEntry,
+    pub(crate) entries: &'a [FileEntry],
+    pub(crate) in_trash: bool,
+    pub(crate) can_trash: Option<bool>,
+    pub(crate) can_delete: Option<bool>,
+    pub(crate) typing: Hints,
+}
+
+pub(crate) fn chooser_entry(target: &ChooserEntryTarget<'_>) -> MenuModel {
+    let (entry, entries, typing) = (target.entry, target.entries, target.typing);
+    let single = entries.len() == 1;
+    let in_trash = target.in_trash || paths::is_trash(&entry.location);
+    let selected = target_entries(entries, entry);
+    let mut items = Vec::new();
+    if !in_trash {
+        items.push(RENAME.item(typing).enabled(single));
+    }
+    if single && crate::preview::entry_supports_quick_preview(entry) {
+        items.push(CHOOSER_PREVIEW.item(typing));
+    }
+    items.push(PROPERTIES.item(typing));
+    if selected
+        .iter()
+        .all(|item| item.location.native_path().is_some())
+    {
+        items.push(COMPRESS.item(typing));
+    }
+    items.extend(delete_items(&DeleteSpec {
+        in_trash,
+        entries: selected,
+        can_trash: target.can_trash,
+        can_delete: target.can_delete,
+        typing,
+    }));
+    MenuModel::new().section(Section::new(items))
 }
 
 fn chooser_entry_menu(app: &App, depth: usize, id: EntryId) -> Option<Opening> {
     let (entry, entries) = context_entries(app, depth, id)?;
-    let single = entries.len() == 1;
-    let typing = Hints::of(shell::preferences(app));
-    let mut items = vec![RENAME.item(typing).enabled(single)];
-    if single && crate::preview::entry_supports_quick_preview(&entry) {
-        items.push(PREVIEW.item(typing));
-    }
-    items.push(PROPERTIES.item(typing));
-    if entry.location.native_path().is_some() {
-        items.push(COMPRESS.item(typing));
-    }
     let in_trash = app
         .browser
         .location_at(depth)
         .as_ref()
-        .is_some_and(crate::clipboard::paths::is_trash);
-    let can_trash = app.browser.can_trash_at(depth) != Some(false);
-    let can_delete = app.browser.can_delete_at(depth) != Some(false);
-    if !in_trash && can_trash {
-        items.push(TRASH.item(typing));
-    }
-    if can_delete {
-        items.push(DELETE.item(typing).danger(true));
-    }
+        .is_some_and(paths::is_trash);
+    let model = chooser_entry(&ChooserEntryTarget {
+        entry: &entry,
+        entries: &entries,
+        in_trash,
+        can_trash: app.browser.can_trash_at(depth),
+        can_delete: app.browser.can_delete_at(depth),
+        typing: Hints::of(shell::preferences(app)),
+    });
     Some(Opening {
         name: entry.display_name,
         target: MenuTarget::Entry(id),
-        model: MenuModel::new().section(Section::new(items)),
+        model,
         custom_slot: None,
         provider_slot: 0,
         provider_paths: None,
+        send_to_sources: None,
         background: false,
     })
 }
@@ -142,6 +182,7 @@ fn chooser_folder_menu(app: &App, depth: usize) -> Option<Opening> {
         custom_slot: None,
         provider_slot: 0,
         provider_paths: None,
+        send_to_sources: None,
         background: true,
     })
 }
@@ -151,18 +192,24 @@ fn entry_menu(app: &App, depth: usize, id: EntryId) -> Option<Opening> {
         return chooser_entry_menu(app, depth, id);
     }
     let (entry, entries) = context_entries(app, depth, id)?;
+    let folder = app.browser.location_at(depth);
     let can_create = can_create_in_pane(app, depth, id);
+    let restorable_leftover =
+        entries.len() == 1 && crate::leftovers::leftover_kind(app, depth, &entry).is_some();
     let model = self::entry(&EntryTarget {
         entry: &entry,
         entries: &entries,
+        folder: folder.as_ref(),
+        filtering: crate::filter::is_active_at(app, depth),
         can_create,
         can_trash: app.browser.can_trash_at(depth),
         can_delete: app.browser.can_delete_at(depth),
+        restorable_leftover,
+        pin_state: app.sidebar.pin_state(&entry.location),
         typing: Hints::of(shell::preferences(app)),
     });
-    let has_native_parent = app
-        .browser
-        .location_at(depth)
+    let has_native_parent = folder
+        .as_ref()
         .is_some_and(|loc| loc.native_path().is_some());
     let provider_paths = has_native_parent
         .then(|| {
@@ -172,14 +219,16 @@ fn entry_menu(app: &App, depth: usize, id: EntryId) -> Option<Opening> {
                 .collect::<Option<Vec<_>>>()
         })
         .flatten();
-    let custom_slot = if can_create { 3 } else { 1 };
+    let send_to_sources =
+        (!entries.is_empty()).then(|| entries.iter().map(|e| e.location.clone()).collect());
     Some(Opening {
         name: entry.display_name,
         target: MenuTarget::Entry(id),
         model,
-        custom_slot: Some(custom_slot),
-        provider_slot: custom_slot + 1,
+        custom_slot: Some(3),
+        provider_slot: 4,
         provider_paths,
+        send_to_sources,
         background: false,
     })
 }
@@ -193,10 +242,12 @@ fn folder_menu(app: &App, depth: usize) -> Option<Opening> {
     let counts = app.browser.column_entry_counts(depth);
     let provider_paths = location.native_path().map(|p| vec![p.to_path_buf()]);
     let model = folder(&FolderTarget {
+        location: &location,
         has_entries: counts.is_some_and(|counts| counts.total > 0),
         can_paste: crate::clipboard::may_paste(app, &location),
         can_open_terminal: crate::terminal::can_open(&location),
         hidden_shown: app.browser.preferences().show_hidden,
+        administrator_access: administrator_access_available(),
         typing: Hints::of(shell::preferences(app)),
     });
     Some(Opening {
@@ -206,6 +257,7 @@ fn folder_menu(app: &App, depth: usize) -> Option<Opening> {
         custom_slot: Some(2),
         provider_slot: 3,
         provider_paths,
+        send_to_sources: None,
         background: true,
     })
 }
@@ -244,10 +296,12 @@ pub(crate) fn open(app: &mut App, request: Request, tx: &mut Tx) {
     };
     if let Some(mut opening) = opening {
         fill_custom_slot(app, &mut opening, depth, entry);
-        let sections = crate::file_providers::begin_menu(
+        let send_to_sources = opening.send_to_sources.take();
+        let (sections, send_to_providers) = crate::file_providers::begin_menu(
             app,
             opening.provider_paths.take(),
             opening.background,
+            send_to_sources.is_some(),
             tx,
         );
         crate::file_providers::menus::splice_provider_sections(
@@ -255,10 +309,22 @@ pub(crate) fn open(app: &mut App, request: Request, tx: &mut Tx) {
             opening.provider_slot,
             sections,
         );
+        let preferences = shell::preferences(app).clone();
+        app.menu
+            .send_to
+            .begin(send_to_sources, send_to_providers, &preferences);
+        app.menu.send_to.splice(&mut opening.model);
         app.menu
             .show(depth, opening, Point::new(anchor.x, anchor.y));
         crate::open_with::prepare_menu(app, depth, entry);
     }
+}
+
+pub(crate) fn targets_entry(app: &App) -> bool {
+    app.menu
+        .state
+        .target()
+        .is_some_and(|target| target.entry().is_some())
 }
 
 /// Puts the custom actions that match into the menu's slot for them, when it has one.
@@ -280,6 +346,10 @@ pub(crate) enum SavedPreviewSelection {
     All,
     Node(String, std::ops::Range<usize>),
     CodeRange(usize, usize),
+    DocumentRange(
+        strata_components::document_view::DocPos,
+        strata_components::document_view::DocPos,
+    ),
 }
 
 #[derive(Clone, Debug)]
@@ -315,6 +385,8 @@ pub(crate) fn open_preview_text(app: &mut App, request: PreviewTextRequest, tx: 
         .map(|entry| entry.display_name.clone())
         .unwrap_or_else(|| tr("Preview"));
     crate::preview::arm_focus_handoff(app, tx);
+    crate::file_providers::clear_menu(app);
+    app.menu.send_to.clear();
     app.menu.show_other(
         name,
         MenuTarget::Other(Rc::new(PreviewTextTarget {
@@ -351,10 +423,12 @@ pub(crate) fn is_preview_text_menu(app: &App) -> bool {
 }
 
 fn chosen(app: &mut App, intent: MenuIntent, tx: &mut Tx) {
+    app.menu.closing_at = Some(tx.clock());
     let MenuIntent::Activate { target, action } = intent;
     if let MenuTarget::Other(other) = &target
         && let Some(preview_target) = other.downcast_ref::<PreviewTextTarget>()
     {
+        crate::file_providers::clear_menu(app);
         crate::preview::run_text_menu_action(
             app,
             &action,
@@ -369,13 +443,23 @@ fn chosen(app: &mut App, intent: MenuIntent, tx: &mut Tx) {
         return;
     }
     if crate::custom_actions::is_menu_action(&action) {
+        crate::file_providers::clear_menu(app);
+        app.menu.send_to.clear();
         crate::custom_actions::activate_menu_action(app, &action);
         return;
     }
+    if send_to::is_action(&action) {
+        crate::file_providers::clear_menu(app);
+        send_to::activate(app, &action);
+        return;
+    }
     if crate::file_providers::menus::is_provider_action(&action) {
+        app.menu.send_to.clear();
         crate::file_providers::activate_menu_action(app, &action, tx);
         return;
     }
+    crate::file_providers::clear_menu(app);
+    app.menu.send_to.clear();
     let depth = app.menu.depth();
     let on = match target.entry() {
         Some(id) => On::Row((depth, id)),
@@ -384,14 +468,18 @@ fn chosen(app: &mut App, intent: MenuIntent, tx: &mut Tx) {
     commands::run(app, &action, on, tx);
 }
 
-const MENU_MIN_WIDTH: f32 = 310.0;
+/// GTK's 310 px floor on its native file menus, less the menu's 8 px padding on each side.
+const MENU_ROWS_MIN_WIDTH: f32 = 294.0;
 
 fn min_width(look: &strata_kit::look::Look) -> f32 {
     let scale = strata_kit::typography::factor(look.kit.ty.ui_compact.size);
-    (MENU_MIN_WIDTH * scale).round()
+    (MENU_ROWS_MIN_WIDTH * scale).round()
 }
 
 fn dismissed(app: &mut App, target: MenuTarget, tx: &mut Tx) {
+    app.menu.closing_at = Some(tx.clock());
+    crate::file_providers::clear_menu(app);
+    app.menu.send_to.clear();
     if let MenuTarget::Other(other) = target
         && let Some(preview_target) = other.downcast_ref::<PreviewTextTarget>()
     {
@@ -421,7 +509,9 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     .on_intent(chosen)
     .on_dismiss_tx(dismissed);
     if !app.browser.is_chooser_mode() && !preview_text {
-        menu = menu.min_width(min_width(&app.look));
+        menu = menu
+            .min_width(min_width(&app.look))
+            .full_width_separators(true);
     }
     Some(menu.build(app, &app.look, frame.layer))
 }
@@ -435,15 +525,42 @@ impl Part for Menu {
         (app.menu.state.is_open() || app.menu.field.is_open()).then_some(Holds::Menu)
     }
 
-    fn new(_: &Setup<'_>) -> Self {
+    fn new(setup: &Setup<'_>) -> Self {
+        let later = setup.later.downgrade();
+        let watch = crate::removable::watch_removable_destinations(move || {
+            if let Some(later) = later.upgrade() {
+                later.then(|app: &mut App, _| refresh_send_to_devices(app));
+                crate::host::queues::wake_pending();
+            }
+        });
         Self {
             state: ContextMenuState::default(),
             depth: 0,
             provider_slot: 0,
+            send_to: send_to::OpenSendTo::default(),
+            _removable_watch: Some(watch),
             name: String::new(),
             field: field::FieldMenu::default(),
+            closing_at: None,
         }
     }
+}
+
+fn refresh_send_to_devices(app: &mut App) -> bool {
+    if !app.menu.state.is_open() {
+        app.menu.send_to.clear();
+        return false;
+    }
+    let preferences = shell::preferences(app).clone();
+    if !app.menu.send_to.refresh_devices(&preferences) {
+        return false;
+    }
+    let Some(mut model) = app.menu.state.model().cloned() else {
+        return false;
+    };
+    app.menu.send_to.splice(&mut model);
+    app.menu.state.update_model(model);
+    true
 }
 
 impl Menu {
@@ -451,12 +568,19 @@ impl Menu {
         self.depth = depth;
         self.provider_slot = opening.provider_slot;
         self.name = opening.name;
+        self.closing_at = None;
         self.state.open(opening.target, at, opening.model);
     }
 
     fn show_other(&mut self, name: String, target: MenuTarget, at: Point, model: MenuModel) {
         self.name = name;
+        self.closing_at = None;
         self.state.open(target, at, model);
+    }
+
+    /// Whether a context menu is open or closing on `clock` while focus returns to its opener.
+    pub(crate) fn holds_focus(&self, clock: f64) -> bool {
+        self.state.is_open() || self.closing_at == Some(clock) || self.field.holds_focus(clock)
     }
 
     pub(crate) fn depth(&self) -> usize {
@@ -465,6 +589,12 @@ impl Menu {
 
     pub(crate) fn provider_slot(&self) -> usize {
         self.provider_slot
+    }
+
+    pub(crate) fn state_and_send_to_mut(
+        &mut self,
+    ) -> (&mut ContextMenuState, &mut send_to::OpenSendTo) {
+        (&mut self.state, &mut self.send_to)
     }
 
     /// The Open row, with the hint `app`'s keymap shows.
@@ -607,6 +737,13 @@ pub(crate) const OPEN: Row = row("open", "Open", IconName::Open).hint(key::ENTER
 pub(crate) const OPEN_WITH: Row = row("open-with", "Open With…", IconName::AppWindow);
 pub(crate) const PREVIEW: Row =
     row("preview", "Quick preview", IconName::Eye).hint(key::PREVIEW.shown());
+/// Chooser menus hide Quick preview's 10xer hint because `i` is refused in choosers.
+pub(crate) const CHOOSER_PREVIEW: Row = PREVIEW.no_tenxer_hint();
+pub(crate) const OPEN_FILE_LOCATION: Row = row(
+    "open-file-location",
+    "Open file location",
+    IconName::FolderOpen,
+);
 pub(crate) const RUN: Row = row("run", "Run", IconName::Play);
 pub(crate) const TERMINAL: Row = row("terminal", "Open in Terminal", IconName::Terminal)
     .hint(key::TERMINAL.shown())
@@ -614,8 +751,21 @@ pub(crate) const TERMINAL: Row = row("terminal", "Open in Terminal", IconName::T
 pub(crate) const OPEN_IN: Row = row("open-in", "Open in…", IconName::Open);
 pub(crate) const NEW_TAB: Row =
     row("open-in-tab", "New Tab", IconName::Plus).hint(key::OPEN_IN_NEW_TAB.shown());
+/// No hint: Ctrl+Enter opens the focused entry, not the pane's folder.
+pub(crate) const FOLDER_NEW_TAB: Row = row("open-in-tab", "Open in New Tab", IconName::Plus);
+pub(crate) const OPEN_AS_ADMINISTRATOR: Row = row(
+    "open-as-administrator",
+    "Open as Administrator",
+    IconName::Unlock,
+);
 pub(crate) const NEW_WINDOW: Row =
     row("open-in-window", "New Window", IconName::AppWindow).hint(key::OPEN_IN_NEW_WINDOW.shown());
+pub(crate) const RESTORE: Row =
+    row("restore", "Restore", IconName::Undo).tenxer_hint(key::RESTORE.shown());
+pub(crate) const RESTORE_ITEMS: Row =
+    row("restore", "Restore items", IconName::Undo).tenxer_hint(key::RESTORE.shown());
+pub(crate) const REMOVE_FROM_RECENT: Row =
+    row("remove-from-recent", "Remove from Recent", IconName::Recent);
 pub(crate) const EXTRACT: Row = row("extract", "Extract here", IconName::Extract);
 pub(crate) const EXTRACT_TO: Row = row("extract-to", "Extract to…", IconName::FolderArchive);
 pub(crate) const CUT: Row = row("cut", "Cut", IconName::Cut)
@@ -634,6 +784,7 @@ pub(crate) const MOVE_TO: Row =
     row("move-to", "Move to…", IconName::FolderInput).tenxer_hint(key::MOVE_TO.shown());
 pub(crate) const COPY_TO: Row =
     row("copy-to", "Copy to…", IconName::FolderOutput).tenxer_hint(key::COPY_TO.shown());
+pub(crate) const SEND_TO: Row = row("send-to", "Send to…", IconName::Send);
 pub(crate) const COMPRESS: Row = row("compress", "Compress…", IconName::PackagePlus);
 pub(crate) const PIN: Row = row("pin", "Pin to sidebar", IconName::Pin).typed_hint(key::PIN);
 pub(crate) const CUSTOMIZE: Row = row("customize", "Customize…", IconName::Palette);
@@ -650,9 +801,16 @@ pub(crate) const FOLDER_PROPERTIES: Row = row("properties", "Properties", IconNa
 pub(crate) const TRASH: Row = row("trash", "Move to Trash", IconName::Trash)
     .hint(key::MOVE_TO_TRASH.shown())
     .tenxer_hint(key::MOVE_TO_TRASH.alternate(0).shown());
+pub(crate) const TRASH_DELETE: Row = row("delete", "Permanently delete", IconName::CircleX)
+    .hint(key::MOVE_TO_TRASH.shown())
+    .tenxer_hint(key::MOVE_TO_TRASH.alternate(0).shown());
 pub(crate) const DELETE: Row = row("delete", "Permanently delete", IconName::CircleX)
     .hint(key::DELETE_PERMANENTLY.shown())
     .tenxer_hint(key::DELETE_PERMANENTLY.alternate(0).shown());
+pub(crate) const DELETE_WITHOUT_TRASH: Row =
+    row("delete", "Delete without Trash", IconName::CircleX)
+        .hint(key::DELETE_PERMANENTLY.shown())
+        .tenxer_hint(key::DELETE_PERMANENTLY.alternate(0).shown());
 pub(crate) const PASTE: Row = row("paste", "Paste", IconName::Paste)
     .hint(key::PASTE.shown())
     .tenxer_hint(key::PASTE_KEEP_BOTH.shown());
@@ -674,11 +832,18 @@ const ROWS: &[Row] = &[
     OPEN,
     OPEN_WITH,
     PREVIEW,
+    CHOOSER_PREVIEW,
+    OPEN_FILE_LOCATION,
     RUN,
     TERMINAL,
     OPEN_IN,
     NEW_TAB,
+    FOLDER_NEW_TAB,
+    OPEN_AS_ADMINISTRATOR,
     NEW_WINDOW,
+    RESTORE,
+    RESTORE_ITEMS,
+    REMOVE_FROM_RECENT,
     EXTRACT,
     EXTRACT_TO,
     CUT,
@@ -687,6 +852,7 @@ const ROWS: &[Row] = &[
     RENAME,
     MOVE_TO,
     COPY_TO,
+    SEND_TO,
     COMPRESS,
     PIN,
     CUSTOMIZE,
@@ -696,7 +862,9 @@ const ROWS: &[Row] = &[
     COPY_NAMES,
     PROPERTIES,
     TRASH,
+    TRASH_DELETE,
     DELETE,
+    DELETE_WITHOUT_TRASH,
     PASTE,
     SELECT_ALL,
     REFRESH,
@@ -710,13 +878,78 @@ pub(crate) struct EntryTarget<'a> {
     /// The entry under the pointer.
     pub(crate) entry: &'a FileEntry,
     pub(crate) entries: &'a [FileEntry],
+    /// The folder the pane is showing, when open.
+    pub(crate) folder: Option<&'a Location>,
+    /// Whether a filter or search is active in the entry's column.
+    pub(crate) filtering: bool,
     /// Whether plain creation and grouping apply in the pane (`can_create_in_pane`).
     pub(crate) can_create: bool,
     /// Whether the pane's folder can be trashed from and deleted from, where GIO says.
     pub(crate) can_trash: Option<bool>,
     pub(crate) can_delete: Option<bool>,
+    /// Whether this single entry is a restorable interrupted-operation leftover.
+    pub(crate) restorable_leftover: bool,
+    /// Whether the target folder can be pinned to the sidebar.
+    pub(crate) pin_state: PinState,
     /// "Type to search" takes plain keys, so their hints are hidden; 10xer mode has its own.
     pub(crate) typing: Hints,
+}
+
+impl EntryTarget<'_> {
+    fn selected(&self) -> &[FileEntry] {
+        target_entries(self.entries, self.entry)
+    }
+
+    fn in_trash(&self) -> bool {
+        self.folder.is_some_and(paths::is_trash) || paths::is_trash(&self.entry.location)
+    }
+
+    fn in_recent(&self) -> bool {
+        self.folder.is_some_and(Location::is_recent_location)
+    }
+
+    fn recent_removable(&self) -> bool {
+        self.in_recent()
+            && !self.entries.is_empty()
+            && self.entries.iter().all(|entry| entry.recent_uri.is_some())
+    }
+
+    fn removable(&self) -> bool {
+        self.selected()
+            .iter()
+            .all(|entry| paths::can_remove(&entry.location))
+    }
+
+    fn any_administrator(&self) -> bool {
+        self.selected()
+            .iter()
+            .any(|entry| entry.location.is_administrator())
+    }
+
+    fn can_compress(&self) -> bool {
+        self.selected()
+            .iter()
+            .all(|entry| entry.location.native_path().is_some())
+    }
+
+    fn shows_file_location(&self) -> bool {
+        if self.in_trash() || self.entry.is_directory() {
+            return false;
+        }
+        let Some(parent) = self.entry.location.parent() else {
+            return false;
+        };
+        let in_different_folder = self.folder.is_some_and(|folder| folder != &parent);
+        self.filtering || in_different_folder
+    }
+}
+
+fn target_entries<'a>(entries: &'a [FileEntry], fallback: &'a FileEntry) -> &'a [FileEntry] {
+    if entries.is_empty() {
+        std::slice::from_ref(fallback)
+    } else {
+        entries
+    }
 }
 
 fn compact_path(location: &Location) -> String {
@@ -751,8 +984,11 @@ fn summary(entries: &[FileEntry]) -> String {
     names
 }
 
-fn is_file(entry: &FileEntry) -> bool {
-    matches!(entry.kind, EntryKind::File | EntryKind::FileSymbolicLink)
+fn can_restore(entries: &[FileEntry]) -> bool {
+    !entries.is_empty()
+        && entries
+            .iter()
+            .all(|entry| paths::is_trash_item(&entry.location))
 }
 
 fn section(rows: &[(Row, bool)], typing: Hints) -> Section {
@@ -765,32 +1001,104 @@ fn open_in(typing: Hints) -> Item {
     Item::submenu(OPEN_IN.id, tr(OPEN_IN.label), [children]).icon(OPEN_IN.icon)
 }
 
-fn delete_rows(target: &EntryTarget<'_>) -> Section {
-    let mut rows = Vec::new();
-    if target.can_trash.unwrap_or(true) {
-        rows.push(TRASH.item(target.typing));
-    }
-    if target.can_delete.unwrap_or(true) {
-        rows.push(DELETE.item(target.typing).danger(true));
-    }
-    Section::new(rows)
+struct DeleteSpec<'a> {
+    in_trash: bool,
+    entries: &'a [FileEntry],
+    can_trash: Option<bool>,
+    can_delete: Option<bool>,
+    typing: Hints,
 }
 
-fn creation(typing: Hints) -> Section {
-    Section::new([NEW_FOLDER.item(typing), NEW_FILE.item(typing)])
+fn delete_items(spec: &DeleteSpec<'_>) -> Vec<Item> {
+    let removable = spec
+        .entries
+        .iter()
+        .all(|entry| paths::can_remove(&entry.location));
+    let any_admin = spec
+        .entries
+        .iter()
+        .any(|entry| entry.location.is_administrator());
+    let mut rows = Vec::new();
+    if spec.in_trash {
+        if removable {
+            rows.push(TRASH_DELETE.item(spec.typing).danger(true));
+        }
+        return rows;
+    }
+    if removable && !any_admin && spec.can_trash.unwrap_or(true) {
+        rows.push(TRASH.item(spec.typing));
+    }
+    if spec.can_delete.unwrap_or(true) {
+        let row = match crate::trash::deletion_reach(spec.entries) {
+            crate::trash::Reach::Remote => DELETE_WITHOUT_TRASH,
+            crate::trash::Reach::Local => DELETE,
+        };
+        rows.push(row.item(spec.typing).danger(true));
+    }
+    rows
+}
+
+fn delete_rows(target: &EntryTarget<'_>) -> Section {
+    Section::new(delete_items(&DeleteSpec {
+        in_trash: target.in_trash(),
+        entries: target.selected(),
+        can_trash: target.can_trash,
+        can_delete: target.can_delete,
+        typing: target.typing,
+    }))
+}
+
+fn creation(target: &EntryTarget<'_>) -> Section {
+    if !target.can_create {
+        return Section::default();
+    }
+    Section::new([NEW_FOLDER.item(target.typing), NEW_FILE.item(target.typing)])
+}
+
+fn organize_rows(target: &EntryTarget<'_>) -> Section {
+    let (entry, typing) = (target.entry, target.typing);
+    let in_trash = target.in_trash();
+    let mut rows = Vec::new();
+    let show_pin = entry.is_directory()
+        && !in_trash
+        && !paths::is_trash(&entry.location)
+        && !entry.location.is_recent_location();
+    if show_pin {
+        rows.push(
+            PIN.item(typing)
+                .enabled(target.pin_state == PinState::Available),
+        );
+    }
+    let show_customize = !in_trash && entry.location.native_path().is_some();
+    rows.extend(
+        section(
+            &[
+                (CUSTOMIZE, show_customize),
+                (COPY_PATH, true),
+                (COPY_NAME, true),
+                (PROPERTIES, true),
+            ],
+            typing,
+        )
+        .items,
+    );
+    Section::new(rows)
 }
 
 /// One entry's menu: `SingleOpenOptions` and `SingleEditOptions`.
 fn single(target: &EntryTarget<'_>) -> MenuModel {
     let (entry, typing) = (target.entry, target.typing);
+    let in_trash = target.in_trash();
+    let removable = target.removable();
     let folder = entry.is_directory();
     let archive = ArchiveFormat::for_entry(entry).is_some();
     let mut open = section(
         &[
             (OPEN, true),
-            (OPEN_WITH, true),
-            (PREVIEW, is_file(entry)),
-            (RUN, crate::run::runs(entry)),
+            (OPEN_WITH, !target.any_administrator()),
+            (PREVIEW, crate::preview::entry_supports_quick_preview(entry)),
+            (OPEN_FILE_LOCATION, target.shows_file_location()),
+            (RUN, !in_trash && crate::run::runs(entry)),
             (
                 TERMINAL,
                 folder && crate::terminal::can_open(&entry.location),
@@ -801,58 +1109,70 @@ fn single(target: &EntryTarget<'_>) -> MenuModel {
     if folder {
         open.items.push(open_in(typing));
     }
+    if can_restore(target.entries) || target.restorable_leftover {
+        open.items.push(RESTORE.item(typing));
+    }
+    if target.recent_removable() {
+        open.items.push(REMOVE_FROM_RECENT.item(typing));
+    }
     open.items
         .extend(section(&[(EXTRACT, archive), (EXTRACT_TO, archive)], typing).items);
     MenuModel::new()
         .header_line(entry.display_name.clone())
         .header_line(compact_path(&entry.location))
-        .section(creation(typing))
-        .section(section(&[(GROUP, true)], typing))
+        .section(creation(target))
+        .section(section(&[(GROUP, target.can_create && removable)], typing))
         .section(open)
         .section(Section::default())
         .section(section(
-            &[(CUT, true), (COPY, true), (DUPLICATE, true), (RENAME, true)],
-            typing,
-        ))
-        .section(section(&[(MOVE_TO, true), (COPY_TO, true)], typing))
-        .section(section(&[(COMPRESS, true)], typing))
-        .section(section(
             &[
-                (PIN, folder),
-                (CUSTOMIZE, true),
-                (COPY_PATH, true),
-                (COPY_NAME, true),
-                (PROPERTIES, true),
+                (CUT, removable),
+                (COPY, true),
+                (DUPLICATE, true),
+                (RENAME, !in_trash && !paths::is_trash(&entry.location)),
             ],
             typing,
         ))
+        .section(section(&[(MOVE_TO, removable), (COPY_TO, true)], typing))
+        .section(section(&[(COMPRESS, target.can_compress())], typing))
+        .section(organize_rows(target))
         .section(delete_rows(target))
 }
 
 /// Several entries' menu: `MultipleOpenOptions` and `MultipleEditOptions`.
 fn several(target: &EntryTarget<'_>) -> MenuModel {
     let typing = target.typing;
+    let removable = target.removable();
     let heading = rust_i18n::t!(
         "%{items} selected",
         items = count("items", target.entries.len())
     );
-    let mut open = section(&[(OPEN_WITH, true)], typing);
+    let mut open = section(&[(OPEN_WITH, !target.any_administrator())], typing);
     if target.entries.iter().any(FileEntry::is_directory) {
         open.items.push(open_in(typing));
     }
+    if can_restore(target.entries) {
+        open.items.push(RESTORE_ITEMS.item(typing));
+    }
+    if target.recent_removable() {
+        open.items.push(REMOVE_FROM_RECENT.item(typing));
+    }
+    let archives = crate::archive::extractable(target.entries).is_ok();
+    open.items
+        .extend(section(&[(EXTRACT, archives)], typing).items);
     MenuModel::new()
         .header_line(heading)
         .header_line(summary(target.entries))
-        .section(creation(typing))
-        .section(section(&[(GROUP, true)], typing))
+        .section(creation(target))
+        .section(section(&[(GROUP, target.can_create && removable)], typing))
         .section(open)
         .section(Section::default())
         .section(section(
-            &[(CUT, true), (COPY, true), (DUPLICATE, true)],
+            &[(CUT, removable), (COPY, true), (DUPLICATE, true)],
             typing,
         ))
-        .section(section(&[(MOVE_TO, true), (COPY_TO, true)], typing))
-        .section(section(&[(COMPRESS, true)], typing))
+        .section(section(&[(MOVE_TO, removable), (COPY_TO, true)], typing))
+        .section(section(&[(COMPRESS, target.can_compress())], typing))
         .section(section(
             &[(COPY_PATHS, true), (COPY_NAMES, true), (PROPERTIES, true)],
             typing,
@@ -862,49 +1182,63 @@ fn several(target: &EntryTarget<'_>) -> MenuModel {
 
 /// The menu of the entry under the pointer, or of the selection it is part of.
 pub(crate) fn entry(target: &EntryTarget<'_>) -> MenuModel {
-    let mut model = if target.entries.len() > 1 {
+    if target.entries.len() > 1 {
         several(target)
     } else {
         single(target)
-    };
-    if !target.can_create {
-        model.sections.retain(|section| {
-            !section
-                .items
-                .iter()
-                .any(|item| matches!(&*item.action, "new-folder" | "new-file" | "group"))
-        });
     }
-    model
 }
 
 /// What a pane's background menu is built from.
-pub(crate) struct FolderTarget {
+pub(crate) struct FolderTarget<'a> {
+    pub(crate) location: &'a Location,
     /// The folder lists something: Select All has entries to select.
     pub(crate) has_entries: bool,
     pub(crate) can_paste: bool,
     pub(crate) can_open_terminal: bool,
     pub(crate) hidden_shown: bool,
+    pub(crate) administrator_access: bool,
     pub(crate) typing: Hints,
 }
 
-pub(crate) fn folder(target: &FolderTarget) -> MenuModel {
+pub(crate) fn folder(target: &FolderTarget<'_>) -> MenuModel {
     let typing = target.typing;
+    let location = target.location;
+    let directory_actions = !paths::is_trash(location) && !location.is_recent_location();
     let hidden = if target.hidden_shown {
         HIDE_HIDDEN
     } else {
         SHOW_HIDDEN
     };
-    MenuModel::new()
-        .section(Section::new([
+    let create = if directory_actions {
+        Section::new([
             NEW_FOLDER.item(typing),
             NEW_FILE.item(typing),
             PASTE.item(typing).enabled(target.can_paste),
-        ]))
-        .section(Section::new([
-            OPEN_WITH.item(typing),
-            TERMINAL.item(typing).enabled(target.can_open_terminal),
-        ]))
+        ])
+    } else {
+        Section::default()
+    };
+    let open = if directory_actions {
+        let mut items = Vec::new();
+        if !location.is_administrator() {
+            items.push(OPEN_WITH.item(typing));
+        }
+        items.push(TERMINAL.item(typing).enabled(target.can_open_terminal));
+        items.push(FOLDER_NEW_TAB.item(typing));
+        if target.administrator_access
+            && location.native_path().is_some()
+            && !location.is_administrator()
+        {
+            items.push(OPEN_AS_ADMINISTRATOR.item(typing));
+        }
+        Section::new(items)
+    } else {
+        Section::default()
+    };
+    MenuModel::new()
+        .section(create)
+        .section(open)
         .section(Section::default())
         .section(Section::new([
             SELECT_ALL.item(typing).enabled(target.has_entries),
@@ -912,7 +1246,13 @@ pub(crate) fn folder(target: &FolderTarget) -> MenuModel {
             hidden.item(typing),
         ]))
         .section(section(
-            &[(CUSTOMIZE, true), (FOLDER_PROPERTIES, true)],
+            &[
+                (
+                    CUSTOMIZE,
+                    directory_actions && location.native_path().is_some(),
+                ),
+                (FOLDER_PROPERTIES, !location.is_recent_location()),
+            ],
             typing,
         ))
 }

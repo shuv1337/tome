@@ -510,6 +510,16 @@ fn inh_stays_compact_and_cold_handles_stay_consistent_across_keep_and_scroll() {
     plain.frame(0.0);
     assert_eq!(plain.core().paint.inh_cold.len(), 0, "plain unstyled nodes should not allocate InhCold entries");
 
+    // Filled leaf nodes have no children to inherit `snap_parent`, so they must not push InhCold entries either.
+    let mut filled_leaves = Runtime::new(
+        (),
+        |_: &(), _| col().size(200.0, 100.0).children((0..20).map(|i| el().key(format!("f{i}")).size(20.0, 20.0).fill(Color::WHITE))),
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    filled_leaves.frame(0.0);
+    assert_eq!(filled_leaves.core().paint.inh_cold.len(), 0, "filled leaf nodes should not allocate InhCold entries");
+
     // 1. Strict PaintKeep verification across steady frames, sibling commits, and scroll shifts.
     let mut rt = Runtime::new(0u32, view, (320.0, 200.0), Env::new(true, 1.0));
     rt.set_paint_keep_strict(true);
@@ -550,4 +560,386 @@ fn inh_stays_compact_and_cold_handles_stay_consistent_across_keep_and_scroll() {
             "step {step} scroll: shifted instances differ from fresh paint"
         );
     }
+}
+
+#[test]
+fn inner_clip_under_scroll_fade_and_children_of_hover_group_shift_copy_bit_exact() {
+    let view = |_: &(), _: &mut Cx<()>| {
+        col().size(240.0, 220.0).scroll(crate::ScrollSpec::default()).key("scroll")
+            .scroll_fade(crate::ScrollFade::strength(16.0).linear().full_at(0.01))
+            .child(
+                col().key("tall-row").w(220.0).hover_group().children((0..10).map(|i| {
+                    col().key(format!("b{i}")).w(200.0).h(40.0).clip_soft(0.0)
+                        .fill(Color::WHITE.alpha(0.2))
+                        .child(text(format!("Row {i} clipped inside scroll fade and hover group"))
+                            .key(format!("t{i}")).font(TextStyle::new(12.0, 400.0)).truncate())
+                })),
+            )
+    };
+    let mut strict = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, 30.0); false });
+        r.frame(1.0 / 60.0);
+    }
+    copy.paint.keep.force_copy = true;
+    for y in [42.0f32, 68.5, 96.0] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, y); false });
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert!(copy.paint.keep.last_kept >= 6, "y={y}: inner-clipped children inside hover_group + scroll_fade must shift-copy (kept={})", copy.paint.keep.last_kept);
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.instances),
+            "scroll_fade+hover_group y={y}: instances differ",
+        );
+        assert_eq!(copy.hit.hits, fresh.hit.hits, "scroll_fade+hover_group y={y}: hits differ");
+    }
+}
+
+#[test]
+fn paint_order_scratch_unresolved_anchor_and_scroll_paths_reuse_and_rest_cleanly() {
+    use crate::el::{Align, Side};
+    use crate::{GrowthSpec, ScrollSpec, TextEdit, text_input};
+
+    struct S {
+        large: bool,
+        tick: usize,
+        edit: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let count = if s.large { 200 } else { 4 };
+        col()
+            .key("root")
+            .size(300.0, 240.0)
+            .child(
+                text_input(&s.edit, TextStyle::new(13.0, 400.0))
+                    .single_line()
+                    .key("field")
+                    .size(80.0, 24.0)
+                    .on_edit(|s: &mut S| &mut s.edit),
+            )
+            .child(
+                el().key("orphan-tip")
+                    .size(40.0, 16.0)
+                    .fill(Color::WHITE)
+                    .anchored("missing-anchor", Side::Bottom, Align::Start, 4.0),
+            )
+            .child(
+                el().key("pop")
+                    .size(40.0, 16.0)
+                    .fill(Color::WHITE)
+                    .anchored("raised-btn", Side::Bottom, Align::Start, 4.0),
+            )
+            .children((0..count).map(|i| {
+                el().key(format!("item-{i}"))
+                    .size(60.0, 14.0)
+                    .paint_order((i % 3) as i16 - 1)
+                    .child(text(format!("{i}-{}", s.tick)))
+            }))
+            .child(el().key("raised-btn").size(40.0, 16.0).raise())
+            .child(
+                col()
+                    .key("vscroll")
+                    .size(200.0, 80.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col().key("vlist").growth(GrowthSpec::default()).virtual_rows(
+                            30,
+                            18.0,
+                            |_: &S, i| format!("vr-{i}").into(),
+                            |s: &S, i| el().key(format!("vr-{i}")).h(18.0).child(text(format!("{i}-{}", s.tick))),
+                        ),
+                    ),
+            )
+    }
+
+    let mut edit = TextEdit::new("wide-single-line-content-beyond-80pt");
+    edit.focused = true;
+    edit.focus = edit.text.len();
+    edit.anchor = edit.focus;
+    let mut rt = Runtime::new(S { large: true, tick: 0, edit }, view, (300.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Settle initial virtual-list overscan pass before recording steady-state scratch pointers.
+    rt.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
+    let first_ptr = rt.paint.order_first.as_ptr();
+    let ranks_ptr = rt.paint.order_ranks.as_ptr();
+    assert!(
+        rt.paint.order_first.capacity() > 200
+            && rt.paint.order_ranks.capacity() > 100
+            && rt.paint.order_ranks.len() < rt.paint.order_first.len(),
+        "order_ranks should retain only non-default-rank nodes (len={}, first_len={}, cap={})",
+        rt.paint.order_ranks.len(),
+        rt.paint.order_first.len(),
+        rt.paint.order_ranks.capacity(),
+    );
+    let vscroll_ptr = rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr();
+
+    rt.update(|s, tx| {
+        s.tick += 1;
+        s.edit.insert("!");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
+    assert_eq!(rt.paint.order_first.as_ptr(), first_ptr);
+    assert_eq!(rt.paint.order_ranks.as_ptr(), ranks_ptr);
+    assert_eq!(rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr(), vscroll_ptr);
+    assert_eq!(rt.edit.input_scroll.len(), 1);
+
+    rt.update(|s, tx| {
+        s.large = false;
+        s.edit.focused = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.edit.input_scroll.is_empty());
+    rt.rest();
+    assert!(rt.paint.order_first.capacity() <= 32);
+    assert!(rt.paint.order_next.capacity() <= 32);
+    assert!(rt.paint.order_ranks.capacity() <= 32);
+    assert!(rt.paint.order_lifted.capacity() <= 16);
+    assert!(rt.paint.order_lifted_pos.capacity() <= 32);
+    assert!(rt.paint.order_base_rank.capacity() <= 32);
+    assert!(rt.paint.order_above.capacity() <= 16);
+}
+
+#[test]
+fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
+    fn view(dissolving: &bool, _: &mut Cx<bool>) -> El {
+        let child = crate::memo("child", (), || {
+            el().key("child").size(32.0, 32.0).opacity(0.5).fill(Color::WHITE)
+        });
+        let root = el().key("root").size(64.0, 32.0).child(child);
+        if *dissolving { root.dissolve() } else { root }
+    }
+
+    let make = || Runtime::new(false, view, (64.0, 32.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+    }
+
+    for (step, &(dissolving, expect_clean)) in [
+        (true, false),
+        (true, true),
+        (false, false),
+        (false, true),
+        (true, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.state = dissolving;
+            r.invalidate();
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+
+        let child = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("child")).unwrap();
+        assert_eq!(
+            strict.core().paint.keep.clean[child],
+            expect_clean,
+            "step {step} dissolving={dissolving}: clean mismatch"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "step {step} dissolving={dissolving}");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "step {step} dissolving={dissolving}: force_copy instances differ from fresh paint"
+        );
+    }
+}
+
+#[test]
+fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
+    fn view(sibling_alpha: &f32, _: &mut Cx<f32>) -> El {
+        let kept = crate::memo("kept", (), || {
+            el().key("kept")
+                .size(32.0, 32.0)
+                .child(el().key("g1").size(16.0, 16.0).fill(Color::WHITE))
+                .child(el().key("g2").size(16.0, 16.0).fill(Color::BLACK))
+        });
+        let sibling = el().key("sibling").size(32.0, 32.0).opacity(*sibling_alpha).fill(Color::WHITE);
+        el().key("root").size(64.0, 32.0).dissolve().child(kept).child(sibling)
+    }
+
+    let make = || Runtime::new(1.0f32, view, (64.0, 32.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+    }
+
+    for (step, &(alpha, expect_dissolve, expect_clean)) in [
+        (0.5f32, true, false),
+        (0.4, true, true),
+        (1.0, false, false),
+        (1.0, false, true),
+        (0.5, true, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|s, tx| {
+                *s = alpha;
+                tx.instant();
+            });
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+
+        let root = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("root")).unwrap();
+        assert_eq!(
+            strict.core().paint.dissolve_scratch()[root],
+            expect_dissolve,
+            "step {step} alpha={alpha}: root dissolve state mismatch"
+        );
+        let kept = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("kept")).unwrap();
+        assert_eq!(
+            strict.core().paint.keep.clean[kept],
+            expect_clean,
+            "step {step} alpha={alpha}: clean mismatch"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "step {step} alpha={alpha}");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "step {step} alpha={alpha}: force_copy instances differ from fresh paint"
+        );
+    }
+}
+#[test]
+fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
+    struct State {
+        sidebar_live: LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spinner = el()
+            .key("spinner")
+            .size(16.0, 16.0)
+            .fill(Color::WHITE)
+            .looping(LoopSpec::rotation(1.0));
+        let sidebar = col()
+            .key("sidebar")
+            .w(180.0)
+            .gap(4.0)
+            .child(text("\u{6F22}").key("live_cjk").live_text(&s.sidebar_live))
+            .child(text("\u{6F22}").key("static_cjk"));
+        col().w_full().h_full().padding(8.0).child(spinner).child(sidebar)
+    }
+
+    let make = || {
+        Runtime::new(
+            State { sidebar_live: LiveText::new("\u{6F22}") },
+            view,
+            (240.0, 160.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    let dt = 1.0 / 60.0;
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+        r.frame(dt);
+    }
+
+    let idx_of = |rt: &Runtime<State>, k: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+    };
+    let live_i = idx_of(&strict, "live_cjk");
+    let stat_i = idx_of(&strict, "static_cjk");
+    assert!(strict.core().paint.keep.on, "PaintKeep must be active on steady frames");
+    assert!(strict.core().paint.keep.clean[live_i], "steady live CJK label is kept");
+    assert!(strict.core().paint.keep.clean[stat_i], "steady static CJK label is kept");
+
+    let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
+    let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
+    let live_layout0 = strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().clone();
+    let stat_layout0 = strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().clone();
+
+    let (orig_sans, orig_mono) = {
+        let (s, m) = strict.text.families();
+        (s.to_owned(), m.to_owned())
+    };
+    let next_sans = if orig_sans == "monospace" { "sans-serif" } else { "monospace" };
+
+    // Simulate font-family / async-fallback arrival (`drop_shaped()` + `follow_font_families()` relayout).
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        assert!(r.core_mut().text.set_families(next_sans, &orig_mono));
+        r.core_mut().commit.layout.mark_all_dirty();
+        r.core_mut().commit.relayout = true;
+    }
+
+    let relayouts0 = strict.stats.relayouts;
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+
+    assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
+    assert_ne!(strict.core().tree.nodes[live_i].epoch, live_epoch0, "live CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.nodes[stat_i].epoch, stat_epoch0, "static CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address(), live_layout0.address());
+    assert_ne!(strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address(), stat_layout0.address());
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "force_copy PaintKeep must repaint fresh CJK quads after text_epoch relayout",
+    );
+
+    // Next steady frame resumes copying the newly painted sidebar cleanly.
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(strict.core().paint.keep.on);
+    assert!(strict.core().paint.keep.clean[live_i]);
+    assert!(strict.core().paint.keep.clean[stat_i]);
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches after settling");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "steady frame after relayout must match fresh paint byte-for-byte",
+    );
+
+    let _ = strict.core_mut().text.set_families(&orig_sans, &orig_mono);
 }

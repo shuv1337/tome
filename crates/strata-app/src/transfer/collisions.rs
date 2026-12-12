@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use strata_components::progress_dock::OpId;
 use strata_core::{
     i18n::{join_sentences, tr},
     model::Location,
@@ -9,12 +10,16 @@ use strata_fs::{
     services::{PasteItem, ShownName, TransferConflict},
 };
 
+use super::send_to::{PendingSendToCompletion, SendToTransferContext};
 use crate::{
     App,
     conflict_dialog::{
         self, ConflictActions, ConflictChoice, ConflictFocus, ConflictPrompt, compact_display_path,
         covered_by_answer, shown_name, unreplaceable_explanation,
     },
+    error_dialog::{self, Error},
+    shell,
+    slots::TabKey,
 };
 
 pub(super) type TargetFacts = (Option<ShownName>, Option<TransferTargetCollision>, bool);
@@ -41,10 +46,14 @@ impl TransferCollision {
 /// The parts of a transfer that stay fixed while its collisions are resolved one by one.
 #[derive(Clone)]
 pub(super) struct TransferPlan {
+    pub(super) origin_tab: TabKey,
     pub(super) destination: Location,
     pub(super) move_sources: bool,
     pub(super) reveal: bool,
+    pub(super) replace_cursor: bool,
     pub(super) focus: ConflictFocus,
+    pub(super) navigate_if_unrevealed: bool,
+    pub(super) send_to: Option<SendToTransferContext>,
 }
 
 /// Splits prepared targets into items that go straight through and those that collide.
@@ -177,6 +186,7 @@ fn apply_transfer_choice(
         ConflictChoice::Replace => TransferConflict::ReplaceExisting,
         ConflictChoice::Merge => TransferConflict::Merge,
         ConflictChoice::KeepBoth => TransferConflict::KeepBoth,
+        ConflictChoice::Discard => unreachable!("discard is not offered for transfer conflicts"),
     };
     accepted.push(current.clone().paste_item(conflict));
     if !apply_to_all {
@@ -191,6 +201,77 @@ fn apply_transfer_choice(
     (accepted, rest)
 }
 
+pub(super) fn start_resolved_transfer(
+    app: &mut App,
+    plan: TransferPlan,
+    accepted: Vec<PasteItem>,
+    preparing_op: Option<OpId>,
+) {
+    if accepted.is_empty() {
+        if let Some(op_id) = preparing_op {
+            app.progress_dock.ops.dismiss_preparing(op_id);
+        }
+        return;
+    }
+    super::dock_foreground_if_backgroundable(app, plan.origin_tab);
+    let foreground_busy = shell::tabs::tab_browser(app, plan.origin_tab)
+        .is_some_and(|browser| browser.has_foreground_operation());
+    if foreground_busy {
+        if let Some(op_id) = preparing_op {
+            app.progress_dock.ops.dismiss_preparing(op_id);
+        }
+        error_dialog::show(
+            app,
+            Error::new(
+                tr("Another operation is active"),
+                tr("Wait for the running operation to finish, then try again."),
+            ),
+        );
+        return;
+    }
+    let destination = plan.destination;
+    let pending_navigate = plan.navigate_if_unrevealed.then(|| destination.clone());
+    let send_to = plan.send_to.map(|ctx| PendingSendToCompletion {
+        device_name: ctx.device_name,
+        item_count: accepted.len(),
+    });
+    let started = shell::tabs::with_tab_transfer(app, plan.origin_tab, |browser, transfer| {
+        let before = browser.last_started_operation();
+        if plan.replace_cursor {
+            browser.transfer_replacing_cursor(
+                destination,
+                accepted,
+                plan.move_sources,
+                plan.reveal,
+            );
+        } else {
+            browser.transfer(destination, accepted, plan.move_sources, plan.reveal);
+        }
+        let started = browser.last_started_operation();
+        if started != before {
+            transfer.pending_navigate = pending_navigate;
+            started
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(request_id) = started {
+        if let Some(completion) = send_to {
+            app.progress_dock
+                .ops
+                .set_pending_send_to(plan.origin_tab, request_id, completion);
+        }
+        if let Some(op_id) = preparing_op {
+            app.progress_dock
+                .ops
+                .set_preparing_handoff(plan.origin_tab, request_id, op_id);
+        }
+    } else if let Some(op_id) = preparing_op {
+        app.progress_dock.ops.dismiss_preparing(op_id);
+    }
+}
+
 pub(super) fn resolve(
     app: &mut App,
     plan: TransferPlan,
@@ -198,10 +279,7 @@ pub(super) fn resolve(
     accepted: Vec<PasteItem>,
 ) {
     if collisions.is_empty() {
-        if !accepted.is_empty() {
-            app.browser
-                .transfer(plan.destination, accepted, plan.move_sources, plan.reveal);
-        }
+        start_resolved_transfer(app, plan, accepted, None);
         return;
     }
     let collision = collisions.remove(0);
@@ -215,10 +293,12 @@ pub(super) fn resolve(
         replace: collision.kinds.replaceable,
         keep_both: true,
         merge: allow_merge,
+        discard: false,
         focus: plan.focus,
     };
-    conflict_dialog::prompt(
+    conflict_dialog::prompt_for_tab(
         app,
+        plan.origin_tab,
         ConflictPrompt {
             name,
             explanation,

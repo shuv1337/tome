@@ -15,7 +15,7 @@ use crate::model::{EntryKind, MetadataValue};
 use unicode_normalization::UnicodeNormalization;
 
 use super::{
-    file_activity, is_hidden_name, native_hidden_names, native_kind,
+    file_activity, is_hidden_name, link_target_kind, native_hidden_names, native_kind,
     path_match::{self, Frecency, PathMatcher, TextScore},
 };
 
@@ -98,7 +98,27 @@ pub fn fold_for_search(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    text.to_lowercase().nfc().collect()
+    let lower = text
+        .chars()
+        .map(undotted)
+        .collect::<String>()
+        .to_lowercase();
+    lower.replace(DOTTED_I, "i").nfc().collect()
+}
+
+/// `i` + U+0307: a decomposed `İ`.
+const DOTTED_I: &str = "i\u{307}";
+
+/// `c` lowercased for search, with `İ` and `ı` folded to `i` like the UI's `search_lowercase`.
+pub(crate) fn fold_char(c: char) -> std::char::ToLowercase {
+    undotted(c).to_lowercase()
+}
+
+fn undotted(c: char) -> char {
+    match c {
+        'İ' | 'ı' => 'i',
+        c => c,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -441,6 +461,7 @@ impl SharedIndex {
 
 mod directory;
 pub(crate) mod exclusions;
+mod mount_lane;
 mod pattern;
 mod refresh;
 mod scoring;

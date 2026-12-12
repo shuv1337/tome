@@ -21,26 +21,27 @@ const MEDIA_SORT_BATCH_SIZE: usize = 256;
 
 pub(super) struct SortFillBatch {
     locations: Vec<Location>,
-    remaining: usize,
 }
 
 impl SortFillBatch {
-    pub(super) fn new(state: &NavigationState, depth: usize, key: SortKey) -> Self {
-        let mut targets = state.column_unknown_sort_metadata(depth, key);
+    pub(super) fn new(
+        state: &NavigationState,
+        depth: usize,
+        key: SortKey,
+        skip: impl Fn(&Location) -> bool,
+    ) -> Self {
         let limit = if key.uses_media_metadata() {
             MEDIA_SORT_BATCH_SIZE
         } else {
             usize::MAX
         };
-        let locations: Vec<_> = targets
-            .by_ref()
+        let locations: Vec<_> = state
+            .column_unknown_sort_metadata(depth, key)
+            .filter(|(_, location)| !skip(location))
             .take(limit)
             .map(|(_, location)| location.clone())
             .collect();
-        Self {
-            remaining: locations.len() + targets.count(),
-            locations,
-        }
+        Self { locations }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -72,9 +73,11 @@ impl Browser {
     }
 
     fn queue_metadata_fill(self: &Rc<Self>, depth: usize, target: ViewportTarget, visible: bool) {
-        // Defer to the provider instead of rejecting remote locations owner-side:
-        // unsupported sources answer `Unsupported`.
-        if !self.source.supports_metadata_fill(&target.location) {
+        // Background viewport fills on `admin://` can trigger unrequested polkit
+        // prompts after a grant expires; `admin://` listings fetch stat metadata upfront.
+        if target.location.is_administrator()
+            || !self.source.supports_metadata_fill(&target.location)
+        {
             return;
         }
         if self.fill_in_flight(depth, &target) {
@@ -132,8 +135,9 @@ impl Browser {
         } = pass;
         let Some(directory_request) = self.state.borrow().request_id_for_depth(depth) else {
             self.sort_resync.note_attempt(origin, depth, preferences);
-            self.pending_sort.set(None);
-            self.finish_sorting(depth);
+            if self.clear_pending_sort(depth, generation) {
+                self.finish_sorting(depth);
+            }
             return;
         };
         let media = preferences
@@ -141,18 +145,24 @@ impl Browser {
             .uses_media_metadata()
             .then(|| MediaSortFill {
                 revision: self.sort_resync.media_revision(depth, directory_request),
-                remaining_before: batch.remaining,
             });
         let fill_request = self.new_request_id();
-        self.sort_awaiting_fill.borrow_mut().replace(SortFill {
-            generation,
+        if media.is_some() {
+            self.sort_resync
+                .begin_media_batch(depth, fill_request, batch.locations.clone());
+        }
+        self.sort_awaiting_fill.borrow_mut().insert(
             depth,
-            origin,
-            fill_request,
-            directory_request,
-            preferences,
-            media,
-        });
+            SortFill {
+                generation,
+                depth,
+                origin,
+                fill_request,
+                directory_request,
+                preferences,
+                media,
+            },
+        );
         let weak: Weak<Self> = Rc::downgrade(self);
         let emit = Rc::new(move |event| {
             if let Some(browser) = weak.upgrade() {
@@ -172,7 +182,7 @@ impl Browser {
         if self
             .sort_awaiting_fill
             .borrow()
-            .as_ref()
+            .get(&depth)
             .is_some_and(|fill| fill.fill_request == fill_request)
         {
             self.sort_loads.borrow_mut().insert(depth, handle);
@@ -180,45 +190,75 @@ impl Browser {
     }
 
     pub(super) fn finish_awaited_sort(self: &Rc<Self>, awaiting: SortFill) {
+        self.finish_awaited_sort_with(awaiting, false);
+    }
+
+    fn finish_awaited_sort_with(
+        self: &Rc<Self>,
+        awaiting: SortFill,
+        skip_resort_if_same_preferences: bool,
+    ) {
         let SortFill {
             depth,
             generation,
             origin,
+            fill_request,
             mut preferences,
             ..
         } = awaiting;
         // Metadata can arrive after another window changes the application-wide visibility.
         preferences.show_hidden = self.preferences.get().show_hidden;
-        self.sort_awaiting_fill.borrow_mut().take();
-        self.sort_loads.borrow_mut().remove(&depth);
+        let removed_fill = {
+            let mut fills = self.sort_awaiting_fill.borrow_mut();
+            if fills
+                .get(&depth)
+                .is_some_and(|fill| fill.fill_request == fill_request)
+            {
+                fills.remove(&depth);
+                true
+            } else {
+                false
+            }
+        };
+        if removed_fill {
+            self.sort_loads.borrow_mut().remove(&depth);
+        }
         self.state.borrow_mut().clear_metadata_positions(depth);
         let outcome = {
             let mut state = self.state.borrow_mut();
-            if self.pending_sort.get() != Some((generation, depth)) {
+            if !self.is_pending_sort(depth, generation) {
                 return;
             }
             self.sort_resync.note_attempt(origin, depth, preferences);
-            let outcome = state.apply_sort_preferences(depth, preferences);
-            self.pending_sort_applied.set(true);
-            let take_focus = state.take_selection_from_reveal(depth);
-            outcome.and_then(|(focused, positions)| {
-                Some(PublicationPlan {
-                    request_id: state.request_id_for_depth(depth)?,
-                    total: state.columns.get(depth)?.entries.len(),
-                    focused,
-                    positions,
-                    take_focus,
-                    terminal: PublishTerminal::SortingFinished,
+            if skip_resort_if_same_preferences
+                && state.column_preferences(depth) == Some(preferences)
+            {
+                None
+            } else {
+                let outcome = state.apply_sort_preferences(depth, preferences);
+                self.mark_pending_sort_applied(depth, generation);
+                let take_focus = state.take_selection_from_reveal(depth);
+                outcome.and_then(|(focused, positions)| {
+                    Some(PublicationPlan {
+                        request_id: state.request_id_for_depth(depth)?,
+                        total: state.columns.get(depth)?.entries.len(),
+                        focused,
+                        positions,
+                        take_focus,
+                        terminal: PublishTerminal::SortingFinished {
+                            generation: Some(generation),
+                            background: origin != SortOrigin::Chosen,
+                        },
+                    })
                 })
-            })
+            }
         };
         if origin == SortOrigin::Chosen {
             self.record_sort(depth);
         }
         if let Some(plan) = outcome {
             self.publish_staged(depth, plan);
-        } else {
-            self.pending_sort.set(None);
+        } else if self.clear_pending_sort(depth, generation) {
             self.finish_sorting(depth);
         }
     }
@@ -228,10 +268,13 @@ impl Browser {
         request_id: RequestId,
         outcome: MetadataOutcome,
     ) {
-        let awaiting = *self.sort_awaiting_fill.borrow();
-        if let Some(awaiting) = awaiting
-            && awaiting.fill_request == request_id
-        {
+        let awaiting = self
+            .sort_awaiting_fill
+            .borrow()
+            .values()
+            .copied()
+            .find(|fill| fill.fill_request == request_id);
+        if let Some(awaiting) = awaiting {
             self.finish_sort_fill(awaiting, outcome);
             return;
         }
@@ -244,19 +287,15 @@ impl Browser {
     }
 
     fn finish_sort_fill(self: &Rc<Self>, awaiting: SortFill, outcome: MetadataOutcome) {
-        self.sort_loads.borrow_mut().remove(&awaiting.depth);
-        let current = self.pending_sort.get() == Some((awaiting.generation, awaiting.depth));
-        if current && let Some(media) = awaiting.media {
-            self.sort_resync
-                .finish_media_revision(awaiting.depth, media.revision);
-            if matches!(
-                outcome,
-                MetadataOutcome::Complete | MetadataOutcome::Truncated
-            ) {
-                self.continue_media_sort(awaiting, media.remaining_before);
-                self.finish_awaited_sort(awaiting);
-                return;
-            }
+        let current = self.is_pending_sort(awaiting.depth, awaiting.generation);
+        if current {
+            self.sort_loads.borrow_mut().remove(&awaiting.depth);
+        }
+        if current
+            && let Some(media) = awaiting.media
+            && self.finish_media_sort_fill(awaiting, media, outcome)
+        {
+            return;
         }
         if current && outcome == MetadataOutcome::Complete {
             self.finish_awaited_sort(awaiting);
@@ -269,13 +308,66 @@ impl Browser {
         self.abandon_awaited_sort(awaiting.depth, awaiting.generation, outcome);
     }
 
-    fn continue_media_sort(self: &Rc<Self>, fill: SortFill, remaining_before: usize) {
-        let remaining = self
-            .state
-            .borrow()
-            .column_unknown_sort_metadata(fill.depth, fill.preferences.sort_key)
-            .count();
-        if remaining > 0 && remaining < remaining_before {
+    fn finish_media_sort_fill(
+        self: &Rc<Self>,
+        awaiting: SortFill,
+        media: MediaSortFill,
+        outcome: MetadataOutcome,
+    ) -> bool {
+        let current_revision = self
+            .sort_resync
+            .media_revision(awaiting.depth, awaiting.directory_request)
+            == media.revision;
+        let batch = self
+            .sort_resync
+            .take_media_batch(awaiting.depth, awaiting.fill_request);
+        if !matches!(
+            outcome,
+            MetadataOutcome::Complete | MetadataOutcome::Truncated | MetadataOutcome::Failed
+        ) {
+            self.sort_resync
+                .finish_media_revision(awaiting.depth, media.revision);
+            return false;
+        }
+        let resolved_any = batch.as_ref().is_some_and(|batch| batch.resolved_any());
+        let newly_probed = if current_revision {
+            batch.map_or(0, |batch| {
+                self.sort_resync.record_probed_media(
+                    awaiting.depth,
+                    awaiting.directory_request,
+                    awaiting.preferences.sort_key,
+                    batch,
+                    outcome == MetadataOutcome::Truncated,
+                )
+            })
+        } else {
+            0
+        };
+        self.sort_resync
+            .finish_media_revision(awaiting.depth, media.revision);
+        if resolved_any || newly_probed > 0 {
+            self.continue_media_sort(awaiting);
+        }
+        self.finish_awaited_sort_with(awaiting, !resolved_any);
+        true
+    }
+
+    fn continue_media_sort(self: &Rc<Self>, fill: SortFill) {
+        let has_more = {
+            let state = self.state.borrow();
+            let directory = state.request_id_for_depth(fill.depth);
+            state
+                .column_unknown_sort_metadata(fill.depth, fill.preferences.sort_key)
+                .any(|(_, location)| {
+                    !self.sort_resync.is_media_probed(
+                        fill.depth,
+                        directory,
+                        fill.preferences.sort_key,
+                        location,
+                    )
+                })
+        };
+        if has_more {
             self.schedule_media_sort(fill.depth);
         }
     }
@@ -294,13 +386,26 @@ impl Browser {
         generation: u64,
         outcome: MetadataOutcome,
     ) {
-        self.sort_awaiting_fill.borrow_mut().take();
-        self.sort_loads.borrow_mut().remove(&depth);
-        self.state.borrow_mut().clear_metadata_positions(depth);
-        if self.pending_sort.get() != Some((generation, depth)) {
+        let removed_fill = {
+            let mut fills = self.sort_awaiting_fill.borrow_mut();
+            if fills
+                .get(&depth)
+                .is_some_and(|fill| fill.generation == generation)
+            {
+                fills.remove(&depth);
+                true
+            } else {
+                false
+            }
+        };
+        if removed_fill {
+            self.sort_loads.borrow_mut().remove(&depth);
+            self.sort_resync.drop_media_batch(depth);
+            self.state.borrow_mut().clear_metadata_positions(depth);
+        }
+        if !self.clear_pending_sort(depth, generation) {
             return;
         }
-        self.pending_sort.set(None);
         tracing::warn!(
             depth,
             generation,
@@ -311,22 +416,23 @@ impl Browser {
     }
 
     pub(super) fn cancel_pending_sort_for(&self, depth: usize) {
-        let awaiting = *self.sort_awaiting_fill.borrow();
-        if let Some(awaiting) = awaiting
-            && awaiting.depth == depth
-        {
+        let awaiting = self.sort_awaiting_fill.borrow().get(&depth).copied();
+        if let Some(awaiting) = awaiting {
             self.abandon_awaited_sort(depth, awaiting.generation, MetadataOutcome::Cancelled);
             return;
         }
         self.sort_loads.borrow_mut().remove(&depth);
         // An applied sort is finished by its publication, or by cancelling it.
-        if !self.pending_sort_applied.get()
-            && self
-                .pending_sort
-                .get()
-                .is_some_and(|(_, pending_depth)| pending_depth == depth)
-        {
-            self.pending_sort.set(None);
+        let (removed, unapplied) = {
+            let mut pending = self.pending_sorts.borrow_mut();
+            match pending.get(&depth) {
+                Some(sort) if !sort.applied => (pending.remove(&depth), true),
+                Some(_) if !self.publishing_sort(depth) => (pending.remove(&depth), false),
+                _ => (None, false),
+            }
+        };
+        drop(removed);
+        if unapplied {
             self.finish_sorting(depth);
         }
     }
@@ -337,10 +443,17 @@ impl Browser {
             let Some(preferences) = state.column_preferences(depth) else {
                 return;
             };
+            let directory = state.request_id_for_depth(depth);
             let needs = state
                 .column_unknown_sort_metadata(depth, preferences.sort_key)
-                .next()
-                .is_some();
+                .any(|(_, location)| {
+                    !self.sort_resync.is_media_probed(
+                        depth,
+                        directory,
+                        preferences.sort_key,
+                        location,
+                    )
+                });
             (needs, preferences)
         };
         if !needs {
@@ -351,7 +464,14 @@ impl Browser {
             return;
         }
         let generation = self.begin_sort(depth);
-        let batch = SortFillBatch::new(&self.state.borrow(), depth, preferences.sort_key);
+        let batch = {
+            let state = self.state.borrow();
+            let directory = state.request_id_for_depth(depth);
+            SortFillBatch::new(&state, depth, preferences.sort_key, |location| {
+                self.sort_resync
+                    .is_media_probed(depth, directory, preferences.sort_key, location)
+            })
+        };
         let pass = SortPass {
             depth,
             generation,

@@ -207,11 +207,15 @@ impl FilterState {
     pub fn pick(&mut self) {
         if self.open {
             self.tracker.picked = true;
+            if self.tracker.edited {
+                self.tracker.picked_after_edit = true;
+            }
         }
     }
 
     pub fn restart(&mut self) {
         self.tracker.query = None;
+        self.tracker.picked_after_edit = false;
     }
 
     pub fn results_scrolled(&mut self) {
@@ -219,7 +223,14 @@ impl FilterState {
     }
 
     pub fn target(&self, r: Results<'_>) -> Option<EntryId> {
-        if !self.open || self.edit.text.trim().is_empty() {
+        let text = self.edit.text.trim();
+        // Results still showing for the query before the last edit are not this text's.
+        let outdated = self
+            .tracker
+            .query
+            .as_deref()
+            .is_some_and(|shown| shown != text);
+        if !self.open || text.is_empty() || outdated {
             return None;
         }
         self.tracker.target(r, self.rules())
@@ -275,6 +286,7 @@ impl FilterState {
     pub(crate) fn text_changed(&mut self, before: impl FnOnce() -> Position) -> Polled {
         let mut out = Polled::changed();
         self.tracker.edited = true;
+        self.tracker.picked_after_edit = false;
         self.reveal = true;
         let text = self.edit.text.clone();
         if text.trim().is_empty() {

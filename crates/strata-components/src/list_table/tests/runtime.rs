@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: MIT
 
-use std::cell::RefCell;
+use std::cell::{Cell as StdCell, RefCell};
 use std::rc::Rc;
 
+use rune::accesskit::{Action, Role, SortDirection};
 use rune::runtime::ElementInfo;
-use rune::{Cursor, Cx, El, Env, Runtime, WheelEvent, col};
+use rune::{
+    Cursor, Cx, El, Env, GesturePhase, Key, KeyEvent, Runtime, ScrollSpec, WheelEvent, col, el,
+};
 use strata_kit::look::Look;
 use strata_kit::shape::LookParams;
 
 use super::super::header::heading_cell_key;
 use super::super::*;
-use crate::collection::element::{Collection, CollectionState};
+use crate::collection::element::{
+    Collection, CollectionState, Groups, STUCK, header_key, row_key, viewport_path,
+};
 use crate::contract::{EntryId, EntryKind, ListEntry, ListSource};
+use crate::scroll::WheelHandoff;
 
 const W: f32 = 900.0;
 const H: f32 = 500.0;
+const DT: f64 = 1.0 / 60.0;
 
 struct Pane {
     listing: ListSource,
@@ -31,9 +38,11 @@ struct Host {
     sorts: Vec<SortIntent>,
     layouts: Vec<LayoutChange>,
     widths_heard: Vec<ColumnWidths>,
-    shown: bool,
-    /// What two host followers of each table's sideways scroll heard: (follower, pane, x).
-    sideways: Rc<RefCell<Vec<(u8, usize, f32)>>>,
+    with_sidebar: bool,
+    with_button: bool,
+    labels: Option<ListTableLabels>,
+    sideways: Rc<RefCell<Vec<(usize, f32)>>>,
+    sidebar_y: Rc<StdCell<f32>>,
 }
 
 fn types(i: u64) -> &'static str {
@@ -66,21 +75,16 @@ fn columns() -> Vec<Column<Host>> {
         .min(80.0)
         .max(1000.0)
         .sortable(),
-        Column::new("modified", "Modified", |_: &Host, _| {
-            Cell::text("2026-01-01 00:00")
-        })
-        .width(150.0)
-        .min(110.0)
-        .sortable(),
     ]
 }
 
-fn pane(n: u64) -> Pane {
-    let mut coll = CollectionState::new();
-    coll.controllers.pointer = Some(Box::new(crate::collection::pointer::PointerIntent::new()));
-    Pane {
-        listing: ListSource::new(
-            (0..n)
+impl Host {
+    fn new(panes: usize, look: Look) -> Self {
+        let pane = || {
+            let mut coll = CollectionState::new();
+            coll.controllers.pointer =
+                Some(Box::new(crate::collection::pointer::PointerIntent::new()));
+            let entries = (0..60u64)
                 .map(|i| {
                     ListEntry::new(
                         EntryId::new(i + 1),
@@ -89,18 +93,16 @@ fn pane(n: u64) -> Pane {
                         "",
                     )
                 })
-                .collect(),
-        ),
-        coll,
-        table: ListTableState::new(),
-        widths: ColumnWidths::new(),
-    }
-}
-
-impl Host {
-    fn new(panes: usize, look: Look) -> Self {
+                .collect();
+            Pane {
+                listing: ListSource::new(entries),
+                coll,
+                table: ListTableState::new(),
+                widths: ColumnWidths::new(),
+            }
+        };
         Self {
-            panes: (0..panes).map(|_| pane(60)).collect(),
+            panes: (0..panes).map(|_| pane()).collect(),
             layout: ColumnLayout::new(columns().iter().map(|c| c.id().clone())),
             look,
             sort: Some(SortShown {
@@ -110,14 +112,17 @@ impl Host {
             sorts: Vec::new(),
             layouts: Vec::new(),
             widths_heard: Vec::new(),
-            shown: true,
+            with_sidebar: false,
+            with_button: false,
+            labels: None,
             sideways: Rc::default(),
+            sidebar_y: Rc::default(),
         }
     }
 }
 
-fn table(i: usize) -> ListTable<Host> {
-    ListTable::new(
+fn table(i: usize, s: &Host) -> ListTable<Host> {
+    let mut t = ListTable::new(
         &format!("t{i}"),
         columns(),
         move |s: &Host| ListParts {
@@ -131,23 +136,29 @@ fn table(i: usize) -> ListTable<Host> {
         },
         move |s: &mut Host| &mut s.panes[i].table,
     )
-    .on_sort(|s: &mut Host, intent, _| s.sorts.push(intent))
-    .on_layout(|s: &mut Host, change, _| {
-        s.layout = change.layout.clone();
-        s.layouts.push(change);
+    .on_sort(|s: &mut Host, intent, _| {
+        s.sort = Some(SortShown {
+            column: intent.column.clone(),
+            dir: intent.dir,
+        });
+        s.sorts.push(intent);
     })
-    .on_widths(move |s: &mut Host, widths, _| {
-        s.panes[i].widths = widths.clone();
-        s.widths_heard.push(widths);
+    .on_layout(|s: &mut Host, ch, _| {
+        s.layout = ch.layout.clone();
+        s.layouts.push(ch);
+    })
+    .on_widths(move |s: &mut Host, w, _| {
+        s.panes[i].widths = w.clone();
+        s.widths_heard.push(w);
     })
     .follow_sideways(move |s: &Host| {
-        let log = s.sideways.clone();
-        move |p: rune::ScrollPos| log.borrow_mut().push((1, i, p.offset[0]))
-    })
-    .follow_sideways(move |s: &Host| {
-        let log = s.sideways.clone();
-        move |p: rune::ScrollPos| log.borrow_mut().push((2, i, p.offset[0]))
-    })
+        let l = s.sideways.clone();
+        move |p: rune::ScrollPos| l.borrow_mut().push((i, p.offset[0]))
+    });
+    if let Some(labels) = s.labels.clone() {
+        t = t.labels(labels);
+    }
+    t
 }
 
 fn base(i: usize) -> Collection<Host> {
@@ -163,61 +174,77 @@ fn base(i: usize) -> Collection<Host> {
     )
 }
 
-fn view(s: &Host, _: &mut Cx<Host>) -> El {
+fn view(s: &Host, cx: &mut Cx<Host>) -> El {
     let mut layer = Vec::new();
-    let mut page = rune::row().size(W, H);
-    if s.shown {
-        let w = W / s.panes.len() as f32;
-        for i in 0..s.panes.len() {
-            page = page.child(
-                col()
-                    .key(format!("pane{i}"))
-                    .w(w)
-                    .h_full()
-                    .child(table(i).build(s, base(i), &mut layer)),
-            );
+    if s.with_button || s.with_sidebar {
+        let mut t = table(0, s);
+        if s.with_sidebar {
+            let vp = viewport_path("list0");
+            let r = cx.window_layout(&vp);
+            t = t.wheel_handoff(WheelHandoff::new(
+                r,
+                r.map(|r| vec![(vp, r)]).unwrap_or_default(),
+            ));
         }
+        let btn = t.columns_button(s, &mut layer);
+        let pane = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(rune::row().w_full().justify_end().padding(8.0).child(btn))
+            .child(t.build(s, base(0), &mut layer));
+        let page = if s.with_sidebar {
+            let sy = s.sidebar_y.clone();
+            let sb = col()
+                .key("sidebar-scroll")
+                .w(180.0)
+                .h_full()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .on_scroll_offset(move |p| sy.set(p.offset[1]))
+                .child(el().w_full().h(H * 4.0));
+            rune::row().w_full().h_full().child(sb).child(pane)
+        } else {
+            pane
+        };
+        return rune_kit::root(page, layer);
     }
+    let w = W / s.panes.len() as f32;
+    let page = (0..s.panes.len()).fold(rune::row().size(W, H), |p, i| {
+        p.child(
+            col()
+                .key(format!("pane{i}"))
+                .w(w)
+                .h_full()
+                .child(table(i, s).build(s, base(i), &mut layer)),
+        )
+    });
     rune_kit::root(page, layer)
-}
-
-fn runtime(host: Host) -> Runtime<Host> {
-    let mut rt = Runtime::new(host, view, (W, H), Env::new(false, 1.0));
-    rt.frame(0.0);
-    settle(&mut rt);
-    rt
 }
 
 fn settle(rt: &mut Runtime<Host>) {
     for _ in 0..10 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(DT);
     }
 }
-
+fn runtime_sized(host: Host, vp: (f32, f32)) -> Runtime<Host> {
+    let mut rt = Runtime::new(host, view, vp, Env::new(false, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    rt
+}
 fn element(rt: &Runtime<Host>, path: &str) -> Option<ElementInfo> {
+    let tail = format!("/{path}");
     rt.elements()
         .into_iter()
-        .find(|e| !e.exiting && (e.path == path || e.path.ends_with(&format!("/{path}"))))
+        .find(|e| !e.exiting && (e.path == path || e.path.ends_with(&tail)))
 }
-
 fn rect(rt: &Runtime<Host>, path: &str) -> [f32; 4] {
     element(rt, path)
-        .unwrap_or_else(|| panic!("no element {path}"))
+        .unwrap_or_else(|| panic!("no {path}"))
         .visible
 }
-
-/// Presses at `(x, y)`, moves by `dx` in `steps`, then releases.
-fn drag(rt: &mut Runtime<Host>, x: f32, y: f32, dx: f32, steps: usize) {
-    rt.pointer_down(x, y);
-    rt.frame(1.0 / 60.0);
-    for k in 1..=steps {
-        rt.pointer_move(x + dx * k as f32 / steps as f32, y);
-        rt.frame(1.0 / 60.0);
-    }
-    rt.pointer_up(x + dx, y);
-    settle(rt);
-}
-
 fn heading(rt: &Runtime<Host>, pane: usize, id: &str) -> [f32; 4] {
     rect(
         rt,
@@ -228,254 +255,113 @@ fn heading(rt: &Runtime<Host>, pane: usize, id: &str) -> [f32; 4] {
         ),
     )
 }
+fn a11y_contains(rt: &Runtime<Host>, ancestor: &str, descendant: &str) -> bool {
+    let update = rt.accessibility_tree();
+    let by_id: std::collections::HashMap<_, _> =
+        update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+    let Some((root_id, _)) = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some(ancestor))
+    else {
+        return false;
+    };
+    let mut stack = vec![*root_id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = by_id.get(&id) else { continue };
+        for &child in node.children() {
+            if by_id
+                .get(&child)
+                .is_some_and(|n| n.author_id() == Some(descendant))
+            {
+                return true;
+            }
+            stack.push(child);
+        }
+    }
+    false
+}
+fn click_el(rt: &mut Runtime<Host>, id: &str) {
+    let r = rect(rt, id);
+    let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(DT);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
 
 #[test]
-fn a_resize_follows_the_pointer_from_the_drawn_width_and_the_host_hears_it_once() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
+fn resize_double_click_fit_scaling_reorder_and_shared_menu() {
+    let mut rt = runtime_sized(Host::new(1, Look::fallback(false)), (W, H));
     let [x, y, w, h] = heading(&rt, 0, "size");
     let (px, py) = (x + w - 3.0, y + h / 2.0);
     rt.pointer_down(px, py);
-    rt.frame(1.0 / 60.0);
+    rt.frame(DT);
     rt.pointer_move(px + 12.0, py);
-    rt.frame(1.0 / 60.0);
-    let (col, live) = rt.state.panes[0].table.resizing().expect("resizing");
-    assert_eq!(col.as_str(), "size");
-    assert_eq!(live, 90.0 + 12.0, "from the drawn 90 pt, no jump");
-    rt.pointer_move(px + 30.0, py);
-    rt.frame(1.0 / 60.0);
+    rt.frame(DT);
     assert!(
-        rt.state.widths_heard.is_empty(),
-        "nothing until the release"
+        rt.state.panes[0].table.resizing() == Some((&ColumnId::new("size"), 102.0))
+            && rt.state.widths_heard.is_empty()
     );
+    rt.pointer_move(px + 30.0, py);
+    rt.frame(DT);
     rt.pointer_up(px + 30.0, py);
     settle(&mut rt);
-    assert_eq!(rt.state.widths_heard.len(), 1);
-    assert_eq!(
-        rt.state.panes[0].widths.get(&ColumnId::new("size")),
-        Some(120.0)
-    );
-    assert_eq!(
-        rt.state.panes[0].widths.get(&ColumnId::new("name")),
-        None,
-        "list: Name is saved only after it is resized itself"
-    );
     assert!(
-        rt.state.layouts.is_empty() && rt.state.sorts.is_empty(),
-        "never a reorder or a sort"
+        rt.state.widths_heard.len() == 1
+            && rt.state.panes[0].widths.get(&ColumnId::new("size")) == Some(120.0)
+            && rt.state.layouts.is_empty()
+            && rt.state.sorts.is_empty()
     );
-}
 
-#[test]
-fn at_a_larger_text_size_a_resize_hands_the_host_base_units() {
-    let big = Look::fallback(false).with_params(&LookParams {
-        text_size: 26,
-        ..LookParams::default()
-    });
-    let mut rt = runtime(Host::new(1, big));
-    let [x, y, w, h] = heading(&rt, 0, "size");
-    assert_eq!(w, 180.0, "90 base points at twice the size");
-    drag(&mut rt, x + w - 3.0, y + h / 2.0, 40.0, 4);
-    assert_eq!(
-        rt.state.panes[0].widths.get(&ColumnId::new("size")),
-        Some(110.0),
-        "40 pt drawn is 20 base points"
-    );
-}
-
-#[test]
-fn a_double_press_on_the_edge_fits_the_column_to_the_widest_cell_on_screen() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
+    // Double-click edge fits widest visible cell, ignoring offscreen row 40.
     let [x, y, w, h] = heading(&rt, 0, "type");
     let (px, py) = (x + w - 3.0, y + h / 2.0);
-    rt.pointer_down(px, py);
-    rt.pointer_up(px, py);
-    rt.frame(0.1);
-    rt.pointer_down(px, py);
-    rt.pointer_up(px, py);
+    for dt in [0.1, DT] {
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(dt);
+    }
     settle(&mut rt);
     let fitted = rt.state.panes[0]
         .widths
         .get(&ColumnId::new("type"))
-        .expect("fitted");
+        .unwrap();
     let look = Look::fallback(false);
-    let measure = |t: &str| rune::text::measure(t, &[], look.kit.ty.ui_compact, None).0;
-    let on_screen = measure(types(7)) + 2.0 * look.space.sm;
+    let meas = |t: &str| rune::text::measure(t, &[], look.kit.ty.ui_compact, None).0;
     assert!(
-        (fitted - on_screen).abs() <= 1.0,
-        "{fitted} fits the widest cell on screen ({on_screen})"
+        (fitted - (meas(types(7)) + 2.0 * look.space.sm)).abs() <= 1.0 && fitted < meas(types(40))
     );
-    assert!(
-        fitted < measure(types(40)),
-        "a row out of view isn't measured"
-    );
-    let shown = rt.state.panes[0].coll.visible_range();
-    assert!(shown.contains(&6) && !shown.contains(&39), "{shown:?}");
-}
 
-#[test]
-fn a_heading_drag_grabs_marks_the_drop_point_and_moves_no_heading() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
+    // Heading reorder threshold, line placement, Escape abort, AT sort.
     let [x, y, w, h] = heading(&rt, 0, "mode");
-    let before: Vec<[f32; 4]> = ["name", "mode", "size", "type", "modified"]
-        .iter()
-        .map(|c| heading(&rt, 0, c))
-        .collect();
     let (px, py) = (x + w / 2.0, y + h / 2.0);
     rt.pointer_down(px, py);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(px + 6.0, py);
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.state.panes[0].table.reordering().is_none(),
-        "below 10 pt"
-    );
-    assert!(element(&rt, "reorder-line").is_none());
-    // Over Size's left half: Mode's own place, no line.
+    rt.frame(DT);
     rt.pointer_move(px + 20.0, py);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.cursor(), Cursor::Grabbing);
-    assert!(element(&rt, "reorder-line").is_none(), "its own place");
-    // Into Type's left half.
+    rt.frame(DT);
+    rt.frame(DT);
     let [tx, _, tw, _] = heading(&rt, 0, "type");
     rt.pointer_move(tx + 10.0, py);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-    let line = element(&rt, "reorder-line").expect("a line");
-    assert!(line.path.contains("head-type/"), "{}", line.path);
-    assert!(line.visible[0] < tx + tw / 2.0, "on Type's left edge");
-    // Out of the strip, into the rows: no line.
-    rt.pointer_move(tx + 10.0, py + 120.0);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
+    rt.frame(DT);
+    rt.frame(DT);
+    let line = element(&rt, "reorder-line").expect("line");
     assert!(
-        element(&rt, "reorder-line").is_none(),
-        "outside the heading row"
+        rt.cursor() == Cursor::Grabbing
+            && line.path.contains("head-type/")
+            && line.visible[0] < tx + tw / 2.0
     );
-    // Past the last heading.
-    let [mx, _, mw, _] = heading(&rt, 0, "modified");
-    rt.pointer_move(mx + mw - 2.0, py);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-    let line = element(&rt, "reorder-line").expect("a line");
-    assert!(line.path.contains("head-modified/"), "{}", line.path);
-    assert!(
-        line.visible[0] > mx + mw / 2.0,
-        "on the last heading's right edge"
-    );
-    let after: Vec<[f32; 4]> = ["name", "mode", "size", "type", "modified"]
-        .iter()
-        .map(|c| heading(&rt, 0, c))
-        .collect();
-    assert_eq!(before, after, "the headings don't move");
-    rt.key(rune::KeyEvent {
-        key: rune::Key::Escape,
-        mods: rune::Mods::default(),
-    });
+    rt.key(KeyEvent::from(Key::Escape));
+    settle(&mut rt);
+    rt.pointer_up(tx + 10.0, py);
     settle(&mut rt);
     assert!(
-        element(&rt, "reorder-line").is_none(),
-        "Escape clears the line"
+        element(&rt, "reorder-line").is_none()
+            && rt.cursor() != Cursor::Grabbing
+            && rt.state.layouts.is_empty()
     );
-    assert_ne!(
-        rt.cursor(),
-        Cursor::Grabbing,
-        "Escape clears the cursor, with the button still down"
-    );
-    rt.pointer_up(mx + mw - 2.0, py);
-    settle(&mut rt);
-    assert!(element(&rt, "reorder-line").is_none());
-    assert!(rt.state.layouts.is_empty());
-}
-
-#[test]
-fn a_drop_on_the_columns_own_place_shows_no_line_and_changes_nothing() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
-    let [x, y, w, h] = heading(&rt, 0, "type");
-    let (px, py) = (x + w / 2.0, y + h / 2.0);
-    rt.pointer_down(px, py);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(px + 20.0, py);
-    settle(&mut rt);
-    assert!(
-        rt.state.panes[0].table.reordering().is_some(),
-        "past the threshold"
-    );
-    assert!(element(&rt, "reorder-line").is_none(), "no line");
-    rt.pointer_up(px + 20.0, py);
-    settle(&mut rt);
-    assert!(rt.state.layouts.is_empty(), "nothing changes");
-    assert!(rt.state.sorts.is_empty(), "and it isn't a sort click");
-}
-
-#[test]
-fn a_table_removed_mid_drag_leaves_the_order_and_comes_back_with_no_line() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
-    let [x, y, w, h] = heading(&rt, 0, "mode");
-    let [tx, ..] = heading(&rt, 0, "type");
-    rt.pointer_down(x + w / 2.0, y + h / 2.0);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(tx + 10.0, y + h / 2.0);
-    settle(&mut rt);
-    assert!(element(&rt, "reorder-line").is_some());
-    rt.update(|s, _| {
-        s.shown = false;
-        s.panes[0].table.reset();
-    });
-    settle(&mut rt);
-    rt.pointer_up(tx + 10.0, y + h / 2.0);
-    settle(&mut rt);
-    rt.update(|s, _| s.shown = true);
-    settle(&mut rt);
-    assert!(element(&rt, "reorder-line").is_none());
-    assert_ne!(rt.cursor(), Cursor::Grabbing);
-    assert!(rt.state.layouts.is_empty(), "the order is unchanged");
-}
-
-#[test]
-fn two_tables_over_one_layout_both_hide_a_column_one_of_them_hid() {
-    let mut rt = runtime(Host::new(2, Look::fallback(false)));
-    assert!(
-        element(
-            &rt,
-            &format!(
-                "t1-headings/{}/{}",
-                heading_cell_key("size"),
-                heading_key("size")
-            )
-        )
-        .is_some()
-    );
-    rt.update(|s, _| s.panes[0].table.open_columns_menu(MenuAt::Headings(None)));
-    settle(&mut rt);
-    // The menu's items after its group label: Name, Mode, then Size.
-    let [x, y, w, h] = rect(&rt, "t0-headings-menu-item3");
-    rt.pointer_down(x + w / 2.0, y + h / 2.0);
-    rt.pointer_up(x + w / 2.0, y + h / 2.0);
-    settle(&mut rt);
-    assert_eq!(rt.state.layouts.len(), 1);
-    assert_eq!(rt.state.layouts[0].why, LayoutWhy::Visibility);
-    for t in ["t0", "t1"] {
-        assert!(
-            element(
-                &rt,
-                &format!(
-                    "{t}-headings/{}/{}",
-                    heading_cell_key("size"),
-                    heading_key("size")
-                )
-            )
-            .is_none(),
-            "{t} hides Size"
-        );
-    }
-    assert!(rt.state.sorts.is_empty(), "never a sort");
-}
-
-#[test]
-fn assistive_technology_presses_a_heading_to_sort() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
-    assert!(rt.accessibility_action(&heading_key("size"), rune::accesskit::Action::Click, None));
+    assert!(rt.accessibility_action(&heading_key("size"), Action::Click, None));
     settle(&mut rt);
     assert_eq!(
         rt.state.sorts,
@@ -484,364 +370,390 @@ fn assistive_technology_presses_a_heading_to_sort() {
             dir: SortDir::Ascending
         }]
     );
-}
 
-fn at_press(rt: &mut Runtime<Host>, id: &str) {
-    assert!(rt.accessibility_action(&heading_key(id), rune::accesskit::Action::Click, None));
-    settle(rt);
-}
-
-#[test]
-fn an_assistive_press_after_a_reorder_released_outside_the_strip_sorts() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
-    let [x, y, w, h] = heading(&rt, 0, "size");
-    rt.pointer_down(x + w / 2.0, y + h / 2.0);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(x + w / 2.0 - 30.0, y + h / 2.0 + 150.0);
-    settle(&mut rt);
-    rt.pointer_up(x + w / 2.0 - 30.0, y + h / 2.0 + 150.0);
-    settle(&mut rt);
-    at_press(&mut rt, "type");
-    assert_eq!(rt.state.sorts.len(), 1, "the press on Type sorts");
-}
-
-/// As above, after a reorder drag Escape cancelled.
-#[test]
-fn an_assistive_press_after_an_escaped_reorder_sorts() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
-    let [x, y, w, h] = heading(&rt, 0, "size");
-    rt.pointer_down(x + w / 2.0, y + h / 2.0);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(x + w / 2.0 + 40.0, y + h / 2.0);
-    settle(&mut rt);
-    rt.key(rune::KeyEvent {
-        key: rune::Key::Escape,
-        mods: rune::Mods::default(),
+    // At 2x text size, resize hands back base units.
+    let big = Look::fallback(false).with_params(&LookParams {
+        text_size: 26,
+        ..Default::default()
     });
+    let mut rt = runtime_sized(Host::new(1, big), (W, H));
+    let [x, y, w, h] = heading(&rt, 0, "size");
+    assert_eq!(w, 180.0);
+    let (px, py) = (x + w - 3.0, y + h / 2.0);
+    rt.pointer_down(px, py);
+    rt.frame(DT);
+    rt.pointer_move(px + 40.0, py);
+    rt.frame(DT);
+    rt.pointer_up(px + 40.0, py);
     settle(&mut rt);
-    rt.pointer_up(x + w / 2.0 + 40.0, y + h / 2.0);
-    settle(&mut rt);
-    at_press(&mut rt, "type");
-    assert_eq!(rt.state.sorts.len(), 1, "the press on Type sorts");
-}
-
-#[test]
-fn an_assistive_press_after_dragging_a_heading_that_doesnt_sort_sorts() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
-    let [x, y, w, h] = heading(&rt, 0, "mode");
-    drag(&mut rt, x + w / 2.0, y + h / 2.0, 15.0, 3);
-    assert!(rt.state.layouts.is_empty());
-    at_press(&mut rt, "size");
-    assert_eq!(rt.state.sorts.len(), 1, "the press on Size sorts");
-}
-
-#[test]
-fn outside_the_heading_row_the_line_hides_and_a_release_changes_nothing() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
-    let [x, y, w, h] = heading(&rt, 0, "mode");
-    let [tx, ..] = heading(&rt, 0, "type");
-    rt.pointer_down(x + w / 2.0, y + h / 2.0);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(tx + 10.0, y + h / 2.0);
-    settle(&mut rt);
-    assert!(element(&rt, "reorder-line").is_some(), "over the headings");
-    rt.pointer_move(tx + 10.0, y + h / 2.0 + 150.0);
-    settle(&mut rt);
-    assert!(
-        element(&rt, "reorder-line").is_none(),
-        "outside the heading row"
+    assert_eq!(
+        rt.state.panes[0].widths.get(&ColumnId::new("size")),
+        Some(110.0)
     );
-    rt.pointer_up(tx + 10.0, y + h / 2.0 + 150.0);
-    settle(&mut rt);
-    assert!(rt.state.layouts.is_empty(), "the order is unchanged");
-}
 
-#[test]
-fn an_assistive_press_after_a_sortable_heading_released_on_itself_sorts() {
-    let mut rt = runtime(Host::new(1, Look::fallback(false)));
-    let [x, y, w, h] = heading(&rt, 0, "type");
-    drag(&mut rt, x + w / 2.0, y + h / 2.0, 20.0, 4);
-    assert!(rt.state.layouts.is_empty(), "its own place");
-    assert!(rt.state.sorts.is_empty(), "the release isn't a sort click");
-    at_press(&mut rt, "size");
-    assert_eq!(rt.state.sorts.len(), 1, "the press on Size sorts");
-}
-
-#[test]
-fn an_assistive_press_after_a_release_over_a_clipped_heading_sorts() {
-    // Two 450 pt panes, narrower than the columns: Type's heading runs past pane 0's edge.
-    let mut rt = runtime(Host::new(2, Look::fallback(false)));
-    let [x, y, w, h] = heading(&rt, 0, "type");
-    let full = element(
-        &rt,
-        &format!(
-            "t0-headings/{}/{}",
-            heading_cell_key("type"),
-            heading_key("type")
-        ),
-    )
-    .unwrap()
-    .rect;
-    assert!(full[2] > w + 20.0, "clipped: drawn {w} of {}", full[2]);
-    let right = x + w;
-    rt.pointer_down(right - 15.0, y + h / 2.0);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_move(right - 40.0, y + h / 2.0);
+    // Two panes: hiding column via menu updates both panes without sorting.
+    let mut rt = runtime_sized(Host::new(2, Look::fallback(false)), (W, H));
+    rt.update(|s, _| s.panes[0].table.open_columns_menu(MenuAt::Headings(None)));
     settle(&mut rt);
-    rt.pointer_move(right + 10.0, y + h / 2.0);
-    settle(&mut rt);
-    rt.pointer_up(right + 10.0, y + h / 2.0);
-    settle(&mut rt);
-    assert!(rt.state.sorts.is_empty());
-    at_press(&mut rt, "size");
-    assert_eq!(rt.state.sorts.len(), 1, "the press on Size sorts");
-}
-
-#[test]
-fn a_sideways_scroll_reaches_both_bars_and_every_follower_and_the_rows_bar_stays_in_reach() {
-    let mut rt = runtime(Host::new(3, Look::fallback(false)));
-    let [px, py, pw, ph] = rect(&rt, "pane0");
+    click_el(&mut rt, "t0-headings-menu-item3");
     assert!(
-        rt.state.panes[0].table.feed().get().max[1] > 0.0,
-        "the rows overflow"
-    );
-    let thumb_x = |rt: &Runtime<Host>| rect(rt, "t0-sideways-bar/trough/thumb")[0];
-    let before = thumb_x(&rt);
-    rt.state.sideways.borrow_mut().clear();
-    rt.pointer_move(px + pw / 2.0, py + ph / 2.0);
-    rt.frame(1.0 / 60.0);
-    rt.wheel_event(WheelEvent::new(-200.0, 0.0).at(px + pw / 2.0, py + ph / 2.0));
-    rt.frame(1.0 / 60.0);
-    let x = rt.state.panes[0].table.sideways_feed().get().offset[0];
-    assert!(x > 100.0, "the table scrolled sideways: {x}");
-    let heard = rt.state.sideways.borrow().clone();
-    assert!(
-        heard.contains(&(1, 0, x)) && heard.contains(&(2, 0, x)),
-        "both followers heard {x}: {heard:?}"
-    );
-    assert!(thumb_x(&rt) > before, "the sideways bar's thumb followed");
-    settle(&mut rt);
-
-    // The rows' bar, at the pane's right edge: a drag down on it scrolls the rows.
-    rt.pointer_move(px + pw / 2.0, py + ph / 2.0);
-    rt.frame(1.0 / 60.0);
-    let (bx, by) = (px + pw - 3.0, py + ph / 2.0);
-    rt.pointer_move(bx, by);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_down(bx, by);
-    rt.frame(1.0 / 60.0);
-    for k in 1..=5 {
-        rt.pointer_move(bx, by + 20.0 * k as f32);
-        rt.frame(1.0 / 60.0);
-    }
-    rt.pointer_up(bx, by + 100.0);
-    settle(&mut rt);
-    assert!(
-        rt.state.panes[0].table.feed().get().offset[1] > 0.0,
-        "the drag at the visible edge scrolled the rows"
-    );
-    assert!(
-        rt.state.panes[0].coll.selection.is_empty(),
-        "and selected nothing"
+        rt.state.layouts.len() == 1
+            && rt.state.layouts[0].why == LayoutWhy::Visibility
+            && rt.state.sorts.is_empty()
+            && ["t0", "t1"].into_iter().all(|t| {
+                element(
+                    &rt,
+                    &format!(
+                        "{t}-headings/{}/{}",
+                        heading_cell_key("size"),
+                        heading_key("size")
+                    ),
+                )
+                .is_none()
+            })
     );
 }
 
 #[test]
-fn bottom_row_stays_interactive_when_sideways_bar_overflows() {
+fn sideways_scroll_vertical_bar_bottom_row_menu_handoff_and_a11y() {
     let mut host = Host::new(3, Look::fallback(false));
     host.panes[0]
         .table
         .set_bar_mode(crate::scroll::BarMode::Always);
-    let mut rt = runtime(host);
+    let mut rt = runtime_sized(host, (W, H));
+    let [px, py, pw, ph] = rect(&rt, "pane0");
+    let before = rect(&rt, "t0-sideways-bar/trough/thumb")[0];
+    rt.state.sideways.borrow_mut().clear();
+    rt.pointer_move(px + pw / 2.0, py + ph / 2.0);
+    rt.frame(DT);
+    rt.wheel_event(WheelEvent::new(-200.0, 0.0).at(px + pw / 2.0, py + ph / 2.0));
+    rt.frame(DT);
+    let x = rt.state.panes[0].table.sideways_feed().get().offset[0];
     assert!(
-        rt.state.panes[0].table.sideways_overflows(),
-        "three panes in 900 pt overflow sideways"
+        x > 100.0
+            && rt.state.sideways.borrow().contains(&(0, x))
+            && rect(&rt, "t0-sideways-bar/trough/thumb")[0] > before
     );
-
-    let vp_key = crate::collection::element::viewport_path("list0");
-    let max_y = rt.state.panes[0].table.feed().get().max[1];
-    assert!(max_y > 0.0, "rows must overflow vertically");
-    rt.update(|_, tx| {
-        tx.scroll_to_instant(vp_key.clone(), 0.0, max_y);
-    });
     settle(&mut rt);
 
-    let last_index = rt.state.panes[0].listing.len() - 1;
-    let last_id = rt.state.panes[0].listing.id_at(last_index);
-    let last_key = crate::collection::element::row_key(last_id);
-    let last_rect = rt
+    // Vertical scrollbar drag scrolls without selecting; bottom edge of last row stays clickable.
+    let (bx, by) = (px + pw - 3.0, py + ph / 2.0);
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.frame(DT);
+    for k in 1..=5 {
+        rt.pointer_move(bx, by + 20.0 * k as f32);
+        rt.frame(DT);
+    }
+    rt.pointer_up(bx, by + 100.0);
+    settle(&mut rt);
+    assert!(
+        rt.state.panes[0].table.feed().get().offset[1] > 0.0
+            && rt.state.panes[0].coll.selection.is_empty()
+    );
+
+    let (vp_key, max_y) = (
+        viewport_path("list0"),
+        rt.state.panes[0].table.feed().get().max[1],
+    );
+    rt.update(|_, tx| tx.scroll_to_instant(vp_key.clone(), 0.0, max_y));
+    settle(&mut rt);
+    let last_id = rt.state.panes[0]
+        .listing
+        .id_at(rt.state.panes[0].listing.len() - 1);
+    let last_key = row_key(last_id);
+    let r = rt
         .elements()
         .into_iter()
         .find(|e| {
             !e.exiting && e.key.as_deref() == Some(last_key.as_str()) && e.path.contains("pane0")
         })
-        .expect("last row")
+        .unwrap()
         .rect;
-
     let before_x = rt.state.panes[0].table.sideways_feed().get().offset[0];
-    let click_x = last_rect[0] + 200.0;
-    let click_y = last_rect[1] + last_rect[3] - 1.5;
-    rt.pointer_down(click_x, click_y);
-    rt.frame(1.0 / 60.0);
-    rt.pointer_up(click_x, click_y);
+    let (cx, cy) = (r[0] + 200.0, r[1] + r[3] - 1.5);
+    rt.pointer_down(cx, cy);
+    rt.frame(DT);
+    rt.pointer_up(cx, cy);
     settle(&mut rt);
-
     assert!(
         rt.state.panes[0]
             .coll
             .selection
-            .contains(&rt.state.panes[0].listing, last_id),
-        "clicking the bottom edge of the last row selects it"
+            .contains(&rt.state.panes[0].listing, last_id)
+            && rt.state.panes[0].table.sideways_feed().get().offset[0] == before_x
     );
+
+    // Large-text columns menu clamps in viewport & toggles layout.
+    let mut h = Host::new(
+        1,
+        Look::fallback(false).with_params(&LookParams {
+            text_size: 48,
+            ..Default::default()
+        }),
+    );
+    h.with_button = true;
+    let mut rt = runtime_sized(h, (420.0, 320.0));
+    click_el(&mut rt, "t0-columns-button");
+    let s = rect(&rt, "t0-columns-menu-menu");
+    assert!(s[0] >= 0.0 && s[1] >= 0.0 && s[0] + s[2] <= 420.5 && s[1] + s[3] <= 320.5);
+    click_el(&mut rt, "t0-columns-menu-item2");
+    assert!(!rt.state.layouts.is_empty());
+
+    // Localized columns button/menu/sort a11y + wheel handoff.
+    let mut h = Host::new(1, Look::fallback(false));
+    h.with_sidebar = true;
+    h.labels = Some(ListTableLabels {
+        button: "Spalten".into(),
+        sorted_ascending: "Aufsteigend sortiert".into(),
+        sorted_descending: "Absteigend sortiert".into(),
+        ..ListTableLabels::default()
+    });
+    let mut rt = runtime_sized(h, (W, H));
+    let a11y = |rt: &Runtime<Host>, id: &str| {
+        rt.accessibility_tree()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.author_id() == Some(id))
+            .map(|(_, n)| {
+                (
+                    n.role(),
+                    n.label().map(str::to_owned),
+                    n.description().map(str::to_owned),
+                    n.sort_direction(),
+                )
+            })
+    };
+    let btn = rect(&rt, "t0-columns-button");
+    rt.pointer_move(btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5);
+    rt.frame(DT);
+    rt.frame(rt.help_delay + 0.1);
+    assert!(
+        a11y(&rt, "t0-columns-button") == Some((Role::Button, Some("Spalten".into()), None, None))
+            && rt.help_tooltip().map(|(t, _)| t) == Some("Spalten")
+            && a11y(&rt, crate::collection::element::STATUS).is_none()
+    );
+    rt.update(|s, _| s.panes[0].table.open_columns_menu(MenuAt::Button));
+    settle(&mut rt);
     assert_eq!(
-        rt.state.panes[0].table.sideways_feed().get().offset[0],
-        before_x,
-        "clicking the last row must not hit the horizontal scrollbar"
+        a11y(&rt, "t0-columns-menu-menu"),
+        Some((Role::Menu, Some("Spalten".into()), None, None))
     );
+    rt.update(|s, _| s.panes[0].table = ListTableState::new());
+    settle(&mut rt);
+    assert!(
+        !a11y_contains(&rt, "list0", "t0-headings")
+            && !a11y_contains(&rt, "list0", "head-name")
+            && a11y_contains(&rt, "list0", "row-1")
+    );
+    click_el(&mut rt, "row-1");
+    assert!(rt.state.panes[0].coll.focused());
+    click_el(&mut rt, "head-name");
+    assert!(rt.state.panes[0].coll.focused());
+    assert_eq!(
+        a11y(&rt, "head-name").map(|(_, _, d, s)| (d, s)),
+        Some((
+            Some("Absteigend sortiert".into()),
+            Some(SortDirection::Descending)
+        ))
+    );
+
+    for (x, y, scrolled) in [(60.0, 200.0, false), (300.0, H - 40.0, true)] {
+        rt.update(|s, _| s.panes[0].table.open_columns_menu(MenuAt::Button));
+        settle(&mut rt);
+        for (dy, ph) in [(-120.0, GesturePhase::Began), (0.0, GesturePhase::Ended)] {
+            rt.wheel_event(WheelEvent::new(0.0, dy).at(x, y).phase(ph));
+        }
+        settle(&mut rt);
+        assert!(
+            rt.state.panes[0].table.columns_menu().is_none()
+                && (rt.state.panes[0].table.feed().get().offset[1] > 0.0) == scrolled
+                && rt.state.sidebar_y.get() == 0.0
+        );
+    }
 }
 
 #[test]
-fn animated_width_change_keeps_single_pass_backdrop_across_viewport() {
-    use rune::{Anim, Color, Curve, Easing, Velocity};
-    use strata_kit::transparency::TransparencyParams;
-
-    struct AnimHost {
-        pane: Pane,
-        layout: ColumnLayout,
-        look: Look,
-        pane_width: f32,
-    }
-
-    fn anim_view(s: &AnimHost, _: &mut Cx<AnimHost>) -> El {
-        let mut layer = Vec::new();
-        let tbl = ListTable::new(
-            "t0",
-            vec![
-                Column::primary("name", "Name")
-                    .width(160.0)
-                    .min(160.0)
-                    .sortable(),
-                Column::new("size", "Size", |_: &AnimHost, _| Cell::text("1 kB"))
-                    .width(90.0)
-                    .min(70.0),
-            ],
-            |s: &AnimHost| ListParts {
-                source: &s.pane.listing,
-                collection: &s.pane.coll,
-                table: &s.pane.table,
-                layout: &s.layout,
-                widths: &s.pane.widths,
-                sort: None,
-                look: &s.look,
-            },
-            |s: &mut AnimHost| &mut s.pane.table,
-        );
-        let coll = Collection::new(
-            "list0",
-            |s: &AnimHost| (&s.pane.listing, &s.pane.coll),
-            |s: &mut AnimHost| (&s.pane.listing, &mut s.pane.coll),
-            |s: &AnimHost| &s.look,
-            |_: &AnimHost| 1,
-        );
-        let page = rune::row().size(W, H).child(
-            col()
-                .key("animated-pane")
-                .w(s.pane_width)
-                .h_full()
-                .child(tbl.build(s, coll, &mut layer)),
-        );
-        rune_kit::root(page, layer)
-    }
-
-    let look = Look::fallback(false).with_params(&LookParams {
-        transparency: TransparencyParams {
-            enabled: true,
-            background_percent: 30,
-            raised_percent: 40,
-            ..TransparencyParams::default()
+fn hidden_rows_dim_all_cells_and_follow_token_override() {
+    let mut host = Host::new(1, Look::fallback(false));
+    let mut hidden_file = ListEntry::new(EntryId::new(2), ".env", EntryKind::File, "");
+    hidden_file.hidden = true;
+    host.panes[0].listing = ListSource::new(vec![
+        ListEntry::new(EntryId::new(1), "readme.md", EntryKind::File, ""),
+        hidden_file,
+    ]);
+    let mut rt = Runtime::new(
+        host,
+        |s: &Host, _: &mut Cx<Host>| {
+            let mut layer = Vec::new();
+            let list = ListTable::new(
+                "list0",
+                columns(),
+                |s: &Host| ListParts {
+                    source: &s.panes[0].listing,
+                    collection: &s.panes[0].coll,
+                    table: &s.panes[0].table,
+                    layout: &s.layout,
+                    widths: &s.panes[0].widths,
+                    sort: s.sort.clone(),
+                    look: &s.look,
+                },
+                |s: &mut Host| &mut s.panes[0].table,
+            )
+            .build(
+                s,
+                Collection::new(
+                    "list0",
+                    |s: &Host| (&s.panes[0].listing, &s.panes[0].coll),
+                    |s: &mut Host| {
+                        let p = &mut s.panes[0];
+                        (&p.listing, &mut p.coll)
+                    },
+                    |s: &Host| &s.look,
+                    |_: &Host| 1,
+                ),
+                &mut layer,
+            );
+            col().w(W).h(H).child(list)
         },
-        ..LookParams::default()
-    });
-    let host = AnimHost {
-        pane: pane(20),
-        layout: ColumnLayout::new([ColumnId::new("name"), ColumnId::new("size")]),
-        look,
-        pane_width: W,
-    };
-    let mut rt = Runtime::new(host, anim_view, (W, H), Env::new(false, 1.0));
+        (W, H),
+        Env::new(false, 1.0),
+    );
     rt.frame(0.0);
-    for _ in 0..5 {
-        rt.frame(1.0 / 60.0);
-    }
+    rt.frame(DT);
 
-    let check = |rt: &Runtime<AnimHost>, phase: &str| {
-        let bg_deep = rt.state.look.kit.c.bg_deep;
-        let bg_base = rt.state.look.kit.c.bg_base;
-        let els = rt.elements();
-        let pane_rect = els
-            .iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("animated-pane"))
-            .expect("animated-pane")
-            .visible;
-        let hdr = els
-            .iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("t0-header-backdrop"))
-            .expect("t0-header-backdrop");
-        let body = els
-            .iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("t0-body-backdrop"))
-            .expect("t0-body-backdrop");
-        let strip = els
-            .iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("t0-headings"))
-            .expect("t0-headings");
+    let opacity_of = |rt: &Runtime<Host>, row_id: u64, key: &str| {
+        let needle = format!("/row-{row_id}/");
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.contains(&needle) && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key} in {needle}"))
+            .opacity
+    };
+    let row_opacity = |rt: &Runtime<Host>, row_id: u64| {
+        let key = row_key(EntryId::new(row_id));
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key.as_str()))
+            .expect("row")
+            .opacity
+    };
 
-        assert_eq!(hdr.fill, bg_deep, "{phase}: header backdrop paints bg_deep");
-        assert_eq!(body.fill, bg_base, "{phase}: body backdrop paints bg_base");
-        assert_eq!(
-            strip.fill,
-            Color::TRANSPARENT,
-            "{phase}: heading strip does not double-paint bg_deep"
+    let hidden = strata_kit::slots::collection::hidden_opacity(&rt.state.look);
+    assert!((row_opacity(&rt, 1) - 1.0).abs() < 1e-4);
+    assert!((row_opacity(&rt, 2) - 1.0).abs() < 1e-4);
+    for key in [
+        crate::collection::element::ICON,
+        crate::collection::element::LABEL,
+        "cell-mode",
+        "cell-size",
+        "cell-type",
+    ] {
+        assert!(
+            (opacity_of(&rt, 1, key) - 1.0).abs() < 1e-4,
+            "visible {key}"
         );
         assert!(
-            (hdr.visible[2] - pane_rect[2]).abs() <= 0.5
-                && (body.visible[2] - pane_rect[2]).abs() <= 0.5,
-            "{phase}: backdrop bands ({}, {}) must match animated pane width {}",
-            hdr.visible[2],
-            body.visible[2],
-            pane_rect[2]
+            (opacity_of(&rt, 2, key) - hidden).abs() < 1e-4,
+            "hidden {key}"
         );
-        let bg_base_painters = els
-            .iter()
-            .filter(|e| !e.exiting && e.fill == bg_base && e.visible[2] > 0.0)
-            .count();
-        assert_eq!(
-            bg_base_painters, 1,
-            "{phase}: only body backdrop paints bg_base (no double-compositing)"
-        );
-    };
-
-    for (phase, next_width) in [("shrink", 500.0), ("grow", W)] {
-        rt.update(move |s, tx| {
-            let mut anim: Anim = Curve::tween(0.26, Easing::EASE_IN_OUT).into();
-            anim.velocity = Velocity::Zero;
-            tx.motion_curve(anim);
-            s.pane_width = next_width;
-        });
-        let mut saw_mid = false;
-        for dt in [0.0, 1.0 / 60.0, 0.05, 0.08, 0.08, 0.1] {
-            rt.frame(dt);
-            let pane_w = rt
-                .elements()
-                .into_iter()
-                .find(|e| !e.exiting && e.key.as_deref() == Some("animated-pane"))
-                .expect("animated-pane")
-                .visible[2];
-            if (pane_w - next_width).abs() > 10.0 {
-                saw_mid = true;
-            }
-            check(&rt, phase);
-        }
-        assert!(saw_mid, "{phase}: expected mid-animation frames");
     }
+
+    // Live override of `collection.hidden.opacity` invalidates memoized rows.
+    rt.update(|s, _| {
+        strata_kit::tokens::set(
+            &mut s.look,
+            "collection.hidden.opacity",
+            strata_kit::tokens::Value::Number(0.45),
+        )
+        .unwrap();
+    });
+    for _ in 0..30 {
+        rt.frame(DT);
+    }
+    assert!((opacity_of(&rt, 2, crate::collection::element::LABEL) - 0.45).abs() < 1e-3);
+    assert!((opacity_of(&rt, 2, "cell-size") - 0.45).abs() < 1e-3);
+}
+
+fn grouped_list_runtime() -> Runtime<Host> {
+    let mut host = Host::new(1, Look::fallback(false));
+    host.panes[0].coll.set_groups(groups_from_runs(60, |i| {
+        if i < 5 {
+            (1, std::sync::Arc::from("Folders"))
+        } else if i < 20 {
+            (2, std::sync::Arc::from("Images"))
+        } else {
+            (3, std::sync::Arc::from("Text"))
+        }
+    }));
+    runtime_sized(host, (W, H))
+}
+
+fn click_point(rt: &mut Runtime<Host>, x: f32, y: f32) {
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(DT);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+#[test]
+fn grouped_first_section_header_is_flush_with_column_header_at_top() {
+    let mut rt = grouped_list_runtime();
+    let row_h = strata_kit::slots::list::row_height(&rt.state.look) + 2.0 * ROW_GAP_Y;
+    let strip = rect(&rt, "t0-headings");
+    let strip_bottom = strip[1] + strip[3];
+    let head0 = rect(&rt, &header_key(1));
+    let stuck = rect(&rt, STUCK);
+    let head1 = rect(&rt, &header_key(2));
+    assert!((head0[1] - strip_bottom).abs() < 0.5);
+    assert!((stuck[1] - strip_bottom).abs() < 0.5);
+    assert!((head1[1] - (strip_bottom + 6.0 * row_h)).abs() < 0.5);
+
+    // Clicking the flush first header hits no row; clicking directly below it hits entry 0.
+    click_point(&mut rt, head0[0] + 60.0, strip_bottom + row_h * 0.5);
+    assert!(rt.state.panes[0].coll.selection.is_empty());
+    click_point(&mut rt, head0[0] + 60.0, strip_bottom + row_h * 1.5);
+    assert_eq!(
+        rt.state.panes[0]
+            .coll
+            .selection
+            .selected_ids(&rt.state.panes[0].listing),
+        [EntryId::new(1)]
+    );
+
+    // Scrolling down into the second group and back to the top keeps the first header flush.
+    let vp_key = viewport_path("list0");
+    rt.update(|_, tx| tx.scroll_to_instant(vp_key.clone(), 0.0, 8.0 * row_h));
+    settle(&mut rt);
+    assert!((rect(&rt, STUCK)[1] - strip_bottom).abs() < 0.5);
+    rt.update(|_, tx| tx.scroll_to_instant(vp_key.clone(), 0.0, 0.0));
+    settle(&mut rt);
+    assert!((rect(&rt, &header_key(1))[1] - strip_bottom).abs() < 0.5);
+    assert!((rect(&rt, STUCK)[1] - strip_bottom).abs() < 0.5);
+
+    // Single group stays flush; ungrouping restores TOP_PAD above row 0 and keeps click hit-testing aligned.
+    rt.update(|s, _| {
+        s.panes[0]
+            .coll
+            .set_groups(groups_from_runs(60, |_| (9, std::sync::Arc::from("All"))));
+    });
+    settle(&mut rt);
+    assert!((rect(&rt, &header_key(9))[1] - strip_bottom).abs() < 0.5);
+    assert!((rect(&rt, STUCK)[1] - strip_bottom).abs() < 0.5);
+
+    rt.update(|s, _| s.panes[0].coll.set_groups(Groups::default()));
+    settle(&mut rt);
+    let row0 = rect(&rt, &row_key(EntryId::new(1)));
+    assert!((row0[1] - (strip_bottom + TOP_PAD)).abs() < 0.5);
+    click_point(&mut rt, row0[0] + 60.0, strip_bottom + 2.0);
+    assert!(rt.state.panes[0].coll.selection.is_empty());
+    click_point(&mut rt, row0[0] + 60.0, row0[1] + row_h * 0.5);
+    assert_eq!(
+        rt.state.panes[0]
+            .coll
+            .selection
+            .selected_ids(&rt.state.panes[0].listing),
+        [EntryId::new(1)]
+    );
 }

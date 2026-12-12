@@ -3,10 +3,10 @@
 //! [`LocationBarState`]: the bar's state, held by the host and reached by accessor.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use rune::{TextEdit, Tx};
+use rune::{ScrollPos, ScrollSource, TextEdit, Tx};
 
 use super::completion::{Command, Completion, Out};
 use super::data::{Candidate, Completions};
@@ -18,6 +18,47 @@ use crate::scroll::{Bar, ScrollFeed};
 pub const COPIED_FOR: f64 = 2.0;
 
 pub const SPRING_DELAY: f64 = 0.75;
+
+/// Within this many points of `max[0]`, the crumb strip counts as pinned to its end edge.
+const END_EPS: f32 = 1.0;
+
+/// Tracks whether the breadcrumb strip is pinned to its end edge so narrowing the viewport
+/// (or growing the content) keeps the active crumb visible without disturbing manual scrolls.
+#[derive(Clone, Debug)]
+pub(crate) struct EndPin(Rc<Cell<bool>>);
+
+impl Default for EndPin {
+    fn default() -> Self {
+        Self(Rc::new(Cell::new(true)))
+    }
+}
+
+impl EndPin {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.0.get()
+    }
+
+    pub fn pin(&self) {
+        self.0.set(true);
+    }
+
+    /// Updates pinned state from a scroll-offset report.
+    ///
+    /// Layout and resize reports carry `ScrollSource::None` (where `max` grows before the
+    /// layout handler can follow it), so they never unpin an already-pinned strip; they still
+    /// re-pin once the whole trail fits or rests at its end edge.
+    pub fn observe(&self, pos: ScrollPos) {
+        if pos.max[0] <= 0.5 || pos.offset[0] >= pos.max[0] - END_EPS {
+            self.0.set(true);
+        } else if pos.source != ScrollSource::None {
+            self.0.set(false);
+        }
+    }
+}
 
 #[must_use = "route the intents as the bar's own"]
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,11 +113,20 @@ pub struct LocationBarState {
     spring: Option<Spring>,
     /// When "Path copied" showed, on `Tx::clock`.
     copied: Option<f64>,
+    /// Where the press that opened the entry from the crumbs' empty space began, in window points.
+    space_press: Option<(f32, f32)>,
+    /// The press being observed landed on the completion popup, whose observer runs before the
+    /// entry's (Rune notifies the topmost first).
+    popup_press: bool,
     reveal: bool,
     /// Navigations so far: the crumb row's key, so each new trail mounts afresh.
     trail_generation: u64,
+    /// Last laid-out width of the breadcrumb viewport, used to bound the current crumb.
+    strip_width: f32,
     pub(crate) feed: ScrollFeed,
+    pub(crate) pin: EndPin,
     pub(crate) bar: Bar,
+    pub(crate) quiet_scroll: Rc<Cell<bool>>,
     pub(crate) handler: HandlerSlot,
 }
 
@@ -113,10 +163,15 @@ impl Default for LocationBarState {
             drop: None,
             spring: None,
             copied: None,
+            space_press: None,
+            popup_press: false,
             reveal: true,
             trail_generation: 0,
+            strip_width: 0.0,
             feed: ScrollFeed::new(),
+            pin: EndPin::new(),
             bar: Bar::new(),
+            quiet_scroll: Rc::new(Cell::new(false)),
             handler: HandlerSlot::default(),
         }
     }
@@ -196,6 +251,7 @@ impl LocationBarState {
     pub fn begin_edit(&mut self, text: &str) -> Polled {
         let mut out = Polled::changed();
         self.menu = None;
+        self.space_press = None;
         if self.editing {
             self.edit.set_selection(0, self.edit.text.len());
             self.edit.break_history_group();
@@ -236,6 +292,7 @@ impl LocationBarState {
 
     pub fn navigated(&mut self) -> Polled {
         self.reveal = true;
+        self.pin.pin();
         self.trail_generation = self.trail_generation.wrapping_add(1);
         self.spring = None;
         self.drop = None;
@@ -375,6 +432,43 @@ impl LocationBarState {
         self.copied = Some(now);
     }
 
+    /// Opens the entry on the press, as Rune's press observers see no release;
+    /// [`Self::space_moved`] closes it again if the press turns into a window drag.
+    pub(crate) fn begin_space_edit(&mut self, text: &str, x: f32, y: f32) -> Polled {
+        let out = self.begin_edit(text);
+        self.space_press = Some((x, y));
+        out
+    }
+
+    pub(crate) fn space_moved(&mut self, x: f32, y: f32, pressing: bool) -> Polled {
+        if !pressing {
+            self.space_press = None;
+            return Polled::default();
+        }
+        let dragging = self.space_press.is_some_and(|(px, py)| {
+            (x - px).abs() >= rune::drag_out::DRAG_THRESHOLD
+                || (y - py).abs() >= rune::drag_out::DRAG_THRESHOLD
+        });
+        if self.editing && dragging {
+            return self.cancel();
+        }
+        Polled::default()
+    }
+
+    pub(crate) fn set_popup_press(&mut self, inside: bool) {
+        self.popup_press = inside;
+    }
+
+    /// A primary press anywhere in the window: outside the entry and its popup, it cancels the edit.
+    pub(crate) fn outside_press(&mut self, inside_entry: bool) -> Polled {
+        self.space_press = None;
+        let inside_popup = std::mem::take(&mut self.popup_press);
+        if !self.editing || inside_entry || inside_popup {
+            return Polled::default();
+        }
+        self.cancel()
+    }
+
     pub(crate) fn drag_over(
         &mut self,
         index: usize,
@@ -425,9 +519,30 @@ impl LocationBarState {
         self.trail_generation
     }
 
+    pub(crate) fn strip_width(&self) -> f32 {
+        self.strip_width
+    }
+
+    pub(crate) fn set_strip_width(&mut self, width: f32) -> bool {
+        if !width.is_finite() || width <= 0.0 || (self.strip_width - width).abs() <= 0.5 {
+            return false;
+        }
+        self.strip_width = width;
+        true
+    }
+
     /// Whether the crumbs should scroll to their end the next time they lay out, and forgets it.
     pub(crate) fn take_reveal(&mut self) -> bool {
         std::mem::take(&mut self.reveal)
+    }
+
+    /// Whether the strip is pinned to its end edge and currently lags behind `max[0]`.
+    pub(crate) fn should_follow_end(&self) -> bool {
+        if !self.pin.is_pinned() {
+            return false;
+        }
+        let pos = self.feed.get();
+        pos.max[0] > 0.5 && pos.offset[0] < pos.max[0] - END_EPS
     }
 
     fn apply(&mut self, out: Out) -> Polled {
@@ -460,7 +575,10 @@ impl LocationBarState {
         self.edit.focused = false;
         self.edit.cancel_composition();
         self.reveal = true;
+        self.pin.pin();
         self.menu = None;
+        self.space_press = None;
+        self.popup_press = false;
         self.completion.clear()
     }
 }

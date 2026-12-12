@@ -1,5 +1,5 @@
 use super::bin::{Bins, Show};
-use super::{CpuPainter, HalfRounding, Pixels, Scene, Target, drift, paint};
+use super::{CpuPainter, Pixels, Scene, Target, drift, paint};
 use crate::color::Color;
 use crate::pixels::ImageAtlas;
 use crate::render::{
@@ -68,8 +68,7 @@ fn many_backdrop_blurs_match_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
-    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
+    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let bins = Bins::of(&scene);
     assert_eq!(bins.blurs.len(), count, "CPU boot must blur every backdrop blur record");
 
@@ -81,6 +80,58 @@ fn many_backdrop_blurs_match_gpu() {
         Pixels::bgra(&gpu_px, w, h, w as usize * 4),
     );
     assert_eq!(d.over_two, 0, "CPU and GPU backdrop blur frames drifted: {d:?}");
+}
+
+#[test]
+fn translucent_backdrop_blur_matches_gpu() {
+    let (w, h) = (160u32, 80u32);
+    let alpha = 0.82f32;
+    let clear = [0.0; 4];
+    let mut instances = Vec::new();
+    for x in (0..w).step_by(4) {
+        let color = if (x / 4) % 2 == 0 {
+            Color { r: 0.0, g: 0.0, b: 0.0, a: alpha }.premul_srgb(1.0)
+        } else {
+            Color { r: 1.0, g: 1.0, b: 1.0, a: alpha }.premul_srgb(1.0)
+        };
+        instances.push(rect([x as f32, 0.0, 4.0, h as f32], color, NO_CLIP));
+    }
+    instances.push(Instance {
+        rect: [24.0, 16.0, 112.0, 48.0],
+        radii: [12.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    });
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
+    let mut cpu_px = vec![0u8; (w * h * 4) as usize];
+    paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints translucent backdrop blur");
+    let gpu_px = render_gpu_bgra(&gpu, &instances, (w, h), clear);
+    let d = drift(
+        Pixels::bgra(&cpu_px, w, h, w as usize * 4),
+        Pixels::bgra(&gpu_px, w, h, w as usize * 4),
+    );
+    assert!(d.max <= 2, "CPU and GPU translucent backdrop blur drifted: {d:?} (worst: {:?})",
+        (0..h).flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let i = ((y * w + x) * 4) as usize;
+                let m = (0..4).map(|c| cpu_px[i + c].abs_diff(gpu_px[i + c])).max().unwrap();
+                (m, x, y, &cpu_px[i..i + 4], &gpu_px[i..i + 4])
+            })
+            .max_by_key(|t| t.0));
+    let expected_a = (alpha * 255.0).round() as i32;
+    let (mut min_r, mut max_r) = (255u8, 0u8);
+    for x in 44..116 {
+        let i = ((40 * w + x) * 4) as usize;
+        min_r = min_r.min(cpu_px[i + 2]);
+        max_r = max_r.max(cpu_px[i + 2]);
+        assert!((cpu_px[i + 3] as i32 - expected_a).abs() <= 2, "CPU alpha drifted at {x}: {}", cpu_px[i + 3]);
+    }
+    assert!(max_r - min_r <= 3, "CPU translucent backdrop blur leaked stripes: spread={}", max_r - min_r);
 }
 
 #[test]
@@ -134,8 +185,7 @@ fn scissor_clipped_layer_flattens_and_matches_gpu() {
         Instance::end_layer(),
     ];
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
-    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
+    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints flat scissor layers");
     let gpu_px = render_gpu_bgra(&gpu, &instances, (w, h), clear);
@@ -202,8 +252,7 @@ fn plus_lighter_overlapping_opaque_rects_match_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
-    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
+    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints PlusLighter layers");
     let gpu_px = render_gpu_bgra(&gpu, &instances, (w, h), clear);
@@ -248,6 +297,7 @@ fn plus_lighter_turned_and_scaled_layers_saturate_before_interpolation() {
         renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
+    #[allow(clippy::type_complexity)]
     let max_diff = |a: &[u8], b: &[u8]| -> (u8, Option<(u32, u32, [u8; 4], [u8; 4])>) {
         let mut max_d = 0u8;
         let mut worst = None;
@@ -922,7 +972,7 @@ fn transparent_cpu_painter_matches_gpu_corpus_and_premultiplied_bgra_invariant()
     assert_eq!(&cpu_px[0..4], &[0, 0, 0, 0], "untouched overlay pixel must clear to zero alpha");
     // 2. Every pixel must satisfy the premultiplied BGRA invariant required by ULW_ALPHA.
     let mut non_zero = 0usize;
-    for px in cpu_px.chunks_exact(4) {
+    for px in cpu_px.as_chunks::<4>().0 {
         assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "premultiplied BGRA violated: {px:?}");
         if px[3] > 0 { non_zero += 1; }
     }
@@ -930,13 +980,6 @@ fn transparent_cpu_painter_matches_gpu_corpus_and_premultiplied_bgra_invariant()
 
     // 3. Compare against Rune's GPU renderer on the exact same instances/atlas/images.
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4])
-        .lcd(false)
-        .srgb_blend(true)
-        .half_rounding(half);
-    painter.forget();
-    painter.paint(&scene, &mut Target::new(&mut cpu_px, w, h)).expect("re-paint with vendor half rounding");
 
     let format = wgpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);

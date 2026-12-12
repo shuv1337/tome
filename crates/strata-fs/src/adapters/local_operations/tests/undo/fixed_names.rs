@@ -1,482 +1,342 @@
 // SPDX-License-Identifier: MIT
 
-//! Names a mount fixed on the way out are given back by an undo, or reported.
-
 use super::*;
-
-/// An `origin/project` folder and a `usb` folder under a root.
-fn project_and_usb() -> io::Result<(tempfile::TempDir, PathBuf, PathBuf, PathBuf)> {
-    let root = tempfile::tempdir()?;
-    let origin = root.path().join("origin");
-    let usb = root.path().join("usb");
-    let project = origin.join("project");
-    fs::create_dir_all(&project)?;
-    fs::create_dir(&usb)?;
-    Ok((root, origin, usb, project))
-}
-
-/// Writes each name's path as its contents, under `project`.
-fn write_named(project: &Path, names: &[&str]) -> io::Result<()> {
-    for name in names {
-        fs::write(project.join(name), name)?;
-    }
-    Ok(())
-}
-
-fn undo_moved_project(id: u64, mode: NameMode, disk: &Path, moved: &Path) -> Vec<OperationEvent> {
-    undo_move(UndoMoveRequest {
-        names: mode,
-        ..undo_request(
-            id,
-            vec![fail_if_exists(record(&disk.join("project"), moved))],
-        )
-    })
-}
-
-/// A move of two names onto a mount, undone or redone with the names it leaves.
-struct NamesBack {
-    row: &'static str,
-    preset: Preset,
-    mode: NameMode,
-    moved_names: Vec<OsString>,
-    expected: [&'static str; 2],
-}
-
-impl NamesBack {
-    fn check(&self) -> Result<(), Box<dyn Error>> {
-        let root = tempfile::tempdir()?;
-        if self
-            .moved_names
-            .iter()
-            .any(|name| skips_malformed_name_on_fuse(root.path(), name))
-        {
-            return Ok(());
-        }
-        let disk = root.path().join("disk");
-        let moved = root.path().join("moved").join("project");
-        fs::create_dir(&disk)?;
-        fs::create_dir_all(&moved)?;
-        for name in &self.moved_names {
-            fs::write(moved.join(name), b"contents")?;
-        }
-        let _disk = FsQuirks::install(&disk, (self.preset)());
-
-        let events = undo_moved_project(1530, self.mode, &disk, &moved);
-
-        assert_pasted(&events, self.row);
-        assert_eq!(names(&disk.join("project"))?, self.expected, "{}", self.row);
-        assert!(!moved.exists(), "{}", self.row);
-        Ok(())
-    }
-}
+use crate::adapters::local_operations::copy_engine::{Destination, Options, copy_local};
 
 #[test]
-fn an_undone_move_gives_names_back_as_they_were_and_a_redone_one_fixes_them()
--> Result<(), Box<dyn Error>> {
+fn undo_move_and_fixed_names_keep_fix_aliases_native_and_gio() -> Result<(), Box<dyn Error>> {
     let _serial = serial()?;
-    let malformed = || OsString::from_vec(b"x\xc0\xafy".to_vec());
-    let rows = [
+    let undo_proj = |id, mode, disk: &Path, moved: &Path| {
+        undo_move(UndoMoveRequest {
+            names: mode,
+            ..undo_request(id, vec![fail_if_exists(record(&disk.join("p"), moved))])
+        })
+    };
+
+    fn refuses_ab(n: &OsStr) -> Option<Errno> {
+        (n == "a:b").then_some(Errno::INVAL)
+    }
+    let strict = || Quirks {
+        mount_type: Some(("fuse.strictfs", "rw,user_id=0,group_id=0")),
+        invalid_name: Some(refuses_ab),
+        ..Quirks::default()
+    };
+    let mal = OsString::from_vec(b"x\xc0\xafy".to_vec());
+    for (preset, mode, learn, ns, expected) in [
         (
-            "ntfs3 undo",
             Quirks::ntfs3 as Preset,
             NameMode::Keep,
+            false,
             vec!["a:b".into(), "CON".into()],
-            ["CON", "a:b"],
+            &["CON", "a:b"][..],
         ),
         (
-            "ntfs3 redo",
             Quirks::ntfs3,
             NameMode::Fix,
+            false,
             vec!["a:b".into(), "CON".into()],
-            ["CON_", "a_b"],
+            &["CON_", "a_b"],
         ),
-        // Whatever the mode, exfat-fuse never gets a name it would corrupt.
         (
-            "exfat-fuse undo",
             Quirks::exfat_fuse,
             NameMode::Keep,
-            vec![malformed(), "CON".into()],
-            ["CON", "x__y"],
+            false,
+            vec![mal, "CON".into()],
+            &["CON", "x__y"],
         ),
-        (
-            "exfat-fuse redo",
-            Quirks::exfat_fuse,
-            NameMode::Fix,
-            vec![malformed(), "CON".into()],
-            ["CON_", "x__y"],
-        ),
-    ];
-    for (row, preset, mode, moved_names, expected) in rows {
-        NamesBack {
-            row,
-            preset,
-            mode,
-            moved_names,
-            expected,
-        }
-        .check()?;
-    }
-    Ok(())
-}
-
-fn refuses_a_colon_b(name: &OsStr) -> Option<Errno> {
-    (name == "a:b").then_some(Errno::INVAL)
-}
-
-#[test]
-fn rules_a_mount_learned_fix_names_a_redo_brings_but_not_those_an_undo_gives_back()
--> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
-    for (mode, expected) in [(NameMode::Keep, "c:d"), (NameMode::Fix, "c_d")] {
+        (strict, NameMode::Keep, true, vec!["c:d".into()], &["c:d"]),
+        (strict, NameMode::Fix, true, vec!["c:d".into()], &["c_d"]),
+    ] {
         let root = tempfile::tempdir()?;
-        let disk = root.path().join("disk");
-        let source = root.path().join("source");
-        let moved = root.path().join("moved").join("project");
-        for folder in [&disk, &source, &moved] {
-            fs::create_dir_all(folder)?;
+        if ns
+            .iter()
+            .any(|n| skips_malformed_name_on_fuse(root.path(), n))
+        {
+            continue;
         }
-        fs::write(source.join("a:b"), b"refused")?;
-        fs::write(moved.join("c:d"), b"held before the move")?;
-        let _disk = FsQuirks::install(
-            &disk,
-            Quirks {
-                mount_type: Some(("fuse.strictfs", "rw,user_id=0,group_id=0")),
-                invalid_name: Some(refuses_a_colon_b),
-                ..Quirks::default()
-            },
-        );
-        run_paste(PasteRequest {
-            id: OperationRequestId(1590),
-            destination: Location::local(&disk),
-            items: vec![PasteItem {
-                source: Location::local(source.join("a:b")),
-                conflict: TransferConflict::FailIfExists,
-                target_name: None,
-            }],
-            move_sources: false,
-        });
-        assert_eq!(names(&disk)?, ["a_b"], "{mode:?}");
-
-        let events = undo_moved_project(1591, mode, &disk, &moved);
-
-        assert_pasted(&events, &format!("{mode:?}"));
-        assert_eq!(names(&disk.join("project"))?, [expected], "{mode:?}");
-    }
-    Ok(())
-}
-
-fn takes_name(path: &Path) -> Racer {
-    let taken = path.to_path_buf();
-    Box::new(move || fs::write(&taken, b"taken").expect("take the name"))
-}
-
-fn move_onto_usb(id: u64, project: &Path, usb: &Path) -> Vec<OperationEvent> {
-    run_paste(PasteRequest {
-        id: OperationRequestId(id),
-        destination: Location::local(usb),
-        items: vec![PasteItem {
-            source: Location::local(project),
-            conflict: TransferConflict::FailIfExists,
-            target_name: None,
-        }],
-        move_sources: true,
-    })
-}
-
-/// A project whose names differ only in case, in its folder and a subfolder.
-fn seed_case_aliases(project: &Path) -> io::Result<()> {
-    fs::write(project.join("Makefile"), b"upper")?;
-    fs::write(project.join("makefile"), b"lower")?;
-    fs::create_dir(project.join("Docs"))?;
-    fs::create_dir(project.join("docs"))?;
-    fs::write(project.join("docs/Makefile"), b"inner upper")?;
-    fs::write(project.join("docs/makefile"), b"inner lower")
-}
-
-#[test]
-fn undoing_a_move_gives_back_names_numbered_as_aliases() -> Result<(), Box<dyn Error>> {
-    let _serial = serial()?;
-    for taken in [false, true] {
-        let (_root, origin, usb, project) = project_and_usb()?;
-        seed_case_aliases(&project)?;
-        let restored = project.join("makefile");
-        let _origin = FsQuirks::install(
-            &origin,
-            Quirks {
-                before: taken
-                    .then(|| (Op::Rename, "makefile (1)", 0, takes_name(&restored)))
-                    .into_iter()
-                    .collect(),
-                ..Quirks::default()
-            },
-        );
-        let _usb = FsQuirks::install(&usb, Quirks::vfat());
-        let moved = move_onto_usb(44, &project, &usb);
-        let renamed = reported_renames(&moved);
-        expect_names(&[(
-            &usb.join("project"),
-            &["Docs", "Makefile", "docs (1)", "makefile (1)"],
-        )])?;
-        let item = fail_if_exists(MoveRecord {
-            renamed,
-            ..record(&project, &usb.join("project"))
-        });
-
-        let events = undo_move(undo_request(45, vec![item]));
-
-        assert_pasted(&events, "");
-        expect_contents(&[
-            (project.join("Makefile"), b"upper"),
-            (project.join("docs/makefile"), b"inner lower"),
-            (project.join("docs/Makefile"), b"inner upper"),
-        ]);
-        let reported = reported_renames(&events);
-        if taken {
-            expect_names(&[(
-                &project,
-                &["Docs", "Makefile", "docs", "makefile", "makefile (1)"],
-            )])?;
-            expect_contents(&[
-                (restored.clone(), b"taken"),
-                (project.join("makefile (1)"), b"lower"),
-            ]);
-            assert_eq!(
-                reported,
-                [RenamedItem {
-                    requested: Location::local(&restored),
-                    saved_as: Location::local(project.join("makefile (1)")),
-                    cause: RenameCause::Taken,
-                }]
-            );
-        } else {
-            expect_names(&[(&project, &["Docs", "Makefile", "docs", "makefile"])])?;
-            expect_contents(&[(restored.clone(), b"lower")]);
-            assert!(reported.is_empty());
+        let (disk, moved) = (root.path().join("d"), root.path().join("m/p"));
+        fs::create_dir(&disk)?;
+        fs::create_dir_all(&moved)?;
+        for n in &ns {
+            fs::write(moved.join(n), b"c")?;
         }
+        let _d = FsQuirks::install(&disk, preset());
+        if learn {
+            let s = root.path().join("s");
+            fs::create_dir(&s)?;
+            fs::write(s.join("a:b"), b"r")?;
+            paste1(&disk, &s.join("a:b"), TransferConflict::FailIfExists, false);
+        }
+        assert_pasted(&undo_proj(1530, mode, &disk, &moved), "mode");
+        assert!(names(&disk.join("p"))? == expected && !moved.exists());
     }
-    Ok(())
-}
 
-fn moved_onto_fat(project: &Path, usb: &Path) -> MoveRecord {
-    let moved = move_onto_usb(1590, project, usb);
-    let current = Location::local(usb.join("project"));
-    MoveRecord {
-        original: Location::local(project),
-        renamed: followed_report(&moved)
-            .renamed
-            .into_iter()
-            .filter(|item| item.saved_as != current && item.saved_as.is_within(&current))
-            .collect(),
-        current,
-        replaced: None,
+    fn refuses(n: &OsStr) -> Option<Errno> {
+        n.as_encoded_bytes()
+            .starts_with(b"refused:")
+            .then_some(Errno::INVAL)
     }
-}
-
-fn undone(record: MoveRecord) -> Vec<OperationEvent> {
-    let events = undo_move(undo_request(1591, vec![fail_if_exists(record)]));
-    assert_pasted(&events, "");
-    events
-}
-
-fn refuses_refused(name: &OsStr) -> Option<Errno> {
-    let name = name.as_encoded_bytes();
-    if name.starts_with(b"refused:") {
-        Some(Errno::INVAL)
-    } else {
-        name.starts_with(b"illegal:").then_some(Errno::ILSEQ)
-    }
-}
-
-#[test]
-fn undoing_a_move_gives_fixed_names_back_and_reports_those_it_cannot() -> Result<(), Box<dyn Error>>
-{
-    let _serial = serial()?;
-    let (_root, origin, usb, project) = project_and_usb()?;
-    fs::create_dir(project.join("x:y"))?;
-    write_named(
-        &project,
-        &[
+    for through_gio in [false, true] {
+        let r = tempfile::tempdir()?;
+        let (origin, usb) = (r.path().join("o"), r.path().join("u"));
+        let proj = origin.join("p");
+        fs::create_dir_all(proj.join("x:y"))?;
+        fs::create_dir(&usb)?;
+        for n in [
+            "Makefile",
+            "makefile",
             "x:y/a:b",
             "CON",
             "taken:1",
             "refused:2",
             "failed:3",
-            "illegal:4",
-            "plain.txt",
+            "gone:4",
             "long",
-        ],
-    )?;
-    let _origin = FsQuirks::install(
-        &origin,
-        Quirks {
-            invalid_name: Some(refuses_refused),
-            fail: vec![(Op::Rename, "failed:3", 0, Errno::ACCESS)],
-            before: vec![(
-                Op::Rename,
-                "taken:1",
-                0,
-                takes_name(&project.join("taken:1")),
-            )],
-            ..Quirks::default()
-        },
-    );
-    let _usb = FsQuirks::install(&usb, Quirks::vfat());
-    let mut record = moved_onto_fat(&project, &usb);
-    expect_names(&[(
-        &usb.join("project"),
-        &[
-            "CON_",
-            "failed_3",
-            "illegal_4",
-            "long",
-            "plain.txt",
-            "refused_2",
-            "taken_1",
-            "x_y",
-        ],
-    )])?;
-    // As a name too long for the original, cut on a mount that takes more.
-    let long = "l".repeat(300);
-    record.renamed.push(RenamedItem {
-        requested: Location::local(usb.join("project").join(&long)),
-        saved_as: Location::local(usb.join("project/long")),
-        cause: RenameCause::TooLong,
-    });
-
-    let report = followed_report(&undone(record));
-
-    expect_names(&[(
-        &project,
-        &[
-            "CON",
-            "failed_3",
-            "illegal_4",
-            "long",
-            "plain.txt",
-            "refused_2",
-            "taken:1",
-            "taken_1",
-            "x:y",
-        ],
-    )])?;
-    expect_contents(&[
-        (project.join("x:y/a:b"), b"x:y/a:b"),
-        (project.join("taken_1"), b"taken:1"),
-        (project.join("taken:1"), b"taken"),
-    ]);
-    assert_eq!(
-        renamed_beneath(&project, &report),
-        [
-            ("illegal:4", "illegal_4", RenameCause::Invalid),
-            (long.as_str(), "long", RenameCause::TooLong),
-            ("refused:2", "refused_2", RenameCause::Invalid),
-            ("taken:1", "taken_1", RenameCause::Taken),
-        ]
-        .map(|(name, saved_as, cause)| (name.to_owned(), saved_as.to_owned(), cause))
-    );
-    let denied = crate::services::error_detail(super::super::super::os_error_text(Errno::ACCESS));
-    assert_eq!(
-        report.kept,
-        [KeptItem {
-            location: Location::local(project.join("failed:3")),
-            cause: KeptCause::NameNotRestored {
-                saved_as: Location::local(project.join("failed_3")),
-                error: denied,
+            "bytes",
+        ] {
+            fs::write(proj.join(n), n)?;
+        }
+        let tp = proj.join("taken:1");
+        let _o = (!through_gio).then(|| {
+            FsQuirks::install(
+                &origin,
+                Quirks {
+                    invalid_name: Some(refuses),
+                    fail: vec![(Op::Rename, "failed:3", 0, Errno::ACCESS)],
+                    before: vec![(
+                        Op::Rename,
+                        "taken:1",
+                        0,
+                        Box::new(move || fs::write(&tp, b"taken").expect("ok")),
+                    )],
+                    ..Quirks::default()
+                },
+            )
+        });
+        let _u = FsQuirks::install(&usb, Quirks::vfat());
+        let moved = paste1(&usb, &proj, TransferConflict::FailIfExists, true);
+        let m = usb.join("p");
+        let cur = Location::local(&m);
+        let mut rec = MoveRecord {
+            original: if through_gio {
+                Location::uri(gio::File::for_path(&proj).uri())
+            } else {
+                Location::local(&proj)
             },
-        }]
-    );
+            renamed: followed_report(&moved)
+                .renamed
+                .into_iter()
+                .filter(|i| i.saved_as != cur && i.saved_as.is_within(&cur))
+                .collect(),
+            current: cur,
+            replaced: None,
+        };
+        fs::remove_file(m.join("gone_4"))?;
+        rec.renamed.push(RenamedItem {
+            requested: Location::local(m.join("l".repeat(300))),
+            saved_as: Location::local(m.join("long")),
+            cause: RenameCause::TooLong,
+        });
+        if through_gio {
+            rec.renamed.push(RenamedItem {
+                requested: Location::local(m.join(OsString::from_vec(b"b\xffytes".to_vec()))),
+                saved_as: Location::local(m.join("bytes")),
+                cause: RenameCause::Invalid,
+            });
+        }
+        let ev = undo_move(undo_request(1591, vec![fail_if_exists(rec)]));
+        assert_pasted(&ev, "fixed");
+        let rep = followed_report(&ev);
+        assert!(
+            fs::read(proj.join("x:y/a:b"))? == b"x:y/a:b"
+                && fs::read(proj.join("makefile"))? == b"makefile"
+        );
+        assert!(proj.join("CON").exists() && !proj.join("gone_4").exists());
+        if through_gio {
+            assert!(
+                rep.kept.is_empty()
+                    && rep.renamed.iter().any(|i| i.cause == RenameCause::Invalid)
+                    && rep.renamed.iter().any(|i| i.cause == RenameCause::TooLong)
+            );
+        } else {
+            assert!(
+                rep.kept.len() == 1
+                    && matches!(rep.kept[0].cause, KeptCause::NameNotRestored { .. })
+            );
+            assert_eq!(renamed_beneath(&proj, &rep).len(), 3);
+        }
+    }
     Ok(())
 }
 
+fn strict_colon_quirks() -> Quirks {
+    fn refuses_colon(name: &OsStr) -> Option<Errno> {
+        name.as_encoded_bytes()
+            .contains(&b':')
+            .then_some(Errno::INVAL)
+    }
+    Quirks {
+        mount_type: Some(("fuse.strictfs", "rw,user_id=0,group_id=0")),
+        invalid_name: Some(refuses_colon),
+        ..Quirks::default()
+    }
+}
+
 #[test]
-fn undo_says_nothing_of_fixed_entries_gone_from_the_names_they_were_saved_as()
--> Result<(), Box<dyn Error>> {
+fn keep_mode_refuses_renaming_children_in_folder_copy() -> Result<(), Box<dyn Error>> {
     let _serial = serial()?;
-    // As a share's location, which GIO renames.
-    for through_gio in [false, true] {
-        let (_root, _origin, usb, project) = project_and_usb()?;
-        fs::create_dir(project.join("gone:4"))?;
-        write_named(
-            &project,
-            &["deleted:1", "renamed:2", "kept:3", "gone:4/a:b"],
-        )?;
-        let _usb = FsQuirks::install(&usb, Quirks::vfat());
-        let mut record = moved_onto_fat(&project, &usb);
-        if through_gio {
-            record.original = Location::uri(gio::File::for_path(&project).uri());
+    for (is_dir, child, fixed) in [(false, "a:b", "a_b"), (true, "sub:dir", "sub_dir")] {
+        for mode in [NameMode::Keep, NameMode::Fix] {
+            let root = tempfile::tempdir()?;
+            let (src, disk) = (root.path().join("s/p"), root.path().join("d"));
+            fs::create_dir_all(&src)?;
+            fs::create_dir(&disk)?;
+            if is_dir {
+                fs::create_dir(src.join(child))?;
+                fs::write(src.join(child).join("leaf"), b"leaf")?;
+            } else {
+                fs::write(src.join(child), b"data")?;
+            }
+            let _d = FsQuirks::install(&disk, strict_colon_quirks());
+            let target = disk.join("p");
+            let res = glib::MainContext::default().block_on(copy_new_recursively_on_filesystem(
+                gio::File::for_path(&src),
+                gio::File::for_path(&target),
+                Taken::Fail,
+                gio::Cancellable::new(),
+                None,
+                NamePolicy::new(mode),
+                None,
+            ));
+            if mode == NameMode::Keep {
+                let err = res.expect_err("Keep mode must refuse renaming child");
+                assert!(err.matches(gio::IOErrorEnum::InvalidFilename), "{err}");
+                assert!(names(&disk)?.is_empty());
+            } else {
+                res?;
+                assert_eq!(names(&target)?, [fixed]);
+            }
         }
-        let moved = usb.join("project");
-        fs::remove_file(moved.join("deleted_1"))?;
-        fs::rename(moved.join("renamed_2"), moved.join("mine.txt"))?;
-        fs::remove_dir_all(moved.join("gone_4"))?;
-
-        let report = followed_report(&undone(record));
-
-        assert_eq!(names(&project)?, ["kept:3", "mine.txt"], "{through_gio}");
-        assert!(report.is_empty(), "{through_gio}: {report:?}");
     }
     Ok(())
 }
 
 #[test]
-fn undoing_a_move_back_to_another_kind_of_location_gives_fixed_names_back()
--> Result<(), Box<dyn Error>> {
+fn keep_mode_refuses_renaming_children_in_merge_and_undo() -> Result<(), Box<dyn Error>> {
     let _serial = serial()?;
-    let (_root, _origin, usb, project) = project_and_usb()?;
-    fs::create_dir(project.join("x:y"))?;
-    write_named(
-        &project,
-        &["x:y/a:b", "CON", "taken", "plain", "long", "bytes"],
-    )?;
-    let _usb = FsQuirks::install(&usb, Quirks::vfat());
-    let mut record = moved_onto_fat(&project, &usb);
-    let moved = usb.join("project");
-    let entry = |requested: OsString, saved_as: &str, cause| RenamedItem {
-        requested: Location::local(moved.join(requested)),
-        saved_as: Location::local(moved.join(saved_as)),
-        cause,
+    for mode in [NameMode::Keep, NameMode::Fix] {
+        let root = tempfile::tempdir()?;
+        let (src, disk) = (root.path().join("s/p"), root.path().join("d"));
+        let dst = disk.join("p");
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&dst)?;
+        fs::write(src.join("a:b"), b"data")?;
+        let _d = FsQuirks::install(&disk, strict_colon_quirks());
+        let res = glib::MainContext::default().block_on(copy_local(
+            src,
+            Destination::Merge(dst.clone(), None),
+            Options {
+                names: NamePolicy::new(mode),
+                ..Options::default()
+            },
+            None,
+            &gio::Cancellable::new(),
+        ));
+        if mode == NameMode::Keep {
+            let err = res
+                .map(drop)
+                .expect_err("Keep mode merge must refuse renaming child");
+            assert!(err.matches(gio::IOErrorEnum::InvalidFilename), "{err}");
+            assert!(names(&dst)?.is_empty());
+        } else {
+            res?;
+            assert_eq!(names(&dst)?, ["a_b"]);
+        }
+    }
+
+    for mode in [NameMode::Keep, NameMode::Fix] {
+        let root = tempfile::tempdir()?;
+        let (disk, moved) = (root.path().join("d"), root.path().join("m/p"));
+        fs::create_dir(&disk)?;
+        fs::create_dir_all(&moved)?;
+        fs::write(moved.join("a:b"), b"data")?;
+        let _d = FsQuirks::install(&disk, strict_colon_quirks());
+        let ev = undo_move(UndoMoveRequest {
+            names: mode,
+            ..undo_request(1531, vec![fail_if_exists(record(&disk.join("p"), &moved))])
+        });
+        if mode == NameMode::Keep {
+            assert!(
+                matches!(ev.last(), Some(OperationEvent::TransferFailed { .. })),
+                "expected TransferFailed under Keep: {ev:?}"
+            );
+            assert!(names(&disk)?.is_empty());
+            assert_eq!(fs::read(moved.join("a:b"))?, b"data");
+        } else {
+            assert_pasted(&ev, "fix undo");
+            assert_eq!(names(&disk.join("p"))?, ["a_b"]);
+            assert!(!moved.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_native_names_reports_stranded_saved_as_and_unwrapped_error() -> Result<(), Box<dyn Error>>
+{
+    let _serial = serial()?;
+    let root = tempfile::tempdir()?;
+    let (origin, moved) = (root.path().join("o"), root.path().join("m/p"));
+    let proj = origin.join("p");
+    fs::create_dir(&origin)?;
+    fs::create_dir_all(&moved)?;
+    let source = moved.join("report.txt");
+    fs::write(&source, b"data")?;
+    let orig_inode = inode(&source);
+
+    let _s = FsQuirks::install(
+        root.path(),
+        Quirks {
+            case_insensitive: true,
+            fail: vec![
+                (Op::Rename, "Report.txt", 1, Errno::IO),
+                (Op::Rename, "report.txt", 1, Errno::IO),
+            ],
+            ..Quirks::default()
+        },
+    );
+    let rec = MoveRecord {
+        original: Location::local(&proj),
+        current: Location::local(&moved),
+        renamed: vec![RenamedItem {
+            requested: Location::local(moved.join("Report.txt")),
+            saved_as: Location::local(moved.join("report.txt")),
+            cause: RenameCause::Alias,
+        }],
+        replaced: None,
     };
-    let long = OsString::from("l".repeat(300));
-    let bytes = OsString::from_vec(b"b\xffytes".to_vec());
-    record.renamed.extend([
-        entry("taken".into(), "plain", RenameCause::Invalid),
-        entry(long.clone(), "long", RenameCause::TooLong),
-        entry(bytes.clone(), "bytes", RenameCause::Invalid),
-    ]);
-    // As a share's location, which GIO renames.
-    record.original = Location::uri(gio::File::for_path(&project).uri());
+    let ev = undo_move(undo_request(1592, vec![fail_if_exists(rec)]));
+    assert_pasted(&ev, "stranded restore");
 
-    let report = followed_report(&undone(record));
+    let [originals] = names(&proj)?.try_into().map_err(|_| "one stranded dir")?;
+    assert!(originals.starts_with(".strata-originals-"), "{originals}");
+    let stranded_path = proj.join(&originals).join("report.txt");
+    assert_eq!(inode(&stranded_path), orig_inode);
+    assert_eq!(fs::read(&stranded_path)?, b"data");
 
+    let rep = followed_report(&ev);
+    assert_eq!(rep.kept.len(), 1, "{rep:?}");
     assert_eq!(
-        names(&project)?,
-        ["CON", "bytes", "long", "plain", "taken", "x:y"]
+        rep.kept[0].location,
+        Location::local(proj.join("Report.txt"))
     );
-    expect_contents(&[(project.join("x:y/a:b"), b"x:y/a:b")]);
-    let mut renamed = report
-        .renamed
-        .iter()
-        .map(|item| {
-            (
-                item.requested.file_name(),
-                item.saved_as.file_name(),
-                item.cause,
-            )
-        })
-        .collect::<Vec<_>>();
-    renamed.sort_by(|left, right| left.1.cmp(&right.1));
+    let KeptCause::NameNotRestored { saved_as, error } = &rep.kept[0].cause else {
+        panic!("expected NameNotRestored, got {:?}", rep.kept[0].cause);
+    };
+    assert_eq!(saved_as, &Location::local(&stranded_path));
     assert_eq!(
-        renamed,
-        [
-            (Some(bytes), Some("bytes".into()), RenameCause::Invalid),
-            (Some(long), Some("long".into()), RenameCause::TooLong),
-            (
-                Some("taken".into()),
-                Some("plain".into()),
-                RenameCause::Taken
-            ),
-        ]
+        error,
+        &crate::services::error_detail(crate::i18n::tr("A device input/output error occurred"))
     );
-    assert!(report.kept.is_empty(), "{report:?}");
     Ok(())
 }

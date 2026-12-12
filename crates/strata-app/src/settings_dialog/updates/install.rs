@@ -2,7 +2,7 @@
 
 //! In-place update installation, progress tracking, restart, and package-managed launch.
 
-use std::{cell::Cell, sync::mpsc::Receiver};
+use std::{cell::Cell, ffi::OsStr, process::Child, sync::mpsc::Receiver};
 
 use rune::Tx;
 use strata_core::{
@@ -17,8 +17,7 @@ use super::{UpdatePhase, UpdatesState};
 use crate::{
     App,
     settings_dialog::install_command,
-    shell,
-    terminal::{Emulator, no_terminal_message},
+    terminal::{Emulator, no_terminal_message, omarchy_presentation_command},
 };
 
 pub(super) const FINALIZING_STATUS: &str = "Finalizing update…";
@@ -31,7 +30,12 @@ pub(super) struct InstallLock;
 
 impl InstallLock {
     pub(super) fn try_acquire() -> Option<Self> {
-        INSTALL_RUNNING.with(|running| (!running.replace(true)).then_some(Self))
+        INSTALL_RUNNING.with(|running| (!running.replace(true)).then(|| Self))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_locked() -> bool {
+        INSTALL_RUNNING.with(Cell::get)
     }
 }
 
@@ -114,22 +118,71 @@ pub(super) fn aur_update_action_label(managed: Option<&ManagedInstall>) -> &'sta
 }
 
 pub(super) fn launch_managed_update(app: &mut App, method: UpdateMethod) {
-    let generation = app.settings_dialog.updates.generation;
+    let generation = {
+        let updates = &mut app.settings_dialog.updates;
+        let UpdatePhase::Available {
+            managed_launching,
+            managed_status,
+            ..
+        } = &mut updates.phase
+        else {
+            return;
+        };
+        if *managed_launching {
+            return;
+        }
+        *managed_launching = true;
+        *managed_status = None;
+        updates.generation
+    };
+    spawn_managed_update_for(app, method, move |app, outcome| {
+        let text = outcome.unwrap_or_else(|error| error);
+        set_managed_status(app, generation, text)
+    });
+}
+
+pub(super) fn spawn_managed_update_for(
+    app: &mut App,
+    method: UpdateMethod,
+    on_done: impl FnOnce(&mut App, Result<String, String>) -> bool + 'static,
+) {
+    #[cfg(test)]
+    if let Some(hook) = app
+        .settings_dialog
+        .updates
+        .managed_launch_async_hook
+        .clone()
+    {
+        let weak = app.settings_dialog.later.downgrade();
+        let complete = Box::new(move |outcome| {
+            let Some(later) = weak.upgrade() else {
+                return;
+            };
+            later.then(move |app, _| on_done(app, outcome));
+            crate::host::queues::wake_pending();
+        });
+        hook(method, complete);
+        return;
+    }
+
     #[cfg(test)]
     if let Some(hook) = app.settings_dialog.updates.managed_launch_hook.clone() {
-        let text = hook(method).unwrap_or_else(|error| error);
-        set_managed_status(app, generation, text);
+        let outcome = hook(method);
+        let _ = on_done(app, outcome);
         return;
     }
 
     match method {
-        UpdateMethod::Aur => launch_aur_update(app, generation),
-        UpdateMethod::Omarchy => launch_omarchy_update(app, generation),
+        UpdateMethod::Aur => launch_aur_update(app, on_done),
+        UpdateMethod::Omarchy => launch_omarchy_update(app, on_done),
         UpdateMethod::InPlace | UpdateMethod::Pacman => {}
     }
 }
 
-fn launch_aur_update(app: &mut App, generation: u64) {
+fn launch_aur_update(
+    app: &mut App,
+    on_done: impl FnOnce(&mut App, Result<String, String>) -> bool + 'static,
+) {
     let managed = app.settings_dialog.updates.managed().cloned();
     let Some(managed) = managed else {
         let error = rust_i18n::t!(
@@ -137,31 +190,34 @@ fn launch_aur_update(app: &mut App, generation: u64) {
             error = tr("missing package metadata")
         )
         .into_owned();
-        set_managed_status(app, generation, error);
+        let _ = on_done(app, Err(error));
         return;
     };
     if let Some((helper, package)) = managed.aur_update_target() {
         let helper = helper.to_owned();
         let package = package.to_owned();
         let weak = app.settings_dialog.later.downgrade();
+        let preferred = crate::terminal::preference_snapshot(app);
         install_command::spawn_reaped(
             weak,
             move || {
-                let terminal = Emulator::resolve().ok_or_else(no_terminal_message)?;
+                let terminal =
+                    Emulator::resolve(preferred.as_deref()).ok_or_else(no_terminal_message)?;
                 terminal
                     .exec_command(&[helper.as_str(), "-Syu", package.as_str()])
                     .spawn()
                     .map_err(|error| terminal.launch_failure(&error))
             },
             move |app, outcome| {
-                let text = match outcome {
-                    Ok(()) => tr("AUR update opened in your terminal."),
-                    Err(error) => {
-                        rust_i18n::t!("Couldn't open AUR update: %{error}", error = error)
-                            .into_owned()
-                    }
+                let result = match outcome {
+                    Ok(()) => Ok(tr("AUR update opened in your terminal.")),
+                    Err(error) => Err(rust_i18n::t!(
+                        "Couldn't open AUR update: %{error}",
+                        error = error
+                    )
+                    .into_owned()),
                 };
-                set_managed_status(app, generation, text)
+                on_done(app, result)
             },
         );
         return;
@@ -172,39 +228,66 @@ fn launch_aur_update(app: &mut App, generation: u64) {
             error = tr("missing AUR package name")
         )
         .into_owned();
-        set_managed_status(app, generation, error);
+        let _ = on_done(app, Err(error));
         return;
     };
     let uri = format!("https://aur.archlinux.org/packages/{package}");
-    let text = match super::open_uri(app, &uri) {
-        Ok(()) => tr("AUR package page opened."),
+    let result = match super::open_uri(app, &uri) {
+        Ok(()) => Ok(tr("AUR package page opened.")),
         Err(error) => {
-            rust_i18n::t!("Couldn't open AUR update: %{error}", error = error).into_owned()
+            Err(rust_i18n::t!("Couldn't open AUR update: %{error}", error = error).into_owned())
         }
     };
-    set_managed_status(app, generation, text);
+    let _ = on_done(app, result);
 }
 
-fn launch_omarchy_update(app: &mut App, generation: u64) {
+pub(super) fn spawn_omarchy_update_process(
+    path_var: Option<&OsStr>,
+    terminal_var: Option<&OsStr>,
+    preferred: Option<&OsStr>,
+) -> Result<Child, String> {
+    if let Some(mut command) = omarchy_presentation_command(path_var, "omarchy-update") {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) => tracing::warn!(
+                %error,
+                "Omarchy presentation launcher failed to start; falling back to a plain terminal"
+            ),
+        }
+    }
+    let terminal = Emulator::resolve_with(path_var, terminal_var, preferred)
+        .ok_or_else(no_terminal_message)?;
+    terminal
+        .exec_command(&["omarchy", "update"])
+        .spawn()
+        .map_err(|error| terminal.launch_failure(&error))
+}
+
+fn launch_omarchy_update(
+    app: &mut App,
+    on_done: impl FnOnce(&mut App, Result<String, String>) -> bool + 'static,
+) {
     let weak = app.settings_dialog.later.downgrade();
+    let preferred = crate::terminal::preference_snapshot(app);
     install_command::spawn_reaped(
         weak,
-        || {
-            let terminal = Emulator::resolve().ok_or_else(no_terminal_message)?;
-            terminal
-                .exec_command(&["omarchy", "update"])
-                .spawn()
-                .map_err(|error| terminal.launch_failure(&error))
+        move || {
+            spawn_omarchy_update_process(
+                std::env::var_os("PATH").as_deref(),
+                std::env::var_os("TERMINAL").as_deref(),
+                preferred.as_deref(),
+            )
         },
         move |app, outcome| {
-            let text = match outcome {
-                Ok(()) => tr("Omarchy Update opened in your terminal."),
-                Err(error) => {
-                    rust_i18n::t!("Couldn't open Omarchy Update: %{error}", error = error)
-                        .into_owned()
-                }
+            let result = match outcome {
+                Ok(()) => Ok(tr("Omarchy Update opened in your terminal.")),
+                Err(error) => Err(rust_i18n::t!(
+                    "Couldn't open Omarchy Update: %{error}",
+                    error = error
+                )
+                .into_owned()),
             };
-            set_managed_status(app, generation, text)
+            on_done(app, result)
         },
     );
 }
@@ -214,7 +297,13 @@ fn set_managed_status(app: &mut App, generation: u64, status: String) -> bool {
     if updates.generation != generation {
         return false;
     }
-    if let UpdatePhase::Available { managed_status, .. } = &mut updates.phase {
+    if let UpdatePhase::Available {
+        managed_status,
+        managed_launching,
+        ..
+    } = &mut updates.phase
+    {
+        *managed_launching = false;
         *managed_status = Some(status);
         return true;
     }
@@ -223,38 +312,12 @@ fn set_managed_status(app: &mut App, generation: u64, status: String) -> bool {
 
 pub(super) fn restart_after_install(app: &mut App, tx: &mut Tx) {
     #[cfg(test)]
-    if let Some(hook) = &app.settings_dialog.updates.restart_hook {
-        hook();
+    if let Some(hook) = app.settings_dialog.updates.restart_hook.clone() {
+        crate::shell::restart_application(app, tx, move || {
+            hook();
+            true
+        });
         return;
     }
-    #[cfg(not(test))]
-    spawn_installed_relaunch();
-    shell::close_window(app, tx);
-}
-
-#[cfg(not(test))]
-fn spawn_installed_relaunch() {
-    use std::{
-        os::unix::process::CommandExt,
-        process::{Command, Stdio},
-    };
-    let Ok(exe) =
-        strata_desktop::services::installed_executable().or_else(|_| std::env::current_exe())
-    else {
-        return;
-    };
-    let pid = std::process::id().to_string();
-    let _ = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\"",
-            "strata-restart",
-        ])
-        .arg(pid)
-        .arg(exe)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
+    crate::settings_dialog::restart_process(app, tx);
 }

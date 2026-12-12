@@ -1,15 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{El, Key, KeyEvent, LiveRegion, Mods, Tx, col, el, icon, row, text, text_input};
-use rune_kit::{
-    Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Placement, Select,
-    SelectAppearance, Spinner,
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::rc::Rc;
+
+use rune::{
+    Color, El, KeyEvent, LineCap, LiveRegion, Shape, Tx, canvas, col, el, icon, row, text,
+    text_input,
 };
-use strata_components::dialog::{Focus, MESSAGE_WIDTH, StrataDialog, Tone};
+use rune_kit::{IconButton, IconButtonVariant, Spinner};
+use strata_components::{
+    controls::form_check::FormCheck,
+    dialog::{
+        Focus, MESSAGE_WIDTH, StrataDialog, Tone, confirm_button,
+        form::{self, EntryState},
+        outline_button,
+    },
+};
 use strata_core::i18n::{list, tr};
 use strata_desktop::keys::{
     self, Keys as KeyLabels, Map,
-    bindings::{CHOOSE_FOLDER, ENTER, OPEN, RENAME},
+    bindings::{CHOOSE_FOLDER, ENTER, ESCAPE_ANY_SHIFT, OPEN, RENAME},
     label_in_map,
 };
 use strata_kit::{icons::IconName, look::Look};
@@ -19,10 +29,12 @@ use super::{
     download::DownloadProgress,
     image_conversion,
     options::ChoiceControl,
+    select::{IndexedSelect, SelectHandlers, build_indexed_select},
     state::{self, ActiveChooser},
 };
 use crate::{
     App, buttons,
+    commands::{self, Situation},
     location::labels::with_keys,
     portal::{ChooserKind, DestinationCheck},
     shell,
@@ -31,6 +43,49 @@ use crate::{
 const ACCEPT_KEY: &str = "chooser-accept";
 const CANCEL_KEY: &str = "chooser-cancel";
 const DOWNLOAD_CANCEL_KEY: &str = "chooser-download-cancel";
+const DOWNLOAD_RING_SIZE: f32 = 20.0;
+const DOWNLOAD_RING_STROKE: f32 = 2.0;
+const DOWNLOAD_RING_RADIUS: f32 = (DOWNLOAD_RING_SIZE - 3.0) / 2.0;
+const DOWNLOAD_RING_CENTER: f32 = DOWNLOAD_RING_SIZE / 2.0;
+const DOWNLOAD_RING_TRACK_OPACITY: f32 = 0.2;
+const DOWNLOAD_RING_SEGMENTS: u16 = 48;
+const FILTER_KEY: &str = "chooser-filter";
+const READ_ONLY_KEY: &str = "chooser-read-only";
+/// GTK's `.chooser-details` and `.chooser-actions` side padding.
+const PAD_X: f32 = 16.0;
+const DETAILS_PAD_Y: f32 = 12.0;
+const DETAILS_GAP: f32 = 8.0;
+const ACTIONS_PAD_Y: f32 = 10.0;
+const ACTIONS_GAP: f32 = 8.0;
+/// GTK's options flow box: 16 px between options, 6 px between their rows.
+const OPTIONS_GAP: f32 = 16.0;
+const OPTIONS_ROW_GAP: f32 = 6.0;
+/// The gap between a labelled row's label and its control.
+const LABEL_GAP: f32 = 10.0;
+
+fn choice_key(idx: usize, id: &str) -> String {
+    format!("chooser-choice-{idx}-{id}")
+}
+
+/// The request's visible option controls in layout order, matching their rendered focus keys.
+pub(super) fn option_focus_keys(active: &ActiveChooser) -> Vec<String> {
+    let mut keys = Vec::new();
+    if !active.filters.is_empty() {
+        keys.push(format!("{FILTER_KEY}-trigger"));
+    }
+    for (idx, choice) in active.choices.iter().enumerate() {
+        match choice {
+            ChoiceControl::Boolean { id, .. } => keys.push(choice_key(idx, id)),
+            ChoiceControl::Select { id, .. } => {
+                keys.push(format!("{}-trigger", choice_key(idx, id)));
+            }
+        }
+    }
+    if active.read_only.is_some() {
+        keys.push(READ_ONLY_KEY.to_owned());
+    }
+    keys
+}
 
 pub(crate) fn build_footer(app: &App, frame: &mut crate::slots::Frame<'_, App>) -> Option<El> {
     let active = app.chooser.active.as_ref()?;
@@ -53,15 +108,13 @@ fn build_details(active: &ActiveChooser, look: &Look, layer: &mut Vec<El>) -> Op
     if name_or_files.is_none() && options.is_empty() {
         return None;
     }
-    let kit = &look.kit;
-    let space = look.space;
     let mut details = col()
         .key("chooser-details")
         .w_full()
-        .px(space.lg)
-        .py(space.sm)
-        .gap(space.sm)
-        .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base);
+        .px(PAD_X)
+        .py(DETAILS_PAD_Y)
+        .gap(DETAILS_GAP)
+        .border_sides([1.0, 0.0, 0.0, 0.0], rule(look, 0.6));
     if let Some(first) = name_or_files {
         details = details.child(first);
     }
@@ -72,11 +125,21 @@ fn build_details(active: &ActiveChooser, look: &Look, layer: &mut Vec<El>) -> Op
                 .w_full()
                 .flex_wrap()
                 .items_center()
-                .gap(space.lg)
-                .children(options),
+                .gap(OPTIONS_ROW_GAP)
+                .children(
+                    options
+                        .into_iter()
+                        .map(|option| option.mr(OPTIONS_GAP - OPTIONS_ROW_GAP)),
+                ),
         );
     }
     Some(details)
+}
+
+/// GTK's chooser rules: the border at `alpha` over the surface.
+fn rule(look: &Look, alpha: f32) -> Color {
+    let border = look.kit.c.std_border;
+    look.kit.alpha(border, border.a * alpha)
 }
 
 fn build_name_or_files(active: &ActiveChooser, look: &Look) -> Option<El> {
@@ -111,13 +174,14 @@ fn build_name_input(active: &ActiveChooser, look: &Look) -> El {
     } else {
         kit.c.text_base
     };
-    let mut input = text_input(&active.name, kit.ty.ui)
+    let mut input = text_input(&active.name, form::entry_font(look))
         .single_line()
         .key(NAME_KEY)
         .label(tr("Name"))
         .placeholder(active.name_placeholder.clone(), kit.c.text_faint)
         .color(ink)
-        .caret(ink, kit.selection())
+        .caret(kit.c.bg_accent, kit.c.bg_accent)
+        .selection_style(form::entry_selection(look))
         .spellcheck(false)
         .grow(1.0)
         .shrink()
@@ -131,63 +195,47 @@ fn build_name_input(active: &ActiveChooser, look: &Look) -> El {
     }
     let inner = row()
         .key("chooser-name-frame")
+        .items_center()
+        .min_w(0.0)
+        .child(input);
+    let state = EntryState {
+        focused: active.name.focused,
+        invalid,
+        disabled: false,
+    };
+    form::entry_frame(look, inner, state)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(look.frame.control)
-        .px(look.space.sm)
-        .items_center()
-        .child(input)
-        .role("textbox")
-        .radius(kit.radius.md)
-        .fill(kit.c.bg_base)
-        .token_motion(kit.motion.control);
-    if invalid {
-        inner.outline(1.0, -1.0, kit.c.danger.fg)
-    } else if active.name.focused {
-        inner.outline(1.0, -1.0, kit.c.border_focus)
-    } else {
-        kit.elevate(inner, kit.elevation.input())
-    }
 }
 
 fn on_name_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let composing = app
-        .chooser
-        .active
-        .as_ref()
-        .is_some_and(|active| active.name.is_composing());
-    if composing || ev.mods != Mods::default() {
+    if is_composing_name(app) {
         return false;
     }
-    match ev.key {
-        Key::Enter => {
-            if !tx.key_repeat() {
-                accept::accept(app, tx);
-            }
-            true
-        }
-        Key::Escape => {
-            if !tx.key_repeat() {
-                escape_name(app, tx);
-            }
-            true
-        }
-        _ => false,
+    let at = Situation::of(app, tx);
+    let press = commands::read(app, ev, &at, tx).untyped();
+    if super::keys::name_tab(app, &press, &at, tx) {
+        return true;
     }
+    let action: fn(&mut App, &mut Tx) = if press.is(ENTER) {
+        accept::accept
+    } else if press.is(ESCAPE_ANY_SHIFT) {
+        super::keys::escape_name
+    } else {
+        return false;
+    };
+    if !tx.key_repeat() {
+        action(app, tx);
+    }
+    true
 }
 
-fn escape_name(app: &mut App, tx: &mut Tx) {
-    if !shell::preferences(app).tenxer_mode {
-        accept::cancel(app, tx);
-        return;
-    }
-    if let Some(active) = app.chooser.active.as_mut() {
-        active.name.focused = false;
-    }
-    if let Some(view) = shell::view_focus(app) {
-        tx.focus(view, true);
-    }
+fn is_composing_name(app: &App) -> bool {
+    app.chooser
+        .active
+        .as_ref()
+        .is_some_and(|active| active.name.is_composing())
 }
 
 fn build_options(active: &ActiveChooser, look: &Look, layer: &mut Vec<El>) -> Vec<El> {
@@ -200,8 +248,7 @@ fn build_options(active: &ActiveChooser, look: &Look, layer: &mut Vec<El>) -> Ve
     }
     if let Some(read_only) = active.read_only {
         let label = tr("Open files read-only");
-        let check = Checkbox::new(read_only)
-            .label(label)
+        let check = FormCheck::new(read_only, label)
             .on_toggle(|app: &mut App| {
                 if let Some(active) = app.chooser.active.as_mut()
                     && let Some(flag) = active.read_only.as_mut()
@@ -209,8 +256,8 @@ fn build_options(active: &ActiveChooser, look: &Look, layer: &mut Vec<El>) -> Ve
                     *flag = !*flag;
                 }
             })
-            .build(&look.kit)
-            .key("chooser-read-only");
+            .build(look)
+            .key(READ_ONLY_KEY);
         items.push(check);
     }
     items
@@ -225,34 +272,34 @@ fn build_filter_select(active: &ActiveChooser, look: &Look, layer: &mut Vec<El>)
         .iter()
         .map(|f| f.portal.label.clone())
         .collect();
-    let current = active
-        .filter_selected
-        .and_then(|idx| labels.get(idx))
-        .map(String::as_str);
     let filter_title = tr("chooser.filter");
-    let select = Select::new("chooser-filter", &labels)
-        .appearance(SelectAppearance::Field)
-        .width(200.0)
-        .placement(Placement::TopStart)
-        .label(filter_title.clone())
-        .current(current)
-        .open(active.filter_open)
-        .on_toggle(|app: &mut App| {
-            if let Some(active) = app.chooser.active.as_mut() {
-                let next = !active.filter_open;
-                active.dismiss_dropdown();
-                active.filter_open = next;
-            }
-        })
-        .on_close(|app: &mut App| {
-            if let Some(active) = app.chooser.active.as_mut() {
-                active.filter_open = false;
-            }
-        })
-        .on_choose(|app: &mut App, chosen: &str, tx: &mut Tx| {
-            super::choose_filter(app, chosen, tx);
-        })
-        .build(&look.kit, layer);
+    let select = build_indexed_select(
+        IndexedSelect {
+            key: FILTER_KEY.to_owned(),
+            label: filter_title.clone(),
+            width: 200.0,
+            options: &labels,
+            selected: active.filter_selected,
+            open: active.filter_open,
+        },
+        SelectHandlers {
+            on_toggle: Box::new(|app: &mut App| {
+                if let Some(active) = app.chooser.active.as_mut() {
+                    let next = !active.filter_open;
+                    active.dismiss_dropdown();
+                    active.filter_open = next;
+                }
+            }),
+            on_close: Rc::new(|app: &mut App| {
+                if let Some(active) = app.chooser.active.as_mut() {
+                    active.filter_open = false;
+                }
+            }),
+            on_choose: Rc::new(super::choose_filter),
+        },
+        &look.kit,
+        layer,
+    );
     Some(labeled_row(look, &filter_title, select))
 }
 
@@ -274,30 +321,35 @@ fn build_choice_control(
             open,
         } => {
             let labels: Vec<String> = options.iter().map(|(_, text)| text.clone()).collect();
-            let current = labels.get(*selected).map(String::as_str);
-            let select = Select::new(format!("chooser-choice-{id}"), &labels)
-                .appearance(SelectAppearance::Field)
-                .width(180.0)
-                .placement(Placement::TopStart)
-                .label(label.clone())
-                .current(current)
-                .open(*open)
-                .on_toggle(move |app: &mut App| {
-                    if let Some(active) = app.chooser.active.as_mut() {
-                        active.toggle_choice_list(idx);
-                    }
-                })
-                .on_close(move |app: &mut App| {
-                    if let Some(choice) = choice_at(app, idx) {
-                        choice.set_open(false);
-                    }
-                })
-                .on_choose(move |app: &mut App, chosen: &str, _tx: &mut Tx| {
-                    if let Some(choice) = choice_at(app, idx) {
-                        choice.choose(chosen);
-                    }
-                })
-                .build(&look.kit, layer);
+            let select = build_indexed_select(
+                IndexedSelect {
+                    key: choice_key(idx, id),
+                    label: label.clone(),
+                    width: 180.0,
+                    options: &labels,
+                    selected: Some(*selected),
+                    open: *open,
+                },
+                SelectHandlers {
+                    on_toggle: Box::new(move |app: &mut App| {
+                        if let Some(active) = app.chooser.active.as_mut() {
+                            active.toggle_choice_list(idx);
+                        }
+                    }),
+                    on_close: Rc::new(move |app: &mut App| {
+                        if let Some(choice) = choice_at(app, idx) {
+                            choice.set_open(false);
+                        }
+                    }),
+                    on_choose: Rc::new(move |app: &mut App, option_idx: usize, _tx: &mut Tx| {
+                        if let Some(choice) = choice_at(app, idx) {
+                            choice.choose_index(option_idx);
+                        }
+                    }),
+                },
+                &look.kit,
+                layer,
+            );
             labeled_row(look, label, select)
         }
     }
@@ -308,55 +360,46 @@ fn choice_at(app: &mut App, idx: usize) -> Option<&mut ChoiceControl> {
 }
 
 fn build_choice_check(idx: usize, (id, label, checked): (&str, &str, bool), look: &Look) -> El {
-    Checkbox::new(checked)
-        .label(label.to_owned())
+    FormCheck::new(checked, label.to_owned())
         .on_toggle(move |app: &mut App| {
             if let Some(choice) = choice_at(app, idx) {
                 choice.toggle_checked();
             }
         })
-        .build(&look.kit)
-        .key(format!("chooser-choice-{id}"))
+        .build(look)
+        .key(choice_key(idx, id))
 }
 
 fn labeled_row(look: &Look, title: &str, control: El) -> El {
     row()
         .items_center()
-        .gap(look.space.md)
+        .gap(LABEL_GAP)
         .child(
             text(title.to_owned())
                 .label(title.to_owned())
                 .description(title.to_owned())
-                .font(look.kit.ty.ui_medium)
-                .color(look.kit.c.text_base),
+                .font(form::font(look, 0.82))
+                .color(look.kit.c.text_muted)
+                .truncate()
+                .shrink(),
         )
         .child(control)
 }
 
 fn build_actions(active: &ActiveChooser, look: &Look, tenxer: bool) -> El {
-    let kit = &look.kit;
-    let space = look.space;
     let status = build_action_status(active, look, tenxer);
     let cancel = buttons::on_return(
         CANCEL_KEY.to_owned(),
-        Button::new(tr("Cancel"))
-            .variant(ButtonVariant::Neutral)
-            .on_press_tx(|app: &mut App, tx: &mut Tx| {
-                accept::cancel(app, tx);
-            })
-            .build(kit)
-            .key(CANCEL_KEY),
+        outline_button(look, tr("Cancel"), |app: &mut App, tx: &mut Tx| {
+            accept::cancel(app, tx);
+        })
+        .key(CANCEL_KEY),
     );
     let accept_label = mnemonic_stripped(&active.request.accept_label);
-    let mut accept_btn = Button::new(accept_label)
-        .variant(ButtonVariant::Submit)
-        .disabled(!active.accept_sensitive);
-    if active.accept_sensitive {
-        accept_btn = accept_btn.on_press_tx(|app: &mut App, tx: &mut Tx| {
-            accept::accept(app, tx);
-        });
-    }
-    let mut accept = accept_btn.build(kit).key(ACCEPT_KEY).default_button();
+    let on_accept = active.accept_sensitive.then_some(accept::accept);
+    let mut accept = confirm_button(look, accept_label, on_accept)
+        .key(ACCEPT_KEY)
+        .default_button();
     if matches!(
         &active.request.kind,
         ChooserKind::Open {
@@ -379,11 +422,11 @@ fn build_actions(active: &ActiveChooser, look: &Look, tenxer: bool) -> El {
     row()
         .key("chooser-actions")
         .w_full()
-        .px(space.lg)
-        .py(space.md)
-        .gap(space.md)
+        .px(PAD_X)
+        .py(ACTIONS_PAD_Y)
+        .gap(ACTIONS_GAP)
         .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
+        .border_sides([1.0, 0.0, 0.0, 0.0], rule(look, 0.35))
         .child(status)
         .child(cancel)
         .child(accept)
@@ -425,21 +468,93 @@ fn build_action_status(active: &ActiveChooser, look: &Look, tenxer: bool) -> El 
     normal
 }
 
+fn normalized_progress(fraction: f64) -> f64 {
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn ring_point(angle: f32) -> [f32; 2] {
+    [
+        DOWNLOAD_RING_CENTER + DOWNLOAD_RING_RADIUS * angle.cos(),
+        DOWNLOAD_RING_CENTER + DOWNLOAD_RING_RADIUS * angle.sin(),
+    ]
+}
+
+fn download_ring_circle(color: Color) -> Shape {
+    let total = f32::from(DOWNLOAD_RING_SEGMENTS);
+    let points: Vec<[f32; 2]> = (0..DOWNLOAD_RING_SEGMENTS)
+        .map(|i| ring_point(-FRAC_PI_2 + TAU * (f32::from(i) / total)))
+        .collect();
+    Shape::new().stroke_with(points, true, DOWNLOAD_RING_STROKE, LineCap::Round, color)
+}
+
+fn download_ring_arc(fraction: f64, color: Color) -> Shape {
+    if fraction <= 0.0 {
+        return Shape::new();
+    }
+    if fraction >= 1.0 {
+        return download_ring_circle(color);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "fraction is clamped to (0.0, 1.0)"
+    )]
+    let frac = fraction as f32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "segment count is clamped to 1..=DOWNLOAD_RING_SEGMENTS"
+    )]
+    let segments =
+        ((frac * f32::from(DOWNLOAD_RING_SEGMENTS)).ceil() as u16).clamp(1, DOWNLOAD_RING_SEGMENTS);
+    let denom = f32::from(segments);
+    let sweep = TAU * frac;
+    let points: Vec<[f32; 2]> = (0..=segments)
+        .map(|i| ring_point(-FRAC_PI_2 + sweep * (f32::from(i) / denom)))
+        .collect();
+    Shape::new().stroke_with(points, false, DOWNLOAD_RING_STROKE, LineCap::Round, color)
+}
+
+fn build_download_ring(fraction: f64, value_text: Option<&str>, color: Color) -> El {
+    let fraction = normalized_progress(fraction);
+    let percent = (fraction * 1e4).round() / 1e2;
+    let mut bar = el()
+        .key("chooser-download-ring")
+        .role("progressbar")
+        .label(tr("Download progress"))
+        .range_value(percent, 0.0, 100.0)
+        .size(DOWNLOAD_RING_SIZE, DOWNLOAD_RING_SIZE)
+        .child(
+            canvas(download_ring_circle(color))
+                .key("chooser-download-ring-track")
+                .absolute(0.0, 0.0)
+                .size(DOWNLOAD_RING_SIZE, DOWNLOAD_RING_SIZE)
+                .opacity(DOWNLOAD_RING_TRACK_OPACITY)
+                .a11y_hidden(),
+        );
+    if fraction > 0.0 {
+        bar = bar.child(
+            canvas(download_ring_arc(fraction, color))
+                .key("chooser-download-ring-arc")
+                .absolute(0.0, 0.0)
+                .size(DOWNLOAD_RING_SIZE, DOWNLOAD_RING_SIZE)
+                .a11y_hidden(),
+        );
+    }
+    if let Some(val) = value_text {
+        bar = bar.a11y_value(val.to_owned());
+    }
+    bar
+}
+
 fn build_download_progress(progress: &DownloadProgress, look: &Look) -> El {
     let kit = &look.kit;
     let indicator = match progress.fraction {
-        Some(_) => {
-            let mut bar = el()
-                .key("chooser-download-ring")
-                .role("progressbar")
-                .label(tr("Download progress"))
-                .size(20.0, 20.0)
-                .center()
-                .child(Spinner::new().size(16.0).build(kit).a11y_hidden());
-            if let Some(val) = &progress.value_text {
-                bar = bar.a11y_value(val.clone());
-            }
-            bar
+        Some(fraction) => {
+            build_download_ring(fraction, progress.value_text.as_deref(), kit.c.icon_accent)
         }
         None => Spinner::new().size(16.0).build(kit),
     };

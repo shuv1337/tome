@@ -1,18 +1,44 @@
 // SPDX-License-Identifier: MIT
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, time::Duration};
 
 use rune::Tx;
 use strata_components::{
     contract::EntryId,
-    thumbnails::{Outcome, Request, ThumbnailStore, Ticket, ViewerId},
+    thumbnails::{Landed, Outcome, Request, ThumbnailStore, Ticket, ViewerId},
 };
-use strata_core::model::{Location, MetadataValue};
+use strata_core::{
+    file_activity,
+    model::{Location, MetadataValue},
+};
 use strata_fs::services::MetadataUpdate;
 use strata_preview::sandbox::{Cancellation, metadata::MediaMetadata};
 
-use super::{Job, Made, room, submit};
+use super::{Job, Made, Target, room, submit, target};
 use crate::{App, slots::Later};
+
+/// Requeues thumbnails stopped by a file operation when its fence lifts.
+pub(crate) fn watch_operations(later: &Later<App>) -> file_activity::Subscription {
+    let weak = later.downgrade();
+    file_activity::observe(move |notice| {
+        if !matches!(notice, file_activity::Notice::Lifted(_)) {
+            return;
+        }
+        let Some(later) = weak.upgrade() else {
+            return;
+        };
+        later.then(|app: &mut App, tx: &mut Tx| {
+            let store = app.window.thumbnails_mut();
+            if store.stats().stopped == 0 {
+                return false;
+            }
+            store.requeue_stopped();
+            tx.wake_after(Duration::ZERO);
+            false
+        });
+        crate::host::queues::wake_pending();
+    })
+}
 
 /// What a view's own state and the window's store are, borrowed together.
 pub(crate) type Parts = fn(&mut App) -> (&mut Viewer, &mut ThumbnailStore);
@@ -27,11 +53,19 @@ pub(crate) struct Viewer {
     locate: Locate,
 }
 
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        for cancellation in self.pending.values() {
+            cancellation.cancel();
+        }
+    }
+}
+
 /// A request sent to the pool: what its result is for.
 struct Sent {
     ticket: Ticket,
     entry: EntryId,
-    path: PathBuf,
+    location: Location,
 }
 
 impl Viewer {
@@ -66,16 +100,35 @@ impl Viewer {
         }
     }
 
+    /// Drops every viewer this view registered in `store`, returning any tickets cancelled.
+    pub(crate) fn clear(&mut self, store: &mut ThumbnailStore) -> Vec<Ticket> {
+        while let Some(id) = self.ids.pop() {
+            store.drop_viewer(id);
+        }
+        store.take_cancelled()
+    }
+
+    pub(crate) fn cancel(&mut self, tickets: &[Ticket]) {
+        for ticket in tickets {
+            if let Some(cancellation) = self.pending.remove(ticket) {
+                cancellation.cancel();
+            }
+        }
+    }
+
     pub(crate) fn pump(app: &mut App, parts: Parts, now: f64) {
-        let (requests, locate) = {
+        let (cancelled, requests, locate) = {
             let (viewer, store) = parts(app);
-            (viewer.take_requests(store, now), viewer.locate)
+            let cancelled = store.take_cancelled();
+            let requests = viewer.pop_requests(store, now);
+            (cancelled, requests, viewer.locate)
         };
+        cancel_in_app(app, &cancelled);
         for request in requests {
-            match file(app, locate, request.entry) {
-                Some(path) => {
+            match resolve(app, locate, request.entry) {
+                Some((location, target)) => {
                     let (viewer, _) = parts(app);
-                    viewer.send(parts, request, path);
+                    viewer.send(parts, request, (location, target));
                 }
                 None => {
                     let (_, store) = parts(app);
@@ -85,38 +138,52 @@ impl Viewer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn take_requests(&mut self, store: &mut ThumbnailStore, now: f64) -> Vec<Request> {
         if self.ids.is_empty() {
             self.ids.push(store.viewer());
         }
-        for ticket in store.take_cancelled() {
-            if let Some(cancellation) = self.pending.remove(&ticket) {
-                cancellation.cancel();
-            }
-        }
+        let cancelled = store.take_cancelled();
+        self.cancel(&cancelled);
+        self.pop_requests(store, now)
+    }
+
+    fn pop_requests(&self, store: &mut ThumbnailStore, now: f64) -> Vec<Request> {
         std::iter::from_fn(|| store.pop(now)).take(room()).collect()
     }
 
-    fn send(&mut self, parts: Parts, request: Request, path: PathBuf) {
+    fn send(&mut self, parts: Parts, request: Request, (location, target): (Location, Target)) {
         let sent = Sent {
             ticket: request.ticket,
             entry: request.entry,
-            path: path.clone(),
+            location,
         };
         let cancellation = Cancellation::default();
         self.pending.insert(sent.ticket, cancellation.clone());
         let later = self.later.clone();
         submit(Job {
-            path,
+            target,
             edge: request.step.px(),
             cancellation,
             done: Box::new(move |made: Made| {
                 later.then(move |app: &mut App, tx: &mut Tx| {
-                    let (viewer, store) = parts(app);
-                    let locate = viewer.locate;
-                    let landed = viewer.finish(store, (sent.ticket, made.outcome), tx.clock());
-                    if let (true, Some(metadata)) = (landed, made.metadata) {
-                        publish(app, locate, &sent, &metadata);
+                    let clock = tx.clock();
+                    let (requeued, locate) = {
+                        let (viewer, store) = parts(app);
+                        let locate = viewer.locate;
+                        (
+                            viewer.complete(store, (sent.ticket, made.outcome), clock),
+                            locate,
+                        )
+                    };
+                    if let Some(requeued) = requeued {
+                        if requeued {
+                            tx.wake_after(Duration::ZERO);
+                        }
+                        if let Some(metadata) = made.metadata {
+                            publish(app, locate, &sent, &metadata);
+                        }
+                        Viewer::pump(app, parts, clock);
                     }
                     false
                 });
@@ -124,39 +191,90 @@ impl Viewer {
         });
     }
 
-    pub(crate) fn finish(
+    fn complete(
         &mut self,
         store: &mut ThumbnailStore,
         (ticket, outcome): (Ticket, Outcome),
         now: f64,
-    ) -> bool {
-        if self.pending.remove(&ticket).is_none() {
-            return false;
+    ) -> Option<bool> {
+        self.pending.remove(&ticket)?;
+        let landed = store.complete(ticket, outcome, now);
+        let requeued = landed == Landed::Stopped && !file_activity::is_releasing();
+        if requeued {
+            store.requeue_stopped();
         }
-        let _ = store.complete(ticket, outcome, now);
-        true
+        Some(requeued)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish(
+        &mut self,
+        store: &mut ThumbnailStore,
+        result: (Ticket, Outcome),
+        now: f64,
+    ) -> bool {
+        self.complete(store, result, now).is_some()
     }
 }
 
-/// The local file of entry `id`, through the browser or the active filter results.
-fn file(app: &App, locate: Locate, id: EntryId) -> Option<PathBuf> {
-    if let Some((depth, position)) = locate(app, id)
-        && let Some(entry) = app.browser.entry_at(depth, position)
-        && let Some(path) = entry.location.native_path()
-    {
-        return Some(path.to_path_buf());
+/// Drops a part's registered viewer(s) from the window store and cancels any orphaned jobs.
+pub(crate) fn drop_viewer(app: &mut App, parts: Parts) {
+    let cancelled = {
+        let (viewer, store) = parts(app);
+        viewer.clear(store)
+    };
+    cancel_in_app(app, &cancelled);
+}
+
+/// Drains cancelled tickets from the window store and cancels matching jobs across every viewer.
+pub(crate) fn drain_cancelled(app: &mut App) {
+    let cancelled = app.window.thumbnails_mut().take_cancelled();
+    cancel_in_app(app, &cancelled);
+}
+
+fn cancel_in_app(app: &mut App, tickets: &[Ticket]) {
+    if tickets.is_empty() {
+        return;
     }
-    crate::filter::native_path(app, id)
+    app.columns.cancel_thumbnails(tickets);
+    app.icons.cancel_thumbnails(tickets);
+    app.list.cancel_thumbnails(tickets);
+    app.peek.cancel_thumbnails(tickets);
+    app.palette.cancel_thumbnails(tickets);
+}
+
+fn locate_browser(app: &App, locate: Locate, id: EntryId) -> Option<(usize, usize)> {
+    locate(app, id).or_else(|| match crate::shell::view_focus(app) {
+        Some(crate::columns::VIEW) => crate::columns::thumbs::locate(app, id),
+        Some(crate::icons::VIEW) => crate::icons::locate_thumbnail(app, id),
+        Some(crate::list::VIEW) => crate::list::locate_thumbnail(app, id),
+        _ => None,
+    })
+}
+
+/// The thumbnail target of entry `id`, through the browser, filter, peek, or search palette.
+fn resolve(app: &App, locate: Locate, id: EntryId) -> Option<(Location, Target)> {
+    if let Some((depth, position)) = locate_browser(app, locate, id)
+        && let Some(entry) = app.browser.entry_at(depth, position)
+    {
+        let resolved = target(&entry)?;
+        return Some((entry.location, resolved));
+    }
+    let entry = crate::filter::entry(app, id)
+        .or_else(|| crate::peek::entry(app, id))
+        .or_else(|| crate::palette::entry(app, id))?;
+    let resolved = target(entry)?;
+    Some((entry.location.clone(), resolved))
 }
 
 fn publish(app: &App, locate: Locate, sent: &Sent, metadata: &MediaMetadata) {
-    let Some((depth, position)) = locate(app, sent.entry) else {
+    let Some((depth, position)) = locate_browser(app, locate, sent.entry) else {
         return;
     };
     let Some(entry) = app.browser.entry_at(depth, position) else {
         return;
     };
-    if entry.location.native_path() != Some(sent.path.as_path()) {
+    if entry.location != sent.location {
         return;
     }
     let update = update_of(entry.location, metadata);

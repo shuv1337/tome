@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::{Drag, El, Key, KeyEvent, Mods, Phase, PointerButton, Tx, col, row};
+use rune::{Cx, Drag, El, Key, KeyEvent, Mods, Phase, PointerButton, Tx, col, row};
 use strata_kit::look::Look;
 
 use super::column;
@@ -10,14 +10,14 @@ use super::drag_scroll::{ColumnGeometry, Scroll, StripGeometry};
 use super::fit;
 use super::intent::ColumnsIntent;
 use super::keys;
-use super::pointer::{BackgroundClick, PeekClick, PeekGate};
+use super::pointer::{BackgroundClick, FolderPressEnded, PeekClick, PeekGate};
 use super::sources::ColumnSources;
 use super::state::{ColumnState, ColumnsState, HeaderPeek};
 use crate::collection::element::{
     Activation, Collection, Intent, KeyTaken, PointerInput, RowMarks, viewport_path,
 };
 use crate::collection::keyboard::{KeySettings, Rested};
-use crate::collection::pointer::PointerSettings;
+use crate::collection::pointer::{ClickCount, ClickModes, PointerSettings};
 use crate::contract::{
     Direction, Dnd, DropAction, DropHover, DropOffer, DropZone, Entry, EntryId, EntrySource, Point,
     Rect,
@@ -77,6 +77,8 @@ pub struct ColumnsLabels {
     pub list: String,
     /// Accessible name template for a clipped column's reveal target (`"{name}"` replaced).
     pub reveal: String,
+    /// Accessible label and tooltip for a truncated column's partial-listing warning icon.
+    pub truncated: String,
 }
 
 impl Default for ColumnsLabels {
@@ -89,6 +91,9 @@ impl Default for ColumnsLabels {
             pane: "Columns view".into(),
             list: "Files".into(),
             reveal: "Reveal {name} column".into(),
+            truncated:
+                "This directory has more entries than could be loaded; showing a partial listing."
+                    .into(),
         }
     }
 }
@@ -348,6 +353,7 @@ impl<S: 'static> ColumnsView<S> {
         {
             let p = (self.sh.parts_mut)(s);
             p.state.tick_reveal(now, p.look, tx);
+            changed |= p.state.tick_pulse(now, p.sources, p.look, tx);
             changed |= p.state.tick_widths(p.look, tx);
             changed |= p.state.sync_clipped(p.look);
             changed |= p.state.sync_strip_overflow(p.look);
@@ -438,8 +444,8 @@ impl<S: 'static> ColumnsView<S> {
     }
 
     /// The strip: one Tab stop, whose keys go to the active column.
-    pub fn build(&self, s: &S) -> El {
-        super::strip::build(&self.sh, s)
+    pub fn build(&self, s: &S, cx: &Cx<S>) -> El {
+        super::strip::build(&self.sh, s, cx)
     }
 }
 
@@ -451,8 +457,11 @@ fn clears_selection_on_press(phase: Phase, clears: bool, m: Mods) -> bool {
     phase == Phase::Down && clears && is_plain_mods(m)
 }
 
-/// Vertical gap on each side of a column row inside its `look.row.columns` slot.
+/// Vertical gap on each side of a column row, around its `look.row.columns` height.
 pub(super) const ROW_GAP_Y: f32 = 1.0;
+
+/// The blank space above a column's first row: GTK's list padding.
+const TOP_PAD: f32 = 4.0;
 
 fn row_height<S: 'static>(sh: &Shared<S>, s: &S, serial: u64, look: &Look) -> f32 {
     let p = (sh.parts)(s);
@@ -461,10 +470,11 @@ fn row_height<S: 'static>(sh: &Shared<S>, s: &S, serial: u64, look: &Look) -> f3
         .depth_of(serial)
         .filter(|d| *d < p.sources.len())
         .is_some_and(|d| p.sources.has_details(d));
-    match details {
+    let row = match details {
         true => super::badge::detailed_height(look),
         false => look.row.columns,
-    }
+    };
+    row + 2.0 * ROW_GAP_Y
 }
 
 /// Column `serial`'s collection as the view builds it.
@@ -504,6 +514,7 @@ pub(super) fn collection<S: 'static>(sh: &Rc<Shared<S>>, s: &S, serial: u64) -> 
         .name(title)
         .row_height(move |s: &S, l: &Look| row_height(&tall, s, serial, l))
         .row_gap_y(ROW_GAP_Y)
+        .top_pad(TOP_PAD)
         .keys_by_host()
         .settings(pointer)
         .settings(autoscroll)
@@ -529,9 +540,20 @@ pub(super) fn collection<S: 'static>(sh: &Rc<Shared<S>>, s: &S, serial: u64) -> 
             }
         })
         .content(super::badge::content(sh, serial))
-        .describe(super::badge::describe(sh, serial));
+        .describe(super::badge::describe(sh, serial))
+        .viewport_bottom_pad(strip_bottom_pad(p.state, look))
+        .vertical_bar_clearance(BarLook::column(look));
     let c = attach_column_dnd(sh, serial, c);
     attach_column_scroll(sh, column, &key, c)
+}
+
+fn strip_bottom_pad(st: &ColumnsState, look: &Look) -> f32 {
+    if st.strip_overflows.get() {
+        let bar = BarLook::strip(look);
+        bar.edge + bar.band()
+    } else {
+        0.0
+    }
 }
 
 fn attach_column_dnd<S: 'static>(
@@ -648,6 +670,9 @@ fn row_marks<S>(sh: &Shared<S>, s: &S, serial: u64, id: EntryId) -> RowMarks {
     if p.sources.open_child(depth) == Some(id) && depth + 1 < p.state.columns.len() {
         marks.active_path = true;
         marks.active_parent = depth + 1 == p.state.active;
+        if marks.active_parent {
+            marks.active_path_pulse = p.state.parent_pulse_generation(serial, id, p.look);
+        }
     }
     marks
 }
@@ -685,6 +710,11 @@ fn column_intent<S: 'static>(
         }
         Intent::Other(any) if any.downcast_ref::<BackgroundClick>().is_some() => {
             background_click(sh, s, depth, tx);
+        }
+        Intent::Other(any) if any.downcast_ref::<FolderPressEnded>().is_some() => {
+            let p = (sh.parts_mut)(s);
+            p.state.folder_press = false;
+            sh.emit(s, ColumnsIntent::FolderPressEnded, tx);
         }
         intent => {
             note_opened(sh, s, depth, &intent);
@@ -774,6 +804,9 @@ fn background_click<S: 'static>(sh: &Rc<Shared<S>>, s: &mut S, depth: usize, tx:
         p.state.set_active_quiet(depth);
         p.state.reveal(p.look, tx);
     }
+    if depth > 0 {
+        p.state.pulse_parent(depth, p.sources, p.look, tx);
+    }
     if more {
         sh.emit(s, ColumnsIntent::CloseFrom(depth + 1), tx);
     }
@@ -784,21 +817,63 @@ fn column_press<S: 'static>(
     s: &mut S,
     serial: u64,
     input: &PointerInput,
-    _tx: &mut Tx,
+    tx: &mut Tx,
 ) {
     let Some(depth) = depth_of(sh, s, serial) else {
         return;
     };
-    let mut p = (sh.parts_mut)(s);
-    reset_other_columns(p.state, depth);
-    p.state.press_was_active = p.state.active == depth;
-    p.state.targeted = Some(depth);
-    if input.button == PointerButton::Middle || classify_peek_press(&mut p, depth, input) {
-        return;
+    let modes = (sh.pointer)(s).modes;
+    let (stale, folder_press, activate_column) = {
+        let mut p = (sh.parts_mut)(s);
+        let stale = std::mem::take(&mut p.state.folder_press);
+        reset_other_columns(p.state, depth);
+        p.state.press_was_active = p.state.active == depth;
+        let was_targeted = p.state.targeted.replace(depth);
+        if input.button == PointerButton::Middle
+            || classify_peek_press(&mut p, depth, input)
+            || is_opening_second_click(&p, depth, input)
+        {
+            (stale, None, false)
+        } else {
+            let folder = single_click_folder(&p, depth, input, modes);
+            if folder.is_some() {
+                p.state.folder_press = true;
+                p.state.columns[depth].folder_press.set(true);
+                // The open happens on release; taking the markers now would move the
+                // strip and preview slot mid-gesture.
+                p.state.targeted = was_targeted;
+            }
+            (stale, folder, folder.is_none() && p.state.active != depth)
+        }
+    };
+    if let Some(id) = folder_press {
+        sh.emit(s, ColumnsIntent::FolderPressStarted { depth, id }, tx);
+    } else if stale {
+        sh.emit(s, ColumnsIntent::FolderPressEnded, tx);
     }
-    if !is_opening_second_click(&p, depth, input) && p.state.active != depth {
-        p.state.set_active_quiet(depth);
+    if activate_column {
+        let p = (sh.parts_mut)(s);
+        if depth < p.state.columns.len() && p.state.active != depth {
+            p.state.set_active_quiet(depth);
+        }
     }
+}
+
+fn single_click_folder(
+    p: &ColumnsPartsMut<'_>,
+    depth: usize,
+    input: &PointerInput,
+    modes: ClickModes,
+) -> Option<EntryId> {
+    let m = input.mods;
+    let plain = !(m.ctrl || m.shift || m.alt || m.cmd || m.logo);
+    if input.button != PointerButton::Primary || input.clicks > 1 || !plain {
+        return None;
+    }
+    let source = p.sources.source(depth);
+    let index = input.hit.index.filter(|&i| i < source.len())?;
+    let kind = source.entry(index).kind;
+    (kind.is_folder_like() && modes.for_kind(kind) == ClickCount::One).then(|| source.id_at(index))
 }
 
 fn reset_other_columns(state: &mut ColumnsState, active_depth: usize) {
@@ -901,6 +976,11 @@ pub(super) fn strip_key<S: 'static>(
     event: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
+    // Only keys targeting the strip itself drive the active column; keys bubbling up from a
+    // focused descendant (header action button, column filter field, inline rename) pass on.
+    if tx.focused() != Some((sh.parts)(s).state.key.as_str()) {
+        return false;
+    }
     let (serial, len) = {
         let p = (sh.parts_mut)(s);
         let n = p.state.columns.len().min(p.sources.len());
@@ -914,10 +994,14 @@ pub(super) fn strip_key<S: 'static>(
     match collection(sh, s, serial).key_taken(s, event, tx) {
         KeyTaken::ByController => {
             let p = (sh.parts_mut)(s);
+            p.state.suppress_hover();
             p.state.reveal(p.look, tx);
             return true;
         }
-        KeyTaken::ByHost => return true,
+        KeyTaken::ByHost => {
+            (sh.parts_mut)(s).state.suppress_hover();
+            return true;
+        }
         KeyTaken::No => {}
     }
     let m = event.mods;
@@ -926,6 +1010,7 @@ pub(super) fn strip_key<S: 'static>(
         && len > 1
         && (sh.escape_closes)(s)
     {
+        (sh.parts_mut)(s).state.suppress_hover();
         sh.emit(s, ColumnsIntent::CloseFrom(len - 1), tx);
         return true;
     }
@@ -935,6 +1020,7 @@ pub(super) fn strip_key<S: 'static>(
 /// A press on the blank space after the last column clears the selection in every column.
 pub(super) fn blank_press<S: 'static>(sh: &Rc<Shared<S>>, s: &mut S) {
     let p = (sh.parts_mut)(s);
+    p.state.folder_press = false;
     p.state.clear_selection(p.sources);
 }
 
@@ -945,11 +1031,13 @@ pub(super) fn drag_over<S: 'static>(
     tx: &mut Tx,
 ) -> bool {
     let p = (sh.parts_mut)(s);
+    let before = p.state.drop_column();
     if p.state.drag_over(at) {
         tx.wake_after(std::time::Duration::ZERO);
     }
     let geo = geometry(p.state, p.look);
-    p.state.drag.hover(&geo)
+    p.state.drag.hover(&geo);
+    p.state.drop_column() != before
 }
 
 pub(super) fn blank_zone<S: 'static>(sh: &Rc<Shared<S>>) -> DropZone<S> {
@@ -1026,7 +1114,7 @@ fn drive<S: 'static>(sh: &Rc<Shared<S>>, s: &mut S, now: f64, tx: &mut Tx) -> bo
         return false;
     }
     let geo = geometry(p.state, p.look);
-    let before = p.state.drag.hovered();
+    let before = p.state.drop_column();
     let step = p.state.drag.step(now, &geo, p.look.animations);
     let strip = keys::strip(&p.state.key);
     match step.strip {
@@ -1049,7 +1137,7 @@ fn drive<S: 'static>(sh: &Rc<Shared<S>>, s: &mut S, now: f64, tx: &mut Tx) -> bo
     if step.wake {
         tx.wake_after(std::time::Duration::ZERO);
     }
-    p.state.drag.hovered() != before
+    p.state.drop_column() != before
 }
 
 /// The strip's row of columns and its blank space.
@@ -1059,10 +1147,6 @@ pub(super) fn columns_row<S: 'static>(sh: &Rc<Shared<S>>, s: &S) -> El {
     let mut content = row().key("columns").h_full().min_h(0.0);
     let overflows = p.state.strip_overflows_now(p.look);
     p.state.strip_overflows.set(overflows);
-    if overflows {
-        let bar = BarLook::strip(p.look);
-        content = content.pb(bar.edge + bar.band());
-    }
     for depth in 0..n {
         content = content.child(column::shell(sh, s, depth));
     }
@@ -1071,7 +1155,7 @@ pub(super) fn columns_row<S: 'static>(sh: &Rc<Shared<S>>, s: &S) -> El {
     let blank_el = col()
         .key(blank_key.clone())
         .grow(1.0)
-        .min_w(0.0)
+        .min_w(p.state.resize_pad)
         .h_full()
         .a11y_hidden()
         .on_background_press(move |s: &mut S| blank_press(&blank, s));

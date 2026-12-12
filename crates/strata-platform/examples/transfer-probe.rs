@@ -21,9 +21,11 @@ mod probe {
 
     use rune::{App, AppHandle, AppSpec, Cx, El, Tx, WindowHandle, WindowSpec, col, text};
     use serde_json::{Value, json};
+    #[cfg(feature = "test-support")]
+    use strata_platform::transfer::SourceId;
     use strata_platform::transfer::{
-        Action, DataControl, DragOffer, Event, Prefer, ReadLimits, Route, Selection, SourceId,
-        SourceSpec, Transfer, Wants, Writer,
+        Action, DataControl, DragOffer, Event, Prefer, ReadLimits, Route, Selection, SourceSpec,
+        Transfer, Wants, Writer,
     };
     use strata_test_peer::protocol::{self, Offer, Via, fnv1a64};
 
@@ -211,6 +213,10 @@ mod probe {
                     "drag-actions",
                     json!({ "source": format!("{source:?}"), "chosen": chosen.map(|a| format!("{a:?}")) }),
                 ),
+                Event::DragModifiers { mods } => log(
+                    "drag-modifiers",
+                    json!({ "ctrl": mods.ctrl, "shift": mods.shift, "alt": mods.alt, "logo": mods.logo }),
+                ),
                 Event::Drop => {
                     log("drop", json!({}));
                     if let Some(offer) = DRAG.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -280,63 +286,71 @@ mod probe {
         })
     }
 
-    fn command(line: &str, tx: &mut Tx, handle: &AppHandle<State>) {
-        let Ok(cmd) = serde_json::from_str::<Value>(line) else {
-            return log("bad-command", json!({ "line": line }));
-        };
+    fn cmd_own(t: &Transfer, sel: Selection, via: Route, offers: Vec<Offer>) {
+        // The click or key that asked for the copy must be in before its serial is read.
+        let _ = t.dispatch();
+        match t.set_selection(sel, via, spec(offers)) {
+            Ok(id) => log(
+                "owned",
+                json!({ "source": id.get(), "via": via_name(via), "serial": t.latest_serial() }),
+            ),
+            Err(e) => log("own-error", json!({ "error": e.to_string() })),
+        }
+    }
+
+    fn cmd_read(t: &Transfer, sel: Selection, via: Route, mime: String) {
+        match t.selection(sel, via) {
+            Some(offer) => offer.read(&mime.clone(), ReadLimits::default(), move |r| match r {
+                Ok(bytes) => log("read", received(&mime, &bytes)),
+                Err(e) => log(
+                    "read-error",
+                    json!({ "mime": mime, "error": e.to_string() }),
+                ),
+            }),
+            None => log("read-error", json!({ "mime": mime, "error": "no offer" })),
+        }
+    }
+
+    fn selection_command(name: &str, t: &Transfer, cmd: &Value) -> bool {
         let field = |k: &str| cmd.get(k).cloned().unwrap_or(Value::Null);
-        let via = serde_json::from_value::<Via>(field("via")).map(route);
         let sel = serde_json::from_value::<protocol::Selection>(field("selection"))
             .map(selection)
             .unwrap_or(Selection::Clipboard);
-        if cmd["cmd"] == "open-window" {
-            return open_window(cmd["key"].as_str().unwrap_or("w1"));
-        }
-        let Some(t) = transfer() else {
-            return log("command-error", json!({ "error": "not attached" }));
+        let require_via = || match serde_json::from_value::<Via>(field("via")).map(route) {
+            Ok(via) => Some(via),
+            Err(_) => {
+                log("command-error", json!({ "error": "no via" }));
+                None
+            }
         };
-        match cmd["cmd"].as_str().unwrap_or_default() {
+        match name {
             "own" => {
-                let Ok(via) = via else {
-                    return log("command-error", json!({ "error": "no via" }));
-                };
-                let offers: Vec<Offer> =
-                    serde_json::from_value(field("offers")).unwrap_or_default();
-                // The click or key that asked for the copy must be in before its serial is read.
-                let _ = t.dispatch();
-                match t.set_selection(sel, via, spec(offers)) {
-                    Ok(id) => log(
-                        "owned",
-                        json!({ "source": id.get(), "via": via_name(via), "serial": t.latest_serial() }),
-                    ),
-                    Err(e) => log("own-error", json!({ "error": e.to_string() })),
+                if let Some(via) = require_via() {
+                    let offers: Vec<Offer> =
+                        serde_json::from_value(field("offers")).unwrap_or_default();
+                    cmd_own(t, sel, via, offers);
                 }
             }
             "targets" => {
-                let Ok(via) = via else {
-                    return log("command-error", json!({ "error": "no via" }));
-                };
-                let mimes = t.selection(sel, via).map(|o| o.mimes().to_vec());
-                log("targets", json!({ "via": via_name(via), "mimes": mimes }));
-            }
-            "read" => {
-                let Ok(via) = via else {
-                    return log("command-error", json!({ "error": "no via" }));
-                };
-                let mime = cmd["mime"].as_str().unwrap_or_default().to_owned();
-                match t.selection(sel, via) {
-                    Some(offer) => {
-                        offer.read(&mime.clone(), ReadLimits::default(), move |r| match r {
-                            Ok(bytes) => log("read", received(&mime, &bytes)),
-                            Err(e) => log(
-                                "read-error",
-                                json!({ "mime": mime, "error": e.to_string() }),
-                            ),
-                        })
-                    }
-                    None => log("read-error", json!({ "mime": mime, "error": "no offer" })),
+                if let Some(via) = require_via() {
+                    let mimes = t.selection(sel, via).map(|o| o.mimes().to_vec());
+                    log("targets", json!({ "via": via_name(via), "mimes": mimes }));
                 }
             }
+            "read" => {
+                if let Some(via) = require_via() {
+                    let mime = cmd["mime"].as_str().unwrap_or_default().to_owned();
+                    cmd_read(t, sel, via, mime);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    #[cfg(feature = "test-support")]
+    fn test_command(name: &str, t: &Transfer, cmd: &Value) -> bool {
+        match name {
             "owns" => {
                 let source = cmd["source"].as_u64().unwrap_or_default();
                 log(
@@ -352,6 +366,30 @@ mod probe {
                 "broke-own",
                 json!({ "ok": t.provoke_protocol_error_on_own_connection() }),
             ),
+            _ => return false,
+        }
+        true
+    }
+
+    fn command(line: &str, tx: &mut Tx, handle: &AppHandle<State>) {
+        let Ok(cmd) = serde_json::from_str::<Value>(line) else {
+            return log("bad-command", json!({ "line": line }));
+        };
+        let name = cmd["cmd"].as_str().unwrap_or_default();
+        if name == "open-window" {
+            return open_window(cmd["key"].as_str().unwrap_or("w1"));
+        }
+        let Some(t) = transfer() else {
+            return log("command-error", json!({ "error": "not attached" }));
+        };
+        if selection_command(name, &t, &cmd) {
+            return;
+        }
+        #[cfg(feature = "test-support")]
+        if test_command(name, &t, &cmd) {
+            return;
+        }
+        match name {
             // Shutdown from a thread that isn't the UI thread: refused, the substrate stays.
             "shutdown-elsewhere" => {
                 let r = std::thread::spawn(Transfer::shutdown).join();
@@ -449,8 +487,7 @@ mod probe {
         shutdown("close");
     }
 
-    pub(super) fn main() {
-        let args = rune::tooling::extra_args();
+    fn parse_wants(args: &[String]) -> Wants {
         let flag = |f: &str| args.iter().any(|a| a == f);
         let value = |f: &str| {
             args.iter()
@@ -458,14 +495,7 @@ mod probe {
                 .and_then(|i| args.get(i + 1))
                 .cloned()
         };
-        let title = args
-            .iter()
-            .position(|a| a == "--title")
-            .and_then(|i| args.get(i + 1))
-            .map_or("transfer-probe", |t| t.as_str());
-        ANSWER_ASK_WITH_MOVE.store(flag("--answer-ask-with-move"), Ordering::SeqCst);
-        CLEAR_ACTIONS_AFTER_DROP.store(flag("--clear-actions-after-drop"), Ordering::SeqCst);
-        let wants = Wants {
+        Wants {
             shared: !flag("--no-shared"),
             data_control: if flag("--own-data-control") {
                 DataControl::Own
@@ -477,9 +507,24 @@ mod probe {
                 _ => Prefer::Ext,
             },
             x11_fallback: flag("--x11-fallback"),
+            #[cfg(feature = "test-support")]
             as_if_no_shared_display: flag("--as-if-no-shared-display"),
+            #[cfg(feature = "test-support")]
             as_if_no_data_control: flag("--as-if-no-data-control"),
-        };
+        }
+    }
+
+    pub(super) fn main() {
+        let args = rune::tooling::extra_args();
+        let flag = |f: &str| args.iter().any(|a| a == f);
+        let title = args
+            .iter()
+            .position(|a| a == "--title")
+            .and_then(|i| args.get(i + 1))
+            .map_or("transfer-probe", |t| t.as_str());
+        ANSWER_ASK_WITH_MOVE.store(flag("--answer-ask-with-move"), Ordering::SeqCst);
+        CLEAR_ACTIONS_AFTER_DROP.store(flag("--clear-actions-after-drop"), Ordering::SeqCst);
+        let wants = parse_wants(args);
         rune::tooling::set_app_id("strata-transfer-probe");
         let app = App::new(AppSpec::new(title, (640.0, 400.0), State::default, view))
             .on_close(on_close)

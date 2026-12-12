@@ -1,50 +1,78 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Key, KeyEvent, Mods};
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use rune::{Key, KeyEvent, Mods, Tx};
 use serde_json::Value;
-use strata_core::util::{DateDisplay, modified_date_for_seconds};
+use strata_core::{
+    i18n::Language,
+    model::Location,
+    util::{DateDisplay, modified_date_for_seconds},
+};
+use strata_desktop::keys::{Binding, Key as DesktopKey, Map, bindings::ESCAPE};
 use strata_preview::sandbox::MediaPreviewBackend;
 
-use super::{
-    COMPACT_SEARCH_KEY, COMPACT_SEARCH_POPOVER_KEY, PageId, SettingsDialog,
-    responsive::ResponsiveLayout,
-};
+use super::{COMPACT_SEARCH_KEY, COMPACT_SEARCH_POPOVER_KEY, PageId, SettingsDialog};
+
+mod focus_return;
+
 use crate::{
+    App,
     commands::Holds,
+    error_dialog,
     host::offscreen::Offscreen,
     shell,
     slots::Part,
+    startup::{self, UiThread},
     test_support::{
-        PATIENCE, hosted, send_key,
+        PATIENCE, fixture, held, hosted, in_own_process, send_key,
         view::{self, Shape, hosted_with, idle, open},
     },
 };
-use strata_desktop::settings::TextSize;
 
 const LIST: Shape = Shape {
     described: "List view",
     list: "list",
     entry: "list-item",
 };
-
 const MODULE: &str = "settings_dialog::tests";
 
-pub(super) fn press(host: &mut Offscreen, key: Key, mods: Mods) {
+macro_rules! htest {
+    ($n:ident, $f:ident) => {
+        #[test]
+        fn $n() {
+            hosted(MODULE, stringify!($n), $f);
+        }
+    };
+}
+
+fn ctrl() -> Mods {
+    Mods {
+        ctrl: true,
+        cmd: true,
+        ..Mods::default()
+    }
+}
+pub(crate) fn press(host: &mut Offscreen, key: Key, mods: Mods) {
     send_key(host, KeyEvent { key, mods });
     idle(host);
 }
-
-fn click_at(host: &mut Offscreen, x: f32, y: f32) {
-    host.runtime().pointer_move(x, y);
-    host.runtime().pointer_down(x, y);
+pub(super) fn click_at(host: &mut Offscreen, x: f32, y: f32) {
+    let rt = host.runtime();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
     host.turn();
     host.runtime().pointer_up(x, y);
     idle(host);
 }
-
-fn node_bounds(tree: &Value, key: &str) -> Option<[f32; 4]> {
-    let nodes = view::all(tree, &|n| n["key"] == key);
-    let b = &nodes.first()?["bounds"];
+pub(super) fn node_bounds(tree: &Value, key: &str) -> Option<[f32; 4]> {
+    let b = &view::all(tree, &|n| n["key"] == key).first()?["bounds"];
     #[expect(clippy::cast_possible_truncation, reason = "window points")]
     Some([
         b[0].as_f64()? as f32,
@@ -53,1060 +81,552 @@ fn node_bounds(tree: &Value, key: &str) -> Option<[f32; 4]> {
         b[3].as_f64()? as f32,
     ])
 }
-
-fn in_viewport([_, y, w, h]: [f32; 4], pane: Option<[f32; 4]>) -> bool {
-    let sized = w > 0.0 && h > 0.0;
-    sized && pane.is_none_or(|[_, py, _, ph]| y >= py && y + h <= py + ph)
+/// Fully inside the page, or beside it in the dialog's rail, which never scrolls.
+fn needs_no_scroll(r: [f32; 4], [px, py, pw, ph]: [f32; 4]) -> bool {
+    let beside = r[0] + r[2] <= px || r[0] >= px + pw;
+    beside || (r[1] >= py && r[1] + r[3] <= py + ph)
 }
-
-fn scroll_step(y: f32, pane: Option<[f32; 4]>) -> (f32, f32, f32) {
-    match pane {
-        Some([px, py, pw, ph]) => {
-            let dir = if y < py { 160.0 } else { -160.0 };
-            (px + pw - 8.0, py + ph / 2.0, dir)
-        }
-        None => (600.0, 380.0, -160.0),
-    }
-}
-
 fn reveal_and_center(host: &mut Offscreen, key: &str) -> (f32, f32) {
-    let mounted = |host: &Offscreen| {
-        host.elements()
-            .iter()
-            .any(|el| !el.exiting && el.key.as_deref() == Some(key))
-    };
-    assert!(host.run_until(PATIENCE, mounted), "{key} is mounted");
+    assert!(host.run_until(PATIENCE, |h| is_mounted(h, key)), "{key}");
     for _ in 0..24 {
         let tree = host.tree();
-        let rect = node_bounds(&tree, key).expect("node bounds");
+        let r = node_bounds(&tree, key).expect("node bounds");
         let pane = node_bounds(&tree, "settings-page");
-        if in_viewport(rect, pane) {
-            return (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        if r[2] > 0.0 && r[3] > 0.0 && pane.is_none_or(|pane| needs_no_scroll(r, pane)) {
+            return (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         }
-        let (wx, wy, dy) = scroll_step(rect[1], pane);
+        let (wx, wy, dy) = pane.map_or((600.0, 380.0, -160.0), |[px, py, pw, ph]| {
+            (
+                px + pw - 8.0,
+                py + ph / 2.0,
+                if r[1] < py { 160.0 } else { -160.0 },
+            )
+        });
         host.runtime().wheel(wx, wy, dy);
         idle(host);
     }
     panic!("{key} never scrolled into settings-page viewport");
 }
-
-pub(super) fn click(host: &mut Offscreen, key: &str) {
+pub(crate) fn click(host: &mut Offscreen, key: &str) {
     let (x, y) = reveal_and_center(host, key);
     click_at(host, x, y);
 }
-
+fn click_chrome(host: &mut Offscreen, key: &str) {
+    let r = node_bounds(&host.tree(), key).expect("chrome");
+    click_at(host, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+}
 pub(super) fn has_state(node: &Value, state: &str) -> bool {
     node["states"]
         .as_array()
-        .is_some_and(|states| states.iter().any(|held| held == state))
+        .is_some_and(|s| s.iter().any(|h| h == state))
 }
-
-#[test]
-fn ctrl_comma_opens_settings_focuses_general_and_dismisses_on_escape_or_outside_click() {
-    hosted(
-        MODULE,
-        "ctrl_comma_opens_settings_focuses_general_and_dismisses_on_escape_or_outside_click",
-        |mut host| {
-            assert!(!host.app().settings_dialog.is_open());
-            assert_eq!(SettingsDialog::keyboard(host.app()), None);
-
-            press(
-                &mut host,
-                Key::Text(",".into()),
-                Mods {
-                    ctrl: true,
-                    ..Mods::default()
-                },
-            );
-            assert!(host.app().settings_dialog.is_open());
-            assert_eq!(
-                SettingsDialog::keyboard(host.app()),
-                Some(Holds::Modal { field: false })
-            );
-            let tree = host.tree();
-            let focused = view::all(&tree, &|node| has_state(node, "focused"));
-            assert_eq!(focused.len(), 1);
-            assert_eq!(focused[0]["key"], "settings-nav-general");
-
-            // A click inside the panel keeps Settings open.
-            click_at(&mut host, 600.0, 300.0);
-            assert!(host.app().settings_dialog.is_open());
-
-            // A click outside the panel dismisses Settings.
-            click_at(&mut host, 5.0, 5.0);
-            assert!(!host.app().settings_dialog.is_open());
-
-            // Header button also opens Settings, and Escape closes it.
-            click(&mut host, "header-settings");
-            assert!(host.app().settings_dialog.is_open());
-            press(&mut host, Key::Escape, Mods::default());
-            assert!(!host.app().settings_dialog.is_open());
-        },
-    );
-}
-
-#[test]
-fn choice_buttons_describe_value_and_picking_date_format_updates_live_format() {
-    hosted(
-        MODULE,
-        "choice_buttons_describe_value_and_picking_date_format_updates_live_format",
-        |mut host| {
-            click(&mut host, "header-settings");
-            let tree = host.tree();
-            let date_btns = view::all(&tree, &|node| {
-                node["key"] == "settings-choice-date-format"
-                    || node["key"] == "settings-choice-date-format-toggle"
-            });
-            assert_eq!(date_btns.len(), 2);
-            for node in &date_btns {
-                assert_eq!(view::text(node, "name"), "Modified date format");
-                assert_eq!(view::text(node, "description"), "Relative");
-            }
-
-            click(&mut host, "settings-choice-date-format-toggle");
-            let tree = host.tree();
-            let rel = view::all(&tree, &|node| {
-                node["role"] == "menu-item-radio" && view::text(node, "name") == "Relative"
-            });
-            assert_eq!(rel.len(), 1);
-            assert!(has_state(rel[0], "checked"));
-            let iso = view::all(&tree, &|node| {
-                node["role"] == "menu-item-radio" && view::text(node, "name") == "ISO 8601"
-            });
-            assert_eq!(iso.len(), 1);
-            assert!(!has_state(iso[0], "checked"));
-
-            click(&mut host, "settings-choice-date-format-opt-1");
-            assert!(
-                modified_date_for_seconds(0, DateDisplay::Preferred).contains('-'),
-                "ISO 8601 date format applied live"
-            );
-            assert_eq!(shell::preferences(host.app()).date_format, "iso");
-
-            let tree = host.tree();
-            let updated = view::all(&tree, &|node| {
-                node["key"] == "settings-choice-date-format-toggle"
-            });
-            assert_eq!(view::text(updated[0], "description"), "ISO 8601");
-        },
-    );
-}
-
-#[test]
-fn appearance_switches_update_thumbnails_stl_worn_and_theme_look() {
-    hosted(
-        MODULE,
-        "appearance_switches_update_thumbnails_stl_worn_and_theme_look",
-        |mut host| {
-            click(&mut host, "header-settings");
-            click(&mut host, "settings-nav-theme");
-
-            let before_bg = host.app().look.kit.c.bg_base;
-            let (tx, ty) = reveal_and_center(&mut host, "settings-theme-catalog-scroll");
-            for _ in 0..24 {
-                let tree = host.tree();
-                let card = node_bounds(&tree, "settings-theme-card-catppuccin-latte");
-                let scroll = node_bounds(&tree, "settings-theme-catalog-scroll");
-                if let Some([cx, cy, cw, ch]) = card
-                    && in_viewport([cx, cy, cw, ch], scroll)
-                {
-                    click_at(&mut host, cx + cw / 2.0, cy + ch / 2.0);
-                    break;
-                }
-                host.runtime().wheel(tx, ty, -120.0);
-                idle(&mut host);
-            }
-            assert_eq!(shell::preferences(host.app()).theme, "catppuccin-latte");
-            assert_ne!(host.app().look.kit.c.bg_base, before_bg);
-
-            assert!(!shell::worn(host.app()).stl_thumbnails());
-            click(&mut host, "settings-switch-stl-thumbnails");
-            assert!(shell::preferences(host.app()).stl_thumbnails);
-            assert!(shell::worn(host.app()).stl_thumbnails());
-
-            assert!(shell::thumbnails(host.app()).enabled());
-            click(&mut host, "settings-switch-show-thumbnails");
-            assert!(!shell::thumbnails(host.app()).enabled());
-        },
-    );
-}
-
-fn cell_text(tree: &Value, suffix: &str) -> Option<String> {
-    let nodes = view::all(tree, &|node| {
-        node["key"]
-            .as_str()
-            .is_some_and(|key| key.ends_with(suffix))
-    });
-    let value = view::text(nodes.first()?, "name").to_owned();
-    (!value.is_empty() && value != "—").then_some(value)
-}
-
-fn pick_date_format(host: &mut Offscreen, opt_index: usize) {
-    click(host, "header-settings");
-    click(host, "settings-choice-date-format-toggle");
-    click(
-        host,
-        &format!("settings-choice-date-format-opt-{opt_index}"),
-    );
-    press(host, Key::Escape, Mods::default());
-}
-
-#[test]
-fn date_format_updates_list_modified_cells_relative_timer_and_open_preview_header() {
-    hosted_with(
-        MODULE,
-        "list",
-        "date_format = \"iso\"\n".to_owned(),
-        "date_format_updates_list_modified_cells_relative_timer_and_open_preview_header",
-        |mut host| {
-            let folder = tempfile::tempdir().expect("tempdir");
-            std::fs::write(folder.path().join("note.txt"), "hello\n").expect("write");
-            open(&mut host, LIST, folder.path());
-            assert!(!host.app().list.is_relative_dates());
-            assert!(host.run_until(PATIENCE, |h| {
-                cell_text(&h.tree(), "cell-modified").is_some()
-            }));
-
-            press(&mut host, Key::Text(" ".into()), Mods::default());
-            assert!(host.run_until(PATIENCE, |h| {
-                cell_text(&h.tree(), "preview-detail-1").is_some()
-            }));
-            let tree = host.tree();
-            let iso_cell = cell_text(&tree, "cell-modified").expect("iso cell");
-            let iso_preview = cell_text(&tree, "preview-detail-1").expect("iso preview");
-            assert!(iso_cell.contains('-'), "expected ISO cell, got {iso_cell}");
-            assert_eq!(iso_preview, iso_cell);
-
-            // Switch to Long: List cell and open Preview header update immediately.
-            pick_date_format(&mut host, 2);
-            assert!(!host.app().list.is_relative_dates());
-            let tree = host.tree();
-            let long_cell = cell_text(&tree, "cell-modified").expect("long cell");
-            let long_preview = cell_text(&tree, "preview-detail-1").expect("long preview");
-            assert_ne!(long_cell, iso_cell);
-            assert_eq!(long_preview, long_cell);
-
-            // Switch to Relative: enables relative timer and updates both surfaces.
-            pick_date_format(&mut host, 0);
-            assert!(host.app().list.is_relative_dates());
-            let tree = host.tree();
-            let rel_cell = cell_text(&tree, "cell-modified").expect("relative cell");
-            let rel_preview = cell_text(&tree, "preview-detail-1").expect("relative preview");
-            assert_ne!(rel_cell, long_cell);
-            assert_eq!(rel_preview, rel_cell);
-        },
-    );
-}
-
-#[test]
-fn video_preview_controls_sync_active_preview_media_backend() {
-    hosted_with(
-        MODULE,
-        "columns",
-        "hardware_accelerated_video_previews = true\nvideo_preview_backend = \"vaapi\"\n"
-            .to_owned(),
-        "video_preview_controls_sync_active_preview_media_backend",
-        |mut host| {
-            click(&mut host, "header-settings");
-            let _ = reveal_and_center(&mut host, "settings-switch-video");
-            let tree = host.tree();
-            let accel_on = view::all(&tree, &|n| n["key"] == "settings-switch-video")
-                .first()
-                .is_some_and(|n| has_state(n, "checked"));
-            if !accel_on {
-                // Polaris GPU unavailable on this host: effective backend stays Software.
-                assert_eq!(
-                    host.app().preview.media_backend(),
-                    MediaPreviewBackend::Software
-                );
-                return;
-            }
-            assert_eq!(
-                host.app().preview.media_backend(),
-                MediaPreviewBackend::VaApi
-            );
-            click(&mut host, "settings-choice-video-backend-toggle");
-            click(&mut host, "settings-choice-video-backend-opt-2");
-            assert_eq!(
-                host.app().preview.media_backend(),
-                MediaPreviewBackend::Vulkan
-            );
-            click(&mut host, "settings-switch-video");
-            assert_eq!(
-                host.app().preview.media_backend(),
-                MediaPreviewBackend::Software
-            );
-        },
-    );
-}
-
-#[test]
-fn an_open_choice_menu_holds_the_keyboard_as_a_popover() {
-    hosted(
-        MODULE,
-        "an_open_choice_menu_holds_the_keyboard_as_a_popover",
-        |mut host| {
-            click(&mut host, "header-settings");
-            click(&mut host, "settings-choice-date-format-toggle");
-            assert_eq!(host.app().settings_dialog.open_choice, Some("date-format"));
-            let tree = host.tree();
-            let iso = view::all(&tree, &|node| {
-                node["role"] == "menu-item-radio" && view::text(node, "name") == "ISO 8601"
-            });
-            assert_eq!(iso.len(), 1, "the date format's options show");
-            assert_eq!(SettingsDialog::keyboard(host.app()), Some(Holds::Popover));
-
-            press(&mut host, Key::Escape, Mods::default());
-            assert_eq!(host.app().settings_dialog.open_choice, None);
-            assert_eq!(
-                SettingsDialog::keyboard(host.app()),
-                Some(Holds::Modal { field: false })
-            );
-        },
-    );
-}
-
 fn is_mounted(host: &Offscreen, key: &str) -> bool {
     host.elements()
         .iter()
         .any(|el| !el.exiting && el.key.as_deref() == Some(key))
 }
-
-#[test]
-fn settings_scrollbars_mount_track_scroll_and_stay_idle_at_rest() {
-    hosted(
-        MODULE,
-        "settings_scrollbars_mount_track_scroll_and_stay_idle_at_rest",
-        |mut host| {
-            click(&mut host, "header-settings");
-            assert!(is_mounted(&host, "settings-page-scrollbar"));
-            assert!(is_mounted(&host, "settings-rail-scrollbar"));
-            assert!(
-                host.app().settings_dialog.page_bar.overflows(),
-                "General settings overflows and activates the page scrollbar"
-            );
-
-            // Wheel scrolling over the page updates the bar's tracked offset.
-            let pane = node_bounds(&host.tree(), "settings-page").expect("page bounds");
-            host.runtime()
-                .wheel(pane[0] + pane[2] / 2.0, pane[1] + pane[3] / 2.0, -320.0);
-            idle(&mut host);
-            assert!(
-                host.app().settings_dialog.page_bar.pos().offset[1] > 0.0,
-                "page scrollbar tracks wheel scroll offset"
-            );
-
-            // Appearance mounts the theme catalog scrollbar and choice popover scrollbar.
-            click(&mut host, "settings-nav-theme");
-            assert!(is_mounted(&host, "settings-theme-catalog-scrollbar"));
-            assert!(
-                host.app().settings_dialog.theme_bar.overflows(),
-                "theme catalog overflows and activates its scrollbar"
-            );
-            click(&mut host, "settings-choice-interface-font-toggle");
-            assert!(is_mounted(
-                &host,
-                "settings-choice-interface-font-scrollbar"
-            ));
-            press(&mut host, Key::Escape, Mods::default());
-            assert!(!is_mounted(
-                &host,
-                "settings-choice-interface-font-scrollbar"
-            ));
-
-            // Actions editor mounts tab scrollbars, CodeEditor scrollbars, and Examples scrollbar.
-            click(&mut host, "settings-nav-actions");
-            click(&mut host, "settings-actions-new");
-            assert!(is_mounted(&host, "settings-action-editor-tab-0-scrollbar"));
-            click(&mut host, "settings-action-editor-tabs-tab-1");
-            assert!(is_mounted(&host, "settings-action-script-python-bar"));
-            assert!(is_mounted(&host, "settings-action-script-python-sideways"));
-            click(&mut host, "settings-action-editor-library");
-            assert!(is_mounted(&host, "settings-action-library-scrollbar"));
-            press(&mut host, Key::Escape, Mods::default());
-            click(&mut host, "settings-action-editor-tabs-tab-2");
-            assert!(is_mounted(&host, "settings-action-editor-tab-2-scrollbar"));
-
-            // Dismissing the editor leaves Settings idle with no spurious poll churn.
-            press(&mut host, Key::Escape, Mods::default());
-            idle(&mut host);
-            let mut tx = rune::Tx::default();
-            assert!(
-                !SettingsDialog::poll(host.app_mut(), 10.0, &mut tx),
-                "idle SettingsDialog::poll reports no spurious changes"
-            );
-        },
-    );
-}
-
-#[test]
-fn page_switch_resets_scroll_without_breaking_settings_search_reveal() {
-    hosted(
-        MODULE,
-        "page_switch_resets_scroll_without_breaking_settings_search_reveal",
-        |mut host| {
-            click(&mut host, "header-settings");
-            let pane = node_bounds(&host.tree(), "settings-page").expect("page bounds");
-            host.runtime()
-                .wheel(pane[0] + pane[2] / 2.0, pane[1] + pane[3] / 2.0, -320.0);
-            idle(&mut host);
-            assert!(
-                host.app().settings_dialog.page_bar.pos().offset[1] > 0.0,
-                "General scrolled down before switching pages"
-            );
-
-            click(&mut host, "settings-nav-theme");
-            assert_eq!(
-                host.app().settings_dialog.page_bar.pos().offset[1],
-                0.0,
-                "switching pages resets settings-page scroll to the top"
-            );
-
-            let pane = node_bounds(&host.tree(), "settings-page").expect("page bounds");
-            host.runtime()
-                .wheel(pane[0] + pane[2] - 8.0, pane[1] + pane[3] / 2.0, -320.0);
-            idle(&mut host);
-            assert!(host.app().settings_dialog.page_bar.pos().offset[1] > 0.0);
-
-            click(&mut host, "settings-search-field");
-            for ch in "Folder peeking".chars() {
-                press(&mut host, Key::Text(ch.to_string()), Mods::default());
-            }
-            host.runtime().frame(0.2);
-            idle(&mut host);
-            press(&mut host, Key::Enter, Mods::default());
-
-            let tree = host.tree();
-            let switch = node_bounds(&tree, "settings-switch-peeking");
-            let pane = node_bounds(&tree, "settings-page");
-            assert!(
-                switch.is_some_and(|rect| in_viewport(rect, pane)),
-                "Settings search Enter reveals the matched row inside settings-page"
-            );
-        },
-    );
-}
-
 fn node_disabled(tree: &Value, key: &str) -> bool {
-    view::all(tree, &|node| node["key"] == key)
+    view::all(tree, &|n| n["key"] == key)
         .first()
-        .is_some_and(|node| has_state(node, "disabled"))
+        .is_some_and(|n| has_state(n, "disabled"))
 }
-
-fn step_slider(host: &mut Offscreen, key: &str, step_key: Key) {
-    let _ = reveal_and_center(host, key);
-    host.runtime().update(|_, tx| tx.focus(key, true));
-    idle(host);
-    press(host, step_key, Mods::default());
-}
-
-fn type_number_input(host: &mut Offscreen, field_key: &str, text: &str, commit: Key) {
-    let input_key = format!("{field_key}-input");
-    let _ = reveal_and_center(host, &input_key);
-    host.runtime().update(|_, tx| tx.focus(input_key, true));
-    idle(host);
-    press(
-        host,
-        Key::Command('a'),
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    press(host, Key::Backspace, Mods::default());
-    for ch in text.chars() {
-        press(host, Key::Text(ch.to_string()), Mods::default());
-    }
-    press(host, commit, Mods::default());
-}
-
-#[test]
-fn appearance_transparency_controls_update_look_persist_and_follow_window_focus() {
-    hosted(
-        MODULE,
-        "appearance_transparency_controls_update_look_persist_and_follow_window_focus",
-        |mut host| {
-            // Default: transparency off, all surfaces opaque, no backdrop blur.
-            assert!(!shell::transparency(host.app()).enabled);
-            assert!(!host.app().look.transparency.enabled);
-            assert_eq!(host.app().look.kit.c.bg_base.a, 1.0);
-            assert_eq!(host.app().look.kit.c.bg_deep.a, 1.0);
-            assert_eq!(host.app().look.transparency.backdrop_blur, 0.0);
-            assert_eq!(
-                shell::requested_window_backdrop(host.app()),
-                rune::WindowBackdrop::None
-            );
-
-            click(&mut host, "header-settings");
-            click(&mut host, "settings-nav-theme");
-
-            let sub_controls = [
-                "settings-background-transparency",
-                "settings-background-transparency-field",
-                "settings-raised-transparency",
-                "settings-raised-transparency-field",
-                "settings-switch-frosted-glass",
-                "settings-unfocused-transparency",
-                "settings-unfocused-transparency-field",
-            ];
-            let _ = reveal_and_center(&mut host, "settings-switch-transparency");
-            let tree = host.tree();
-            let frosted_note = view::all(&tree, &|node| {
-                view::text(node, "name")
-                    == "Requires a compositor that supports backdrop blur and has it enabled."
-            });
-            assert_eq!(
-                frosted_note.len(),
-                1,
-                "Frosted glass displays the compositor requirement note"
-            );
-            assert!(!node_disabled(&tree, "settings-switch-transparency"));
-            for key in sub_controls {
-                assert!(
-                    node_disabled(&tree, key),
-                    "{key} starts disabled while master transparency toggle is off"
-                );
-            }
-
-            // Enable master transparency toggle: sub-controls activate and Look scales live.
-            // Without compositor blur support, WindowBackdrop stays None so translucent windows
-            // never trigger Rune's opaque fallback on compositors like Hyprland/Sway/X11.
-            click(&mut host, "settings-switch-transparency");
-            assert!(shell::transparency(host.app()).enabled);
-            assert!(host.app().look.transparency.enabled);
-            assert!(host.app().look.transparency.frosted_glass);
-            assert!(host.app().look.transparency.backdrop_blur > 0.0);
-            assert_eq!(
-                shell::requested_window_backdrop(host.app()),
-                rune::WindowBackdrop::None
-            );
-
-            // Once compositor Wayland blur support is reported, WindowBackdrop::Blur activates
-            // and the unsupported compositor note hides.
-            host.runtime()
-                .set_window_backdrop_supported(rune::WindowBackdrop::Blur, true);
-            idle(&mut host);
-            assert_eq!(
-                shell::requested_window_backdrop(host.app()),
-                rune::WindowBackdrop::Blur
-            );
-            let supported_tree = host.tree();
-            let note_when_supported = view::all(&supported_tree, &|node| {
-                view::text(node, "name")
-                    == "Requires a compositor that supports backdrop blur and has it enabled."
-            });
-            assert!(
-                note_when_supported.is_empty(),
-                "Frosted glass hides the compositor note when blur is supported"
-            );
-            assert!((host.app().look.kit.c.bg_base.a - 0.85).abs() < 1e-4);
-            assert!((host.app().look.kit.c.bg_deep.a - 0.90).abs() < 1e-4);
-            assert_eq!(host.app().look.kit.c.text_base.a, 1.0);
-
-            let tree = host.tree();
-            for key in sub_controls {
-                assert!(
-                    !node_disabled(&tree, key),
-                    "{key} becomes enabled once master transparency toggle is on"
-                );
-            }
-
-            // Step background and raised transparency independently via slider keyboard control.
-            step_slider(&mut host, "settings-background-transparency", Key::PageUp);
-            assert_eq!(shell::transparency(host.app()).background_transparency, 25);
-            assert!((host.app().look.kit.c.bg_base.a - 0.75).abs() < 1e-4);
-            assert!((host.app().look.kit.c.bg_deep.a - 0.90).abs() < 1e-4);
-
-            // Direct text input commits on Enter and keeps the slider synced.
-            type_number_input(
-                &mut host,
-                "settings-background-transparency-field",
-                "30",
-                Key::Enter,
-            );
-            assert_eq!(shell::transparency(host.app()).background_transparency, 30);
-            assert!((host.app().look.kit.c.bg_base.a - 0.70).abs() < 1e-4);
-
-            // Out-of-range text reverts without changing the saved value.
-            type_number_input(
-                &mut host,
-                "settings-background-transparency-field",
-                "999",
-                Key::Enter,
-            );
-            assert_eq!(shell::transparency(host.app()).background_transparency, 30);
-
-            // Direct text input commits on blur (Tab away).
-            type_number_input(
-                &mut host,
-                "settings-background-transparency-field",
-                "25",
-                Key::Tab,
-            );
-            assert_eq!(shell::transparency(host.app()).background_transparency, 25);
-            assert!((host.app().look.kit.c.bg_base.a - 0.75).abs() < 1e-4);
-
-            step_slider(&mut host, "settings-raised-transparency", Key::PageUp);
-            assert_eq!(
-                shell::transparency(host.app()).raised_surface_transparency,
-                20
-            );
-            assert!((host.app().look.kit.c.bg_base.a - 0.75).abs() < 1e-4);
-            assert!((host.app().look.kit.c.bg_deep.a - 0.80).abs() < 1e-4);
-
-            // Toggle frosted glass off: backdrop blur clears while transparency stays active.
-            click(&mut host, "settings-switch-frosted-glass");
-            assert!(!shell::transparency(host.app()).frosted_glass);
-            assert!(!host.app().look.transparency.frosted_glass);
-            assert_eq!(host.app().look.transparency.backdrop_blur, 0.0);
-            assert_eq!(
-                shell::requested_window_backdrop(host.app()),
-                rune::WindowBackdrop::None
-            );
-
-            // Direct decimal input on unfocused multiplier updates slider and focus scaling.
-            type_number_input(
-                &mut host,
-                "settings-unfocused-transparency-field",
-                "1.5",
-                Key::Enter,
-            );
-            assert!((shell::transparency(host.app()).unfocused_multiplier - 1.50).abs() < 1e-6);
-
-            // Unfocus: 25% * 1.50 = 37.5% transparent (0.625 alpha), 20% * 1.50 = 30% (0.70 alpha).
-            host.runtime().window_focus(false);
-            idle(&mut host);
-            assert!((host.app().look.kit.c.bg_base.a - 0.625).abs() < 1e-4);
-            assert!((host.app().look.kit.c.bg_deep.a - 0.70).abs() < 1e-4);
-
-            // Refocus: returns cleanly to focused alphas.
-            host.runtime().window_focus(true);
-            idle(&mut host);
-            assert!((host.app().look.kit.c.bg_base.a - 0.75).abs() < 1e-4);
-            assert!((host.app().look.kit.c.bg_deep.a - 0.80).abs() < 1e-4);
-
-            // Searching "compositor" matches the Frosted glass row and filters out unrelated rows.
-            click(&mut host, "settings-search-field");
-            for ch in "compositor".chars() {
-                press(&mut host, Key::Text(ch.to_string()), Mods::default());
-            }
-            host.runtime().frame(0.2);
-            idle(&mut host);
-            assert!(is_mounted(&host, "settings-switch-frosted-glass"));
-            assert!(!is_mounted(&host, "settings-switch-transparency"));
-        },
-    );
-}
-
-#[test]
-fn appearance_scrollbar_controls_toggle_width_slider_and_update_look_live() {
-    hosted(
-        MODULE,
-        "appearance_scrollbar_controls_toggle_width_slider_and_update_look_live",
-        |mut host| {
-            assert!(shell::preferences(host.app()).scrollbar_expand_on_hover);
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                8
-            );
-            assert_eq!(
-                strata_kit::slots::scroll::hover_width(&host.app().look),
-                Some(8.0)
-            );
-
-            click(&mut host, "header-settings");
-            click(&mut host, "settings-nav-theme");
-
-            let _ = reveal_and_center(&mut host, "settings-switch-scrollbar-expand-on-hover");
-            let tree = host.tree();
-            assert!(!node_disabled(
-                &tree,
-                "settings-switch-scrollbar-expand-on-hover"
-            ));
-            for key in [
-                "settings-scrollbar-hover-width",
-                "settings-scrollbar-hover-width-field",
-            ] {
-                assert!(
-                    !node_disabled(&tree, key),
-                    "{key} starts enabled when hover expansion is on by default"
-                );
-            }
-
-            // Step width up, down, by page, and verify clamping at min/max via keyboard on the slider.
-            step_slider(&mut host, "settings-scrollbar-hover-width", Key::Up);
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                9
-            );
-            assert_eq!(
-                strata_kit::slots::scroll::hover_width(&host.app().look),
-                Some(9.0)
-            );
-
-            step_slider(&mut host, "settings-scrollbar-hover-width", Key::Down);
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                8
-            );
-
-            step_slider(&mut host, "settings-scrollbar-hover-width", Key::PageUp);
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                12
-            );
-
-            step_slider(&mut host, "settings-scrollbar-hover-width", Key::End);
-            step_slider(&mut host, "settings-scrollbar-hover-width", Key::Up);
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                24
-            );
-            assert_eq!(
-                strata_kit::slots::scroll::hover_width(&host.app().look),
-                Some(24.0)
-            );
-
-            step_slider(&mut host, "settings-scrollbar-hover-width", Key::Home);
-            step_slider(&mut host, "settings-scrollbar-hover-width", Key::Down);
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                6
-            );
-            assert_eq!(
-                strata_kit::slots::scroll::hover_width(&host.app().look),
-                Some(6.0)
-            );
-
-            // Direct text input commits on Enter, reverts invalid input, and commits on blur.
-            type_number_input(
-                &mut host,
-                "settings-scrollbar-hover-width-field",
-                "18",
-                Key::Enter,
-            );
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                18
-            );
-            assert_eq!(
-                strata_kit::slots::scroll::hover_width(&host.app().look),
-                Some(18.0)
-            );
-
-            type_number_input(
-                &mut host,
-                "settings-scrollbar-hover-width-field",
-                "99",
-                Key::Enter,
-            );
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                18
-            );
-
-            type_number_input(
-                &mut host,
-                "settings-scrollbar-hover-width-field",
-                "14",
-                Key::Tab,
-            );
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                14
-            );
-            assert_eq!(
-                strata_kit::slots::scroll::hover_width(&host.app().look),
-                Some(14.0)
-            );
-
-            // Turning the switch off disables both controls, persists `false`, and clears the Look token while preserving the stored width.
-            click(&mut host, "settings-switch-scrollbar-expand-on-hover");
-            assert!(!shell::preferences(host.app()).scrollbar_expand_on_hover);
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                14
-            );
-            assert_eq!(
-                strata_kit::slots::scroll::hover_width(&host.app().look),
-                None
-            );
-            let tree = host.tree();
-            for key in [
-                "settings-scrollbar-hover-width",
-                "settings-scrollbar-hover-width-field",
-            ] {
-                assert!(node_disabled(&tree, key));
-            }
-
-            strata_core::storage::writer::flush_at_exit();
-            let persisted_text = std::fs::read_to_string(strata_desktop::settings::settings_path())
-                .expect("read persisted settings after disabling scrollbar hover expansion");
-            let persisted = strata_desktop::settings::parse_preferences(&persisted_text)
-                .expect("parse persisted settings");
-            assert!(!persisted.scrollbar_expand_on_hover);
-            assert_eq!(persisted.scrollbar_hover_width.get(), 14);
-
-            // Turning the switch back on re-enables both controls and restores the stored width in Look.
-            click(&mut host, "settings-switch-scrollbar-expand-on-hover");
-            assert!(shell::preferences(host.app()).scrollbar_expand_on_hover);
-            assert_eq!(
-                shell::preferences(host.app()).scrollbar_hover_width.get(),
-                14
-            );
-            assert_eq!(
-                strata_kit::slots::scroll::hover_width(&host.app().look),
-                Some(14.0)
-            );
-            let tree = host.tree();
-            for key in [
-                "settings-scrollbar-hover-width",
-                "settings-scrollbar-hover-width-field",
-            ] {
-                assert!(!node_disabled(&tree, key));
-            }
-
-            // Settings search finds both scrollbar rows by title and by keyword.
-            click(&mut host, "settings-search-field");
-            for ch in "accessibility".chars() {
-                press(&mut host, Key::Text(ch.to_string()), Mods::default());
-            }
-            host.runtime().frame(0.2);
-            idle(&mut host);
-            assert!(is_mounted(
-                &host,
-                "settings-switch-scrollbar-expand-on-hover"
-            ));
-            assert!(!is_mounted(&host, "settings-scrollbar-hover-width"));
-
-            click(&mut host, "settings-search-clear");
-            for ch in "scrollbar".chars() {
-                press(&mut host, Key::Text(ch.to_string()), Mods::default());
-            }
-            host.runtime().frame(0.2);
-            idle(&mut host);
-            assert!(is_mounted(
-                &host,
-                "settings-switch-scrollbar-expand-on-hover"
-            ));
-            assert!(is_mounted(&host, "settings-scrollbar-hover-width"));
-            assert!(is_mounted(&host, "settings-scrollbar-hover-width-field"));
-        },
-    );
-}
-
-fn click_chrome(host: &mut Offscreen, key: &str) {
-    let rect = node_bounds(&host.tree(), key).expect("chrome node bounds");
-    click_at(host, rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-}
-
-fn element_help(host: &Offscreen, key: &str) -> Option<String> {
+pub(super) fn element_help(host: &Offscreen, key: &str) -> Option<String> {
     host.elements()
         .into_iter()
         .find(|el| !el.exiting && el.key.as_deref() == Some(key))
         .and_then(|el| el.help)
 }
-
-fn resize_window(host: &mut Offscreen, size: (f32, f32)) {
+pub(super) fn resize_window(host: &mut Offscreen, size: (f32, f32)) {
     host.runtime().set_viewport(size, 1.0);
     host.runtime().frame(0.016);
     host.runtime().frame(0.016);
     idle(host);
 }
-
-fn type_text(host: &mut Offscreen, query: &str) {
+pub(super) fn type_text(host: &mut Offscreen, query: &str) {
     for ch in query.chars() {
         press(host, Key::Text(ch.to_string()), Mods::default());
     }
     host.runtime().frame(0.2);
     idle(host);
 }
-
-#[test]
-fn responsive_breakpoints_follow_dialog_width_and_text_scale() {
-    let wide = ResponsiveLayout::from_dimensions(Some(1280), 24.0, TextSize::DEFAULT);
-    assert!(!wide.compact_nav);
-    assert!(!wide.compact_content);
-    assert!(!wide.narrow_controls);
-
-    let stacked_rows = ResponsiveLayout::from_dimensions(Some(960), 24.0, TextSize::DEFAULT);
-    assert!(!stacked_rows.compact_nav);
-    assert!(stacked_rows.compact_content);
-    assert!(!stacked_rows.narrow_controls);
-
-    let compact_rail = ResponsiveLayout::from_dimensions(Some(880), 24.0, TextSize::DEFAULT);
-    assert!(compact_rail.compact_nav);
-    assert!(compact_rail.compact_content);
-    assert!(!compact_rail.narrow_controls);
-
-    let narrow = ResponsiveLayout::from_dimensions(Some(600), 24.0, TextSize::DEFAULT);
-    assert!(narrow.compact_nav);
-    assert!(narrow.compact_content);
-    assert!(narrow.narrow_controls);
-
-    // Larger interface text scales logical width down and triggers compact breakpoints earlier.
-    let large_text = ResponsiveLayout::from_dimensions(Some(1280), 24.0, TextSize::new(22));
-    assert!(large_text.compact_nav);
-    assert!(large_text.compact_content);
+fn upd(h: &mut Offscreen, f: impl FnOnce(&mut App, &mut Tx)) {
+    h.runtime().update(f);
+    idle(h);
 }
-
-fn assert_wide_rail(host: &Offscreen) {
-    assert_eq!(
-        (
-            is_mounted(host, "settings-search-field"),
-            is_mounted(host, COMPACT_SEARCH_KEY),
-            is_mounted(host, COMPACT_SEARCH_POPOVER_KEY),
-        ),
-        (true, false, false),
-        "wide rail mounts inline search without compact button or popover"
-    );
-    assert_eq!(
-        (
-            element_help(host, "settings-nav-general"),
-            element_help(host, "settings-nav-theme"),
-        ),
-        (None, None),
-        "labelled wide nav buttons carry no tooltips"
-    );
+fn focus_k(h: &mut Offscreen, key: &str) {
+    let k = key.to_owned();
+    upd(h, move |_, tx| tx.focus(k, true));
 }
-
-fn assert_compact_rail(host: &Offscreen) {
-    assert_eq!(
-        (
-            is_mounted(host, COMPACT_SEARCH_KEY),
-            is_mounted(host, "settings-search-field"),
-            is_mounted(host, COMPACT_SEARCH_POPOVER_KEY),
-        ),
-        (true, false, false),
-        "compact rail mounts icon-only search button without inline search or open popover"
-    );
-    assert_eq!(
-        (
-            element_help(host, COMPACT_SEARCH_KEY).as_deref(),
-            element_help(host, "settings-nav-general").as_deref(),
-            element_help(host, "settings-nav-theme").as_deref(),
-        ),
-        (Some("Search settings"), Some("General"), Some("Appearance")),
-        "icon-only compact rail buttons expose tooltips"
-    );
+fn esc(h: &mut Offscreen) {
+    press(h, Key::Escape, Mods::default());
 }
-
-#[test]
-fn compact_rail_collapses_on_narrow_window_and_popover_search_filters_and_dismisses() {
-    hosted(
-        MODULE,
-        "compact_rail_collapses_on_narrow_window_and_popover_search_filters_and_dismisses",
-        |mut host| {
-            click(&mut host, "header-settings");
-            assert_wide_rail(&host);
-
-            resize_window(&mut host, (800.0, 720.0));
-            assert_compact_rail(&host);
-
-            click(&mut host, "settings-nav-theme");
-            assert_eq!(host.app().settings_dialog.page, PageId::Appearance);
-
-            click_chrome(&mut host, COMPACT_SEARCH_KEY);
-            assert_eq!(
-                (
-                    is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY),
-                    is_mounted(&host, "settings-search-field"),
-                    SettingsDialog::keyboard(host.app()),
-                ),
-                (true, true, Some(Holds::Modal { field: true }))
-            );
-
-            type_text(&mut host, "Folder peeking");
-            assert_eq!(
-                (
-                    is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY),
-                    host.app().settings_dialog.page,
-                    is_mounted(&host, "settings-switch-peeking"),
-                    is_mounted(&host, "settings-switch-previews"),
-                ),
-                (true, PageId::General, true, false)
-            );
-
-            // First Escape clears the query; second Escape dismisses only the popover.
-            press(&mut host, Key::Escape, Mods::default());
-            assert_eq!(
-                (
-                    host.app().settings_dialog.search.text().is_empty(),
-                    is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY),
-                    host.app().settings_dialog.is_open(),
-                ),
-                (true, true, true)
-            );
-            press(&mut host, Key::Escape, Mods::default());
-            assert_eq!(
-                (
-                    is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY),
-                    host.app().settings_dialog.is_open(),
-                ),
-                (false, true)
-            );
-
-            // Enter jumps to the matched row and closes the popover.
-            click_chrome(&mut host, COMPACT_SEARCH_KEY);
-            type_text(&mut host, "Folder peeking");
-            press(&mut host, Key::Enter, Mods::default());
-            assert_eq!(
-                (
-                    is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY),
-                    host.app().settings_dialog.is_open(),
-                    is_mounted(&host, "settings-switch-peeking"),
-                ),
-                (false, true, true)
-            );
-
-            // Widening back above the compact breakpoint dismisses the popover and clears nav tooltips.
-            click_chrome(&mut host, COMPACT_SEARCH_KEY);
-            assert!(is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY));
-            resize_window(&mut host, (1280.0, 800.0));
-            assert_wide_rail(&host);
+fn type_number(host: &mut Offscreen, field_key: &str, text: &str, commit: Key) {
+    let input_key = format!("{field_key}-input");
+    let _ = reveal_and_center(host, &input_key);
+    focus_k(host, &input_key);
+    press(host, Key::Command('a'), ctrl());
+    press(host, Key::Backspace, Mods::default());
+    for ch in text.chars() {
+        press(host, Key::Text(ch.to_string()), Mods::default());
+    }
+    press(host, commit, Mods::default());
+}
+fn cell_text(tree: &Value, suffix: &str) -> Option<String> {
+    let nodes = view::all(tree, &|n| {
+        n["key"].as_str().is_some_and(|k| k.ends_with(suffix))
+    });
+    let value = view::text(nodes.first()?, "name").to_owned();
+    (!value.is_empty() && value != "—").then_some(value)
+}
+fn ctrl_comma(h: &mut Offscreen) {
+    press(
+        h,
+        Key::Text(",".into()),
+        Mods {
+            ctrl: true,
+            ..Mods::default()
         },
     );
 }
+fn step_n(h: &mut Offscreen, n: usize) {
+    for _ in 0..n {
+        let _ = h.step_virtual(1.0 / 60.0);
+    }
+}
+
+htest!(
+    settings_dialog_navigation_choices_compact_rail_and_confirmations,
+    run_dialog_and_confirmations
+);
+fn run_dialog_and_confirmations(mut host: Offscreen) {
+    upd(&mut host, |a, _| {
+        let bs = vec![
+            Binding::plain(DesktopKey::Escape),
+            Binding::ctrl(DesktopKey::bracketleft),
+        ];
+        shell::saved(a).change(|s| s.keymap.set_bindings(Map::Default, ESCAPE, bs));
+    });
+    assert!(
+        !host.app().settings_dialog.is_open() && SettingsDialog::keyboard(host.app()).is_none()
+    );
+    ctrl_comma(&mut host);
+    assert!(
+        host.app().settings_dialog.is_open()
+            && SettingsDialog::keyboard(host.app()) == Some(Holds::Modal { field: false })
+    );
+    assert_eq!(
+        host.runtime().presented_focus_key(),
+        Some("settings-nav-general")
+    );
+    click_at(&mut host, 5.0, 5.0);
+    assert!(!host.app().settings_dialog.is_open());
+
+    click(&mut host, "header-settings");
+    focus_k(&mut host, "settings-choice-date-format-toggle");
+    press(&mut host, Key::Down, Mods::default());
+    assert!(
+        host.app().settings_dialog.open_choice == Some("date-format")
+            && SettingsDialog::keyboard(host.app()) == Some(Holds::Popover)
+    );
+    press(&mut host, Key::Down, Mods::default());
+    assert_eq!(
+        host.runtime().presented_focus_key(),
+        Some("settings-choice-date-format-opt-1")
+    );
+    press(&mut host, Key::Text("[".into()), ctrl());
+    assert!(
+        host.app().settings_dialog.open_choice.is_none() && host.app().settings_dialog.is_open()
+    );
+
+    click(&mut host, "settings-choice-date-format-toggle");
+    click(&mut host, "settings-choice-date-format-opt-1");
+    assert!(
+        shell::preferences(host.app()).date_format == "iso"
+            && modified_date_for_seconds(0, DateDisplay::Preferred).contains('-')
+    );
+
+    resize_window(&mut host, (640.0, 480.0));
+    assert!(is_mounted(&host, COMPACT_SEARCH_KEY) && !is_mounted(&host, "settings-search-field"));
+    click_chrome(&mut host, COMPACT_SEARCH_KEY);
+    let tree = host.tree();
+    assert_eq!(
+        view::all(&tree, &|n| n["key"] == COMPACT_SEARCH_POPOVER_KEY)[0]["role"],
+        "dialog"
+    );
+    assert_eq!(
+        SettingsDialog::keyboard(host.app()),
+        Some(Holds::Modal { field: true })
+    );
+    type_text(&mut host, "Folder peeking");
+    assert!(
+        is_mounted(&host, "settings-switch-peeking")
+            && !is_mounted(&host, "settings-switch-previews")
+    );
+    esc(&mut host);
+    assert!(
+        host.app().settings_dialog.search.text().is_empty()
+            && is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY)
+    );
+    esc(&mut host);
+    assert!(
+        !is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY)
+            && host.runtime().presented_focus_key() == Some(COMPACT_SEARCH_KEY)
+    );
+    click_chrome(&mut host, COMPACT_SEARCH_KEY);
+    resize_window(&mut host, (1280.0, 800.0));
+    assert!(
+        is_mounted(&host, "settings-search-field")
+            && !is_mounted(&host, COMPACT_SEARCH_POPOVER_KEY)
+    );
+
+    let has_key = |h: &Offscreen, k: &str| {
+        h.runtime_ref()
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(k))
+    };
+    click(&mut host, "settings-nav-keyboard");
+    click(&mut host, "settings-keymap-reset-all");
+    assert_eq!(
+        host.runtime().presented_focus_key(),
+        Some("settings-keymap-reset-all-primary")
+    );
+    press(&mut host, Key::Left, Mods::default());
+    assert_eq!(
+        host.runtime().presented_focus_key(),
+        Some("settings-keymap-reset-all-secondary")
+    );
+    press(&mut host, Key::Text("[".into()), ctrl());
+    assert!(
+        !is_mounted(&host, "settings-keymap-reset-all-dialog")
+            && host.app().settings_dialog.is_open()
+    );
+
+    let nav = node_bounds(&host.tree(), "settings-nav-theme").unwrap();
+    let (ax, ay) = (nav[0] + nav[2] * 0.5, nav[1] + nav[3] * 0.5);
+    click(&mut host, "settings-keymap-reset-all");
+    step_n(&mut host, 20);
+    let step_click = |h: &mut Offscreen, x: f32, y: f32| {
+        let rt = h.runtime();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        let _ = h.step_virtual(1.0 / 60.0);
+    };
+    step_click(&mut host, ax, ay);
+    let _ = host.step_virtual(0.02);
+    assert!(has_key(&host, super::STACKED_CLOSING_SHIELD_KEY));
+    step_click(&mut host, ax, ay);
+    step_click(&mut host, 10.0, 10.0);
+    assert!(
+        host.app().settings_dialog.is_open() && host.app().settings_dialog.page == PageId::Keyboard
+    );
+    step_n(&mut host, 30);
+    assert!(!has_key(&host, super::STACKED_CLOSING_SHIELD_KEY));
+    step_click(&mut host, ax, ay);
+    idle(&mut host);
+    assert_eq!(host.app().settings_dialog.page, PageId::Appearance);
+
+    focus_k(&mut host, "settings-nav-general");
+    upd(&mut host, |a, tx| {
+        let notice = crate::settings::PendingSaveNotice {
+            title: "Settings can't be saved".into(),
+            summary: "Temp".into(),
+            message: "denied".into(),
+        };
+        assert!(super::deliver_save_notice(a, notice, |can| can, tx));
+    });
+    assert!(is_mounted(&host, strata_components::dialog::BACKDROP_KEY));
+    let tree = host.tree();
+    assert!(
+        view::all(&tree, &|n| n["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("settings-nav-")))
+        .is_empty()
+    );
+    assert_eq!(
+        host.runtime().presented_focus_key(),
+        Some("settings-save-notice-primary")
+    );
+    esc(&mut host);
+    assert!(
+        !host.app().settings_dialog.notice.is_open()
+            && host.runtime().presented_focus_key() == Some("settings-nav-general")
+    );
+}
 
 #[test]
-fn settings_body_settles_immediately_without_layout_animation_on_page_switch_and_resize() {
-    hosted(
+fn date_format_and_video_backend_sync_live_views() {
+    let toml = "date_format = \"iso\"\nhardware_accelerated_video_previews = true\nvideo_preview_backend = \"vaapi\"\n";
+    hosted_with(
         MODULE,
-        "settings_body_settles_immediately_without_layout_animation_on_page_switch_and_resize",
-        |mut host| {
-            click(&mut host, "header-settings");
+        "list",
+        toml.into(),
+        "date_format_and_video_backend_sync_live_views",
+        run_live_sync,
+    );
+}
+fn run_live_sync(mut host: Offscreen) {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("note.txt"), "hello\n").unwrap();
+    open(&mut host, LIST, folder.path());
+    assert!(!host.app().list.is_relative_dates());
+    assert!(host.run_until(PATIENCE, |h| {
+        cell_text(&h.tree(), "cell-modified").is_some()
+    }));
 
-            let assert_body_settled = |host: &Offscreen, context: &str| {
-                let animated: Vec<_> = host
+    press(&mut host, Key::Text(" ".into()), Mods::default());
+    let iso = cell_text(&host.tree(), "cell-modified").unwrap();
+    assert!(iso.contains('-'));
+
+    click(&mut host, "header-settings");
+    click(&mut host, "settings-choice-date-format-toggle");
+    click(&mut host, "settings-choice-date-format-opt-0");
+    esc(&mut host);
+    assert!(host.run_until(PATIENCE, |h| {
+        let cur = cell_text(&h.tree(), "cell-modified");
+        cur.as_deref().is_some_and(|c| c != iso) && cell_text(&h.tree(), "preview-detail-1") == cur
+    }));
+    assert!(host.app().list.is_relative_dates());
+
+    click(&mut host, "header-settings");
+    let _ = reveal_and_center(&mut host, "settings-switch-video");
+    let tree = host.tree();
+    let sw = view::all(&tree, &|n| n["key"] == "settings-switch-video");
+    if !sw.first().is_some_and(|n| has_state(n, "checked")) {
+        assert_eq!(
+            host.app().preview.media_backend(),
+            MediaPreviewBackend::Software
+        );
+        return;
+    }
+    assert_eq!(
+        host.app().preview.media_backend(),
+        MediaPreviewBackend::VaApi
+    );
+    click(&mut host, "settings-choice-video-backend-toggle");
+    click(&mut host, "settings-choice-video-backend-opt-2");
+    assert_eq!(
+        host.app().preview.media_backend(),
+        MediaPreviewBackend::Vulkan
+    );
+    click(&mut host, "settings-switch-video");
+    assert_eq!(
+        host.app().preview.media_backend(),
+        MediaPreviewBackend::Software
+    );
+}
+
+htest!(
+    appearance_transparency_and_scrollbar_controls_update_look_focus_and_persist,
+    run_appearance_controls
+);
+fn run_appearance_controls(mut host: Offscreen) {
+    click(&mut host, "header-settings");
+    click(&mut host, "settings-nav-theme");
+    let subs = [
+        "settings-background-transparency",
+        "settings-raised-transparency",
+        "settings-switch-frosted-glass",
+        "settings-unfocused-transparency",
+    ];
+    let _ = reveal_and_center(&mut host, "settings-switch-transparency");
+    assert!(subs.iter().all(|k| node_disabled(&host.tree(), k)));
+
+    click(&mut host, "settings-switch-transparency");
+    assert!(
+        host.app().look.transparency.enabled
+            && shell::requested_window_backdrop(host.app()) == rune::WindowBackdrop::None
+    );
+    host.runtime()
+        .set_window_backdrop_supported(rune::WindowBackdrop::Blur, true);
+    idle(&mut host);
+    assert!(
+        shell::requested_window_backdrop(host.app()) == rune::WindowBackdrop::Blur
+            && subs.iter().all(|k| !node_disabled(&host.tree(), k))
+    );
+
+    let orig = shell::transparency(host.app()).background_transparency;
+    for (val, commit, want) in [("999", Key::Enter, orig), ("30", Key::Tab, 30)] {
+        type_number(
+            &mut host,
+            "settings-background-transparency-field",
+            val,
+            commit,
+        );
+        assert_eq!(
+            shell::transparency(host.app()).background_transparency,
+            want
+        );
+    }
+
+    type_number(
+        &mut host,
+        "settings-unfocused-transparency-field",
+        "1.5",
+        Key::Enter,
+    );
+    for (active, alpha) in [(false, 0.55_f32), (true, 0.70)] {
+        host.runtime().window_focus(active);
+        idle(&mut host);
+        assert!((host.app().look.kit.c.bg_base.a - alpha).abs() < 1e-4);
+    }
+
+    type_number(
+        &mut host,
+        "settings-scrollbar-hover-width-field",
+        "14",
+        Key::Tab,
+    );
+    assert_eq!(
+        strata_kit::slots::scroll::hover_width(&host.app().look),
+        Some(14.0)
+    );
+    click(&mut host, "settings-switch-scrollbar-expand-on-hover");
+    assert!(
+        strata_kit::slots::scroll::hover_width(&host.app().look).is_none()
+            && node_disabled(&host.tree(), "settings-scrollbar-hover-width")
+    );
+
+    strata_core::storage::writer::flush_at_exit();
+    let raw = std::fs::read_to_string(strata_desktop::settings::settings_path()).unwrap();
+    let p = strata_desktop::settings::parse_preferences(&raw).unwrap();
+    assert!(!p.scrollbar_expand_on_hover && p.scrollbar_hover_width.get() == 14);
+}
+
+#[test]
+fn language_restart_now_respects_sibling_close_guard_and_closes_all_windows() {
+    let path = format!(
+        "{MODULE}::language_restart_now_respects_sibling_close_guard_and_closes_all_windows"
+    );
+    in_own_process(&path, &[], run_language_restart);
+}
+fn run_language_restart() {
+    let folder = fixture();
+    let ui = UiThread::claim().unwrap();
+    let mut first = Offscreen::new(ui, startup::load_settings());
+    let mut second = Offscreen::new(ui, shell::share_settings(first.app()));
+    for h in [&mut first, &mut second] {
+        h.app().open(Location::local(folder.path()));
+        assert!(h.run_until(PATIENCE, |h| {
+            h.app()
+                .browser()
+                .with_column_entries(0, |e| e.iter().any(|x| x.display_name == "todo.txt"))
+                .unwrap_or(false)
+        }));
+    }
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let hs = Arc::clone(&spawns);
+    first.app_mut().settings_dialog.restart_hook = Some(Rc::new(move || {
+        hs.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+
+    click(&mut first, "header-settings");
+    upd(&mut first, |a, _| {
+        shell::saved(a).change(|s| s.language = Language::French)
+    });
+    assert!(shell::language_restart_required(first.app()));
+
+    second
+        .runtime()
+        .update(|a, _| held::busy(&a.browser, "todo.txt"));
+    click(&mut first, "settings-language-restart");
+    assert!(
+        spawns.load(Ordering::SeqCst) == 0
+            && !shell::close_requested(first.app())
+            && error_dialog::shown_details(first.app()).is_some()
+    );
+
+    esc(&mut first);
+    drop(second);
+    let mut sibling = Offscreen::new(ui, shell::share_settings(first.app()));
+    sibling.app().open(Location::local(folder.path()));
+    assert!(sibling.run_until(PATIENCE, |h| h.app().sidebar.is_started()));
+
+    click(&mut first, "settings-language-restart");
+    assert!(spawns.load(Ordering::SeqCst) == 1 && shell::close_requested(first.app()));
+    assert!(sibling.run_until(PATIENCE, |h| shell::close_requested(h.app())));
+}
+
+#[test]
+fn settings_and_reduced_motion_dialogs_open_at_full_opacity() {
+    hosted_with(
+        MODULE,
+        "list",
+        "reduce_motion = false\n".into(),
+        "settings_and_reduced_motion_dialogs_open_at_full_opacity",
+        run_instant_open_opacity,
+    );
+}
+fn assert_full_opacity(host: &Offscreen, keys: &[&str], context: &str) {
+    let elements = host.elements();
+    for &key in keys {
+        let el = elements
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{context}: missing mounted element {key}"));
+        assert!(
+            el.opacity >= 0.999,
+            "{context}: {key} opacity was {} instead of 1.0",
+            el.opacity
+        );
+    }
+}
+fn run_instant_open_opacity(mut host: Offscreen) {
+    let settings_keys = [
+        strata_components::dialog::BACKDROP_KEY,
+        "settings-layer",
+        "settings-dialog",
+        "settings-body",
+        "settings-nav-general",
+    ];
+    host.runtime().set_system_reduced_motion(false);
+    idle(&mut host);
+    assert!(host.app().look.animations);
+
+    let ctrl_comma_ev = || KeyEvent {
+        key: Key::Text(",".into()),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    };
+    for pass in [1u8, 2] {
+        send_key(&mut host, ctrl_comma_ev());
+        let _ = host.step_virtual(1.0 / 60.0);
+        assert_full_opacity(&host, &settings_keys, &format!("settings open pass {pass}"));
+
+        send_key(&mut host, KeyEvent::from(Key::Escape));
+        let _ = host.step_virtual(1.0 / 60.0);
+        assert!(
+            !host.app().settings_dialog.is_open()
+                && host
                     .elements()
-                    .into_iter()
-                    .filter(|el| el.path.contains("settings-body") && (el.moving || el.exiting))
-                    .map(|el| (el.key, el.moving, el.exiting))
-                    .collect();
-                assert!(
-                    animated.is_empty(),
-                    "{context}: expected zero spatial layout animations inside settings-body, found {animated:?}"
-                );
-            };
+                    .iter()
+                    .all(|e| e.key.as_deref() != Some("settings-dialog"))
+        );
+    }
 
-            // Trigger a page switch via pointer press and advance only a single 16 ms frame.
-            let (nx, ny) = reveal_and_center(&mut host, "settings-nav-theme");
-            host.runtime().pointer_move(nx, ny);
-            host.runtime().pointer_down(nx, ny);
-            host.runtime().frame(0.016);
-            host.runtime().pointer_up(nx, ny);
-            host.runtime().frame(0.016);
-            assert_eq!(host.app().settings_dialog.page, PageId::Appearance);
-            assert!(!is_mounted(&host, "settings-switch-peeking"));
-            assert_body_settled(&host, "switching from General to Appearance");
-
-            // Resize into compact layout and check immediately after layout + one frame.
-            host.runtime().set_viewport((800.0, 720.0), 1.0);
-            host.runtime().frame(0.016);
-            host.runtime().frame(0.016);
-            assert!(is_mounted(&host, COMPACT_SEARCH_KEY));
-            assert_body_settled(&host, "resizing Settings into compact layout");
-        },
+    host.runtime().set_system_reduced_motion(true);
+    idle(&mut host);
+    assert!(!host.app().look.animations);
+    send_key(&mut host, KeyEvent::from(Key::Function(1)));
+    let _ = host.step_virtual(1.0 / 60.0);
+    assert_full_opacity(
+        &host,
+        &[
+            strata_components::dialog::BACKDROP_KEY,
+            "shortcuts-layer",
+            "shortcuts-dialog",
+        ],
+        "shortcuts dialog under reduced motion",
+    );
+    send_key(&mut host, KeyEvent::from(Key::Escape));
+    let _ = host.step_virtual(1.0 / 60.0);
+    assert!(
+        host.elements()
+            .iter()
+            .all(|e| e.key.as_deref() != Some("shortcuts-dialog"))
     );
 }

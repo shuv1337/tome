@@ -12,19 +12,25 @@ mod tests;
 
 use std::rc::Rc;
 
-use rune::{Cx, Drag, El, Icon, KeyEvent, Phase, Transition, Tx, col, el, row, text};
+use rune::{Align, Cx, Drag, El, Icon, KeyEvent, Phase, Transition, Tx, col, el, row, text};
 use strata_kit::look::Look;
 
 use crate::contract::{Dnd, DragSource};
 
 pub use hosted::{DocumentView, FindStatus, HostedPreview, NoPreview};
-pub use layout::{Arrangement, ColumnsFit, DrawerRules, RightPane, Solved, right_pane, solve};
+pub use layout::{
+    Arrangement, ColumnsFit, DrawerRules, RightPane, Solved, columns_reserved_width, right_pane,
+    solve,
+};
 pub use state::{DrawerState, FIND_MAX_CHARS, FindBar, SLIDE_SECONDS};
 
 pub const CONTENT_MAX_WIDTH: f32 = 1280.0;
 
 /// The split's key: its width is what the rules solve against.
 pub const SPLIT_KEY: &str = "preview-split";
+
+/// The files pane's key inside [`SPLIT_KEY`].
+pub const FILES_KEY: &str = "preview-files";
 
 /// What the drawer tells the host. The host applies Strata's policy to each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +46,8 @@ pub enum DrawerIntent {
     Suspend(bool),
     /// A plain primary press landed in the empty reserved slot beside the columns.
     EmptySlotPressed,
+    /// Focus entered or left the drawer pane (excluding the resize divider grip).
+    FocusWithin(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -57,10 +65,14 @@ pub struct DrawerLabels {
     pub find_next: String,
     pub find_close: String,
     pub no_matches: String,
+    /// Shown in the find bar when results cover only part of the document.
+    pub partial_results: String,
     /// "Match 1 of 3".
     pub match_of: fn(usize, usize) -> String,
     /// The divider's name and the caption over it.
     pub divider: String,
+    /// Shown in the reserved Columns slot while width alone hides the preview.
+    pub narrow: String,
     /// Accessible descriptions for the three header detail labels (`Size`, `Modified`, `Type`).
     pub detail_descriptions: [String; 3],
 }
@@ -80,8 +92,10 @@ impl Default for DrawerLabels {
             find_next: "Next match".into(),
             find_close: "Close find".into(),
             no_matches: "No matches".into(),
+            partial_results: "Partial results".into(),
             match_of: |n, total| format!("Match {n} of {total}"),
             divider: "Preview panel minimum width".into(),
+            narrow: "Widen the window to see the preview.".into(),
             detail_descriptions: ["Size".into(), "Modified".into(), "Type".into()],
         }
     }
@@ -130,6 +144,7 @@ pub(crate) struct Caps {
     pub wrap: Option<bool>,
     pub searchable: bool,
     pub status: Option<FindStatus>,
+    pub find_partial: bool,
     pub busy: Option<String>,
 }
 
@@ -244,6 +259,7 @@ impl<'a, S: 'static> PreviewDrawer<'a, S> {
             wrap: view.wrap(),
             searchable: view.searchable(),
             status: view.find_status(),
+            find_partial: view.find_partial(),
             busy: view.busy().map(str::to_owned),
         };
         self.hosted = Some(Rc::new(move |s: &mut S| -> &mut dyn HostedPreview {
@@ -335,6 +351,7 @@ impl<'a, S: 'static> PreviewDrawer<'a, S> {
         let has_body = !matches!(body, Body::Empty);
         // The pane shows while the drawer is open, has something to show, and fits.
         let shown = st.is_open() && has_body && solved.fits;
+        let narrow = columns && st.is_open() && matches!(body, Body::View(_)) && !solved.fits;
         let slot_width = compute_slot_width(solved, rules.line, shown, (columns, st));
         let shared = Shared {
             access,
@@ -374,6 +391,7 @@ impl<'a, S: 'static> PreviewDrawer<'a, S> {
                 EmptySlot {
                     width: slot_width,
                     lit: st.lit,
+                    narrow,
                 },
                 look,
             );
@@ -396,7 +414,7 @@ impl<'a, S: 'static> PreviewDrawer<'a, S> {
             .h_full()
             .min_w(0.0)
             .child(
-                el().key("preview-files")
+                el().key(FILES_KEY)
                     .grow(1.0)
                     .min_w(0.0)
                     .h_full()
@@ -406,8 +424,24 @@ impl<'a, S: 'static> PreviewDrawer<'a, S> {
             .child(slot)
             .children(focus_stubs(st, &files_key));
         if shown {
+            let min_header = look.frame.bar + 2.0 * look.frame.inset;
+            let top_clearance = cx
+                .layout_with(BODY_KEY, |r| r[1])
+                .zip(cx.layout_with(SPLIT_KEY, |r| r[1]))
+                .map(|(body_y, split_y)| (body_y - split_y).max(0.0))
+                .unwrap_or(min_header)
+                .max(min_header);
             split = split.children(divider::overlays(
-                &shared, st, solved, available, slot_width, columns, look,
+                &shared,
+                st,
+                divider::OverlayLayout {
+                    solved,
+                    available,
+                    slot_width,
+                    top_clearance,
+                    columns,
+                },
+                look,
             ));
         }
         split
@@ -527,7 +561,7 @@ fn pane<S: 'static>(
     let keys = shared.clone();
     let find_keys = parts.find_keys;
     let searchable = parts.caps.searchable;
-    let drawer_pane = col()
+    let mut drawer_pane = col()
         .key("preview-drawer")
         .role("region")
         .label(shared.labels.region.clone())
@@ -539,6 +573,13 @@ fn pane<S: 'static>(
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             drawer_key(&keys, s, ev, tx, find_keys, searchable)
         });
+    if shared.intent.is_some() {
+        let focus = shared.clone();
+        drawer_pane =
+            drawer_pane.on_focus_within_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+                focus.emit(s, DrawerIntent::FocusWithin(focused), tx);
+            });
+    }
     let mut backdrop = el()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .a11y_hidden()
@@ -551,11 +592,26 @@ fn pane<S: 'static>(
         backdrop = backdrop.on_background_press(|_: &mut S| {});
     }
     let content = col()
-        .child(header::header(shared, st, &parts, look))
-        .children(
-            (st.find.open && parts.caps.searchable)
-                .then(|| find::bar(shared, st, parts.caps, look)),
-        )
+        .child(header::header(
+            shared,
+            st,
+            header::HeaderLayout {
+                parts: &parts,
+                width: solved.pane,
+            },
+            look,
+        ))
+        .children((st.find.open && parts.caps.searchable).then(|| {
+            find::bar(
+                shared,
+                st,
+                find::BarLayout {
+                    caps: parts.caps,
+                    width: solved.pane,
+                },
+                look,
+            )
+        }))
         .child(
             col()
                 .key(BODY_KEY)
@@ -652,6 +708,7 @@ fn stub(key: String, to: &str) -> El {
 struct EmptySlot {
     width: f32,
     lit: bool,
+    narrow: bool,
 }
 
 fn empty_reserved_slot<S: 'static>(
@@ -660,10 +717,14 @@ fn empty_reserved_slot<S: 'static>(
     empty_slot: EmptySlot,
     look: &Look,
 ) -> El {
-    let slot = slot.a11y_hidden();
     if empty_slot.width <= 0.0 {
-        return slot;
+        return slot.a11y_hidden();
     }
+    let slot = if empty_slot.narrow {
+        slot.child(narrow_hint(shared, look))
+    } else {
+        slot.a11y_hidden()
+    };
     let empty = shared.clone();
     let slot = if let Some(bg) = shared.background_drag.clone() {
         slot.preserve_focus_on_press(true)
@@ -691,6 +752,19 @@ fn empty_reserved_slot<S: 'static>(
             .fill(line_color)
             .a11y_hidden()
             .inert(),
+    )
+}
+
+fn narrow_hint<S: 'static>(shared: &Shared<S>, look: &Look) -> El {
+    let k = &look.kit;
+    col().w_full().h_full().center().px(look.space.md).child(
+        text(shared.labels.narrow.clone())
+            .key("preview-narrow-hint")
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .align(Align::Center)
+            .wrap()
+            .shrink(),
     )
 }
 

@@ -14,6 +14,10 @@ use strata_test_peer::protocol::{
 use super::{Display, Proc, Session};
 
 /// One peer process, connected to one display of a session.
+///
+/// Dropping a `Peer` kills its child process and tears down any selections,
+/// offers, or windows it owns, so callers must keep it bound while needed.
+#[must_use = "dropping a Peer kills its process and clears its selections and windows"]
 pub struct Peer {
     proc: Proc,
     next_id: Cell<u64>,
@@ -202,6 +206,17 @@ impl Peer {
         self.request_as::<Vec<TypedWindow>>(Command::WindowsOfType { ty: ty.to_owned() })
     }
 
+    /// X11: leaves `selection` without an owner, whoever held it.
+    #[cfg_attr(
+        not(feature = "dnd"),
+        expect(dead_code, reason = "only P1's session tests, behind dnd, use it")
+    )]
+    pub fn disown(&self, selection: &str) {
+        self.request(Command::Disown {
+            selection: selection.to_owned(),
+        });
+    }
+
     /// `wayland:<handle>` or `x11:<xid>`.
     pub fn export(&self) -> String {
         self.request_as::<Exported>(Command::Export).handle
@@ -279,6 +294,7 @@ impl Peer {
 
     // ---- selections ----
 
+    /// Claims `selection` via `via`; stays active only while `self` remains alive.
     pub fn set_selection(&self, selection: Selection, via: Via, offers: &[Offer]) {
         self.request(Command::SelectionSet {
             selection,

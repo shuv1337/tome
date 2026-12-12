@@ -4,7 +4,12 @@ mod launcher;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use launcher::{Emulator, no_terminal_message, spawn_reaped};
+#[cfg(test)]
+pub(crate) use launcher::OMARCHY_PRESENTATION_LAUNCHER;
+pub(crate) use launcher::{
+    Emulator, installed_known, no_terminal_message, omarchy_presentation_command,
+    preferred_command, spawn_reaped,
+};
 
 use rune::{El, Tx};
 use strata_core::{
@@ -12,7 +17,7 @@ use strata_core::{
     model::{FileEntry, Location},
 };
 use strata_desktop::keys::{
-    Map, Modifiers,
+    Map,
     bindings::{ACTIONS_TERMINAL, TERMINAL},
 };
 
@@ -46,11 +51,9 @@ impl Part for Terminal {
         Action::new("terminal", open_terminal)
             .command(TERMINAL)
             .keys(&[
-                Keys::at(
-                    Stage::FileCommands,
-                    &[TERMINAL.ignoring(Modifiers::empty())],
-                ),
-                Keys::at(Stage::AfterYield, &[TERMINAL.ignoring(Modifiers::empty())])
+                Keys::at(Stage::FileCommands, &[TERMINAL.in_map(Map::Default)])
+                    .when(|app, _| !shell::preferences(app).tenxer_mode),
+                Keys::at(Stage::AfterYield, &[TERMINAL.in_map(Map::Default)])
                     .when(|app, _| reaches_window_actions(app)),
             ]),
         Action::new("actions-terminal", open_focused_action)
@@ -69,6 +72,13 @@ fn reaches_window_actions(app: &App) -> bool {
 
 pub(crate) fn can_open(location: &Location) -> bool {
     location.native_path().is_some() && !paths::is_trash(location)
+}
+
+/// The terminal preference's command line, read on the interface thread so a
+/// background launch can move it.
+pub(crate) fn preference_snapshot(app: &App) -> Option<std::ffi::OsString> {
+    let prefs = shell::preferences(app);
+    preferred_command(&prefs.terminal, &prefs.terminal_custom_command)
 }
 
 pub(crate) fn open_focused_folder(app: &mut App) -> bool {
@@ -174,24 +184,27 @@ fn focus_terminal_location(app: &App) -> Option<Location> {
 }
 
 pub(crate) fn launch_at(app: &mut App, location: &Location) {
-    let Some(path) = location.native_path() else {
-        failed(app, tr("This location is not a local folder"));
-        return;
-    };
     if paths::is_trash(location) {
         failed(app, tr("Terminal cannot be opened in Trash"));
         return;
     }
+    let Some(path) = location.native_path() else {
+        failed(app, tr("This location is not a local folder"));
+        return;
+    };
     let path = path.to_path_buf();
     tracing::debug!(
         location = %location.diagnostic_path(),
         "opening terminal"
     );
     let later = app.terminal.later.clone();
+    let preferred = preference_snapshot(app);
     spawn_reaped(
         later,
         move || {
-            let Some(terminal) = Emulator::resolve() else {
+            let Some(terminal) =
+                Emulator::resolve(preferred.as_deref()).map(Emulator::for_directories)
+            else {
                 tracing::warn!("no terminal emulator found on PATH");
                 return Err(no_terminal_message());
             };

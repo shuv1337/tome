@@ -43,9 +43,14 @@ pub struct ReferenceLabels {
     pub results: String,
     /// Shown, and announced, when nothing matches: "No matching shortcuts".
     pub no_match: String,
+    /// A category or section's shortcut count: "1 shortcut", "5 shortcuts".
     pub count: Rc<dyn Fn(usize) -> String>,
+    /// Live-region search match count: "1 matching shortcut", "5 matching shortcuts".
+    pub matches: Rc<dyn Fn(usize) -> String>,
     /// The note at the bottom, hint by hint; it wraps only between hints, after a "·".
     pub note: Vec<String>,
+    /// A section title as its heading, in capitals: "Files" → "FILES".
+    pub heading: Rc<dyn Fn(&str) -> String>,
 }
 
 impl fmt::Debug for ReferenceLabels {
@@ -73,7 +78,15 @@ impl Default for ReferenceLabels {
                     format!("{n} shortcuts")
                 }
             }),
+            matches: Rc::new(|n| {
+                if n == 1 {
+                    "1 matching shortcut".to_owned()
+                } else {
+                    format!("{n} matching shortcuts")
+                }
+            }),
             note: note(&ReferenceKeys::default(), chord_label),
+            heading: Rc::new(str::to_uppercase),
         }
     }
 }

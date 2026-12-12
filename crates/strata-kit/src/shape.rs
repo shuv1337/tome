@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use rune_kit::Radius;
+use rune_kit::{ButtonMetrics, BySize, IconButtonMetrics, Kit, PopupRowMetrics, Radius};
 
 use crate::look::{Families, Look};
 use crate::transparency::{self, TransparencyParams};
@@ -106,20 +106,110 @@ impl Default for LookParams {
     }
 }
 
+fn scaled_button_metrics(kit: &Kit, text_factor: f32) -> Option<BySize<ButtonMetrics>> {
+    if (text_factor - 1.0).abs() < f32::EPSILON {
+        return None;
+    }
+    let base = ButtonMetrics::kit(kit);
+    // Horizontal padding scales modestly so buttons stay compact at large text sizes.
+    let pad_factor = text_factor.clamp(0.75, 2.0);
+    let scale = |m: ButtonMetrics| ButtonMetrics {
+        height: (m.height * text_factor).round().max(1.0),
+        padding_x: (m.padding_x * pad_factor).round().max(1.0),
+        radius: m.radius,
+        icon: (m.icon * text_factor).round().max(1.0),
+    };
+    let ui_line = typography::line_of(kit.ty.ui_medium);
+    // Built-in Regular buttons only have 4 px of vertical breathing room at 13 px (24 vs 20 line);
+    // ramp extra vertical padding smoothly above base text size so large text (24 px+) never crowds
+    // button edges while keeping 13-14 px compact.
+    let extra_vpad = ((text_factor - 1.0).max(0.0) * 6.0).floor().min(6.0);
+    let mut regular = scale(base.regular);
+    if text_factor > 1.0 {
+        regular.height = (regular.height + extra_vpad).max(ui_line + 4.0);
+    }
+    Some(BySize {
+        mini: scale(base.mini),
+        small: scale(base.small),
+        regular,
+        large: scale(base.large),
+        extra_large: scale(base.extra_large),
+    })
+}
+
+fn scaled_icon_button_metrics(kit: &Kit, text_factor: f32) -> Option<BySize<IconButtonMetrics>> {
+    if (text_factor - 1.0).abs() < f32::EPSILON {
+        return None;
+    }
+    let base = IconButtonMetrics::kit(kit);
+    let scale = |m: IconButtonMetrics| IconButtonMetrics {
+        size: (m.size * text_factor).round().max(1.0),
+        radius: m.radius,
+        icon: (m.icon * text_factor).round().max(1.0),
+    };
+    Some(BySize {
+        mini: scale(base.mini),
+        small: scale(base.small),
+        regular: scale(base.regular),
+        large: scale(base.large),
+        extra_large: scale(base.extra_large),
+    })
+}
+
+fn scaled_popup_row_metrics(kit: &Kit, text_factor: f32) -> Option<PopupRowMetrics> {
+    if (text_factor - 1.0).abs() < f32::EPSILON {
+        return None;
+    }
+    let base = PopupRowMetrics::kit(kit);
+    let line = typography::line_of(kit.ty.ui_compact);
+    // Vertical breathing room matches the built-in 28 px row (16 px line + 12 px padding)
+    // at base text size and caps padding growth so menus stay compact at 48 px.
+    let pad = (12.0 * text_factor.clamp(0.75, 1.5)).round();
+    Some(PopupRowMetrics {
+        height: (line + pad).max(1.0),
+        radius: base.radius,
+    })
+}
+
+pub(crate) fn sync_metric_radii(look: &mut Look) {
+    let r = look.kit.radius;
+    if let Some(button) = &mut look.kit.metrics.button {
+        button.mini.radius = r.sm;
+        button.small.radius = r.sm;
+        button.regular.radius = r.md;
+        button.large.radius = r.lg;
+        button.extra_large.radius = r.xl;
+    }
+    if let Some(icon_button) = &mut look.kit.metrics.icon_button {
+        icon_button.mini.radius = r.sm;
+        icon_button.small.radius = r.sm;
+        icon_button.regular.radius = r.md;
+        icon_button.large.radius = r.md;
+        icon_button.extra_large.radius = r.lg;
+    }
+    if let Some(popup_row) = &mut look.kit.metrics.popup_row {
+        popup_row.radius = r.sm;
+    }
+}
+
 impl Look {
     pub fn apply_params(&mut self, params: &LookParams) {
         let root = typography::root_px(params.text_size, params.text_scale);
+        let text_factor = typography::factor(root);
         typography::apply(self, root, params.font.as_deref(), &params.app_families);
         // Rows are sized from the scaled ramp and icons, so this follows the type step.
         density::apply(
             self,
             params.frame_density,
             params.content_density,
-            typography::factor(root),
+            text_factor,
         );
         let factor = factor(params.roundness);
         self.roundness = factor;
         self.kit.radius = scale_radii(BASE_RADIUS, factor);
+        self.kit.metrics.button = scaled_button_metrics(&self.kit, text_factor);
+        self.kit.metrics.icon_button = scaled_icon_button_metrics(&self.kit, text_factor);
+        self.kit.metrics.popup_row = scaled_popup_row_metrics(&self.kit, text_factor);
         self.glow.on = params.element_glow;
         self.animations = params.animations;
         transparency::apply(self, params.transparency);

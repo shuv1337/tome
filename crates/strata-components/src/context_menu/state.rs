@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
-use super::model::{ActionId, MenuModel};
+use super::model::{ActionId, Item, MenuModel, Section, items};
 use crate::contract::{EntryId, Point};
 use crate::scroll::{Bar, BarMode};
 
@@ -91,6 +91,8 @@ struct Open {
     model: MenuModel,
     /// The open submenus: the item index (as [`MenuModel::item_at`] counts) at each level.
     submenu: Vec<usize>,
+    /// Suppresses hover-driven submenu open/close after keyboard input until the pointer enters a row.
+    hover_suppressed: bool,
     locked_width: Cell<Option<LockedWidth>>,
     scroll_bars: RefCell<Vec<Bar>>,
 }
@@ -122,6 +124,7 @@ impl ContextMenuState {
             at,
             model,
             submenu: Vec::new(),
+            hover_suppressed: false,
             locked_width: Cell::new(None),
             scroll_bars: RefCell::new(Vec::new()),
         });
@@ -129,15 +132,9 @@ impl ContextMenuState {
 
     pub fn update_model(&mut self, model: MenuModel) {
         if let Some(open) = &mut self.open {
-            let keep = (1..=open.submenu.len())
-                .take_while(|&n| {
-                    model
-                        .item_at(&open.submenu[..n])
-                        .is_some_and(|i| i.submenu.is_some())
-                })
-                .count();
-            open.submenu.truncate(keep);
-            open.drain_bars_past(keep);
+            let remapped = remap_submenu_path(&open.model.sections, &model.sections, &open.submenu);
+            open.drain_bars_past(remapped.len());
+            open.submenu = remapped;
             open.model = model;
         }
     }
@@ -180,7 +177,12 @@ impl ContextMenuState {
         let Some(open) = &mut self.open else {
             return false;
         };
-        if open.submenu == path || open.model.item_at(path).is_none_or(|i| i.submenu.is_none()) {
+        if open.submenu == path
+            || open
+                .model
+                .item_at(path)
+                .is_none_or(|i| !i.enabled || i.submenu.is_none())
+        {
             return false;
         }
         let common = open
@@ -202,6 +204,32 @@ impl ContextMenuState {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(super) fn hover_open_submenu(&mut self, path: &[usize]) -> bool {
+        if self.open.as_ref().is_none_or(|open| open.hover_suppressed) {
+            return false;
+        }
+        self.open_submenu(path)
+    }
+
+    pub(super) fn hover_close_submenu(&mut self, depth: usize) -> bool {
+        if self.open.as_ref().is_none_or(|open| open.hover_suppressed) {
+            return false;
+        }
+        self.close_submenu(depth)
+    }
+
+    pub(super) fn suppress_hover(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.hover_suppressed = true;
+        }
+    }
+
+    pub(super) fn allow_hover(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.hover_suppressed = false;
         }
     }
 
@@ -246,4 +274,50 @@ impl ContextMenuState {
         }));
         width
     }
+}
+
+fn matches_submenu(candidate: &Item, target: &Item) -> bool {
+    candidate.submenu.is_some()
+        && if target.action.is_empty() {
+            candidate.action.is_empty() && candidate.label == target.label
+        } else {
+            candidate.action == target.action
+        }
+}
+
+fn remap_submenu_path(
+    mut old_sections: &[Section],
+    mut new_sections: &[Section],
+    path: &[usize],
+) -> Vec<usize> {
+    let mut remapped = Vec::with_capacity(path.len());
+    for &old_index in path {
+        let Some(old_item) = items(old_sections).nth(old_index) else {
+            break;
+        };
+        let Some(old_sub) = old_item.submenu.as_deref() else {
+            break;
+        };
+        let occurrence = items(old_sections)
+            .take(old_index)
+            .filter(|i| matches_submenu(i, old_item))
+            .count();
+        let found = items(new_sections)
+            .enumerate()
+            .filter(|(_, i)| matches_submenu(i, old_item))
+            .nth(occurrence);
+        let Some((new_index, new_item)) = found else {
+            break;
+        };
+        let Some(new_sub) = new_item.submenu.as_deref() else {
+            break;
+        };
+        if !new_item.enabled {
+            break;
+        }
+        remapped.push(new_index);
+        old_sections = old_sub;
+        new_sections = new_sub;
+    }
+    remapped
 }

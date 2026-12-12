@@ -161,10 +161,13 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .srgb_blend(false)
         .font_smoothing(crate::FontSmoothing::Off)
         .wheel_glide(false)
+        .wheel_curve(crate::WheelCurve::FastStart)
         .wheel_line(60.0)
+        .trackpad_momentum(false)
         .max_native_materials(8)
         .fit_content_height()
         .float_on_open()
+        .app_id("io.example.Main.Secondary")
         .inactive()
         .maximized(true)
         .full_screen(true)
@@ -175,19 +178,25 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_focus(|_, _, _| {})
         .on_modifiers(|_, _, _| {})
         .on_visibility(|_, _, _| {})
+        .on_file_drag(|_, _, _| {})
         .on_rest(|_, _| false)
         .on_ime(|_, _, _| false)
         .on_field_menu(|_, _, _| {})
         .on_popup_menu(|_, _, _| {})
+        .in_window_popup_menus(true)
         .on_close_request(|_, _| crate::CloseResponse::Close)
         .on_quit_request(|_, _| crate::QuitResponse::Quit)
         .on_close(|_, _| {})
         .on_quit(|_, _| {})
         .turn_scope(|_| {}, |_| {})
         .on_reopen(|_, _, _| false)
+        .on_power(|_, _, _| {}).on_clipboard_change(|_, _| {})
         .on_open_url(|_, _, _| {})
         .on_open_files(|_, _, _| {})
+        .on_open_args(|_, _, _| {})
+        .on_spotlight_open(|_, _, _| {})
         .on_window(|_| {})
+        .on_window_released(|_| {})
         .on_ready(|_| {})
         .on_display_close(|| {})
         .on_frame_encoded(|_| {})
@@ -202,21 +211,32 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     assert!(!window.app.runtime.srgb_blend);
     assert_eq!(window.app.runtime.font_smoothing, crate::FontSmoothing::Off);
     assert!(!window.app.runtime.wheel_glide);
+    assert_eq!(window.app.runtime.wheel_curve, crate::WheelCurve::FastStart);
     assert_eq!(window.app.runtime.wheel_line, Some(60.0));
+    assert_eq!(window.app.runtime.trackpad_momentum, Some(false));
     assert_eq!(window.app.runtime.max_native_materials, 8);
     assert!(window.app.runtime.modifier_keys && window.app.runtime.media_keys && window.app.runtime.tab_visits_controls);
     assert!(window.app.runtime.on_focus.is_some() && window.app.runtime.on_mods.is_some());
-    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some());
+    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_file_drag.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some() && window.app.runtime.in_window_popup_menus);
     assert_eq!(window.app.runtime.dev_stats.map(|f| f()).as_deref(), Some("stats"));
     assert!(window.app.fit_content_height && window.app.float_on_open && window.app.open_inactive);
+    assert_eq!(window.app.app_id.as_deref(), Some("io.example.Main.Secondary"));
     assert!(window.app.open_as.maximizes() && window.app.open_as.full_screens());
     assert!(window.app.release_gpu && window.app.keep_running);
     assert!(window.app.on_rest.is_some() && window.app.on_close_request.is_some() && window.app.on_quit_request.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());
-    assert!(window.app.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some());
-    assert!(window.app.on_window.is_some() && window.app.on_ready.is_some() && window.app.on_display_close.is_some());
+    assert!(window.app.runtime.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_power.is_some() && window.app.on_clipboard_change.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some() && window.app.on_open_args.is_some() && window.app.on_spotlight_open.is_some());
+    assert!(window.app.on_window.is_some() && window.app.on_window_released.is_some() && window.app.on_ready.is_some() && window.app.on_display_close.is_some());
     assert!(window.app.on_frame_encoded.is_some() && window.app.on_frame_presented.is_some() && window.app.on_frame_drawn.is_some());
     assert!(window.app.observability.on_frame_stage.is_some() && window.app.observability.on_window_key.is_some() && window.app.observability.on_window_focus.is_some());
     assert!(window.app.compositor.is_some());
+
+    let with_reason = WindowSpec::new("reason", AppSpec::new("reason", (100.0, 100.0), || (), |_, _| crate::el()))
+        .on_quit_request_with_reason(|_, reason, _| {
+            if reason.is_session_end() { crate::QuitResponse::Quit } else { crate::QuitResponse::Defer }
+        })
+        .turn_scope_with_key(|_, _| {}, |_, _| {});
+    assert!(with_reason.app.on_quit_request.is_some());
+    assert!(with_reason.app.runtime.turn_scope.is_some());
 
     let clamped = WindowSpec::new("clamped", AppSpec::new("clamped", (100.0, 100.0), || (), |_, _| crate::el()))
         .max_native_materials(usize::MAX);
@@ -293,6 +313,40 @@ fn display_work_area_falls_back_to_full_bounds_for_headless_displays() {
     assert_eq!(empty.work_area(), ((0, 0), (0, 0)));
 }
 
+#[test]
+fn macos_visible_frame_to_work_area_converts_bottom_up_points_to_top_down_physical_pixels() {
+    // Primary 1512x982 pt display at 2x scale: 38 pt menu bar at top, 70 pt Dock at bottom.
+    // AppKit bottom-up visibleFrame = [0, 70, 1512, 874] -> top-down [0, 38, 1512, 874] pt.
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [0.0, 70.0, 1512.0, 874.0], 2.0),
+        ((0, 76), (3024, 1748)),
+    );
+
+    // Secondary 1920x1080 pt display to the left at 1x scale, top-aligned with primary (25 pt menu bar).
+    // AppKit frame = [-1920, -98, 1920, 1080], visibleFrame = [-1920, -98, 1920, 1055].
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [-1920.0, -98.0, 1920.0, 1055.0], 1.0),
+        ((-1920, 25), (1920, 1055)),
+    );
+
+    // Secondary 2560x1440 pt display above primary at 2x scale (25 pt menu bar).
+    // AppKit visibleFrame = [0, 982, 2560, 1415] -> top-down y = 982 - 982 - 1415 = -1415 pt.
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [0.0, 982.0, 2560.0, 1415.0], 2.0),
+        ((0, -2830), (5120, 2830)),
+    );
+
+    // Left-pinned Dock (64 pt) and invalid/non-positive scales fall back to 1.0 without panicking.
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [64.0, 0.0, 1448.0, 944.0], 0.0),
+        ((64, 38), (1448, 944)),
+    );
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [0.0, 0.0, -10.0, -5.0], 2.0),
+        ((0, 1964), (0, 0)),
+    );
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn win32_rect_to_work_area_handles_all_four_edges_negative_origins_and_clamping() {
@@ -312,26 +366,35 @@ fn windows_window_options_defaults_and_builders() {
     assert_eq!(defaults.exclude_from_capture, None);
     assert!(!defaults.no_activate);
     assert!(!defaults.tool_window);
+    assert!(!defaults.skip_taskbar);
     assert_eq!(defaults.undecorated_shadow, None);
+
+    let skip_only = WindowsWindowOptions::default().skip_taskbar(true);
+    assert!(skip_only.skip_taskbar);
+    assert!(!skip_only.tool_window, "skip_taskbar must not implicitly enable tool_window");
 
     let configured = WindowsWindowOptions::default()
         .exclude_from_capture(true)
         .no_activate(true)
         .tool_window(true)
+        .skip_taskbar(true)
         .undecorated_shadow(true);
     assert_eq!(configured.exclude_from_capture, Some(true));
     assert!(configured.no_activate);
     assert!(configured.tool_window);
+    assert!(configured.skip_taskbar);
     assert_eq!(configured.undecorated_shadow, Some(true));
 
     let cleared = configured
         .exclude_from_capture(false)
         .no_activate(false)
         .tool_window(false)
+        .skip_taskbar(false)
         .undecorated_shadow(false);
     assert_eq!(cleared.exclude_from_capture, Some(false));
     assert!(!cleared.no_activate);
     assert!(!cleared.tool_window);
+    assert!(!cleared.skip_taskbar);
     assert_eq!(cleared.undecorated_shadow, Some(false));
 }
 
@@ -347,9 +410,10 @@ fn configured_options_chains_windows_and_macos_without_clobbering() {
     assert_eq!(from_windows.native.exclude_from_capture, Some(true));
 
     let from_launcher = WindowOptions::launcher_panel()
-        .windows(|win| win.no_activate(true).exclude_from_capture(true));
+        .windows(|win| win.no_activate(true).skip_taskbar(true).exclude_from_capture(true));
     assert!(from_launcher.native.launcher && from_launcher.native.nonactivating_panel);
     assert!(from_launcher.windows.no_activate);
+    assert!(from_launcher.windows.skip_taskbar && !from_launcher.windows.tool_window);
     assert_eq!(from_launcher.windows.exclude_from_capture, Some(true));
 
     let plain: ConfiguredWindowOptions = WindowOptions::default().into();
@@ -362,6 +426,7 @@ fn app_and_window_spec_forward_windows_window_and_exclude_from_capture() {
     let win_opts = WindowsWindowOptions::default()
         .no_activate(true)
         .tool_window(true)
+        .skip_taskbar(true)
         .undecorated_shadow(true);
 
     let app = App::new(spec())
@@ -446,6 +511,31 @@ fn app_and_window_spec_ambient_fps_default_and_normalize() {
     // Large finite rate yields a tiny non-zero period that never slows the display.
     let fast = App::new(spec()).ambient_fps(10_000.0).ambient_period;
     assert_eq!(fast, Some(Duration::from_secs_f64(1.0 / 10_000.0)));
+}
+
+#[test]
+fn app_and_window_spec_unfocused_fps_default_and_normalize() {
+    use std::time::Duration;
+
+    let spec = || AppSpec::new("chat", (720.0, 540.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).unfocused_period, None);
+    assert_eq!(WindowSpec::new("chat", spec()).app.unfocused_period, None);
+
+    let p30 = Duration::from_secs_f64(1.0 / 30.0);
+    let p15 = Duration::from_secs_f64(1.0 / 15.0);
+    let p1 = Duration::from_secs(1);
+
+    let app = App::new(spec()).unfocused_fps(30.0);
+    assert_eq!(app.unfocused_period, Some(p30));
+    assert_eq!(WindowSpec::from_app("chat", app).app.unfocused_period, Some(p30));
+
+    assert_eq!(WindowSpec::new("chat", spec()).unfocused_fps(15.0).app.unfocused_period, Some(p15));
+    assert_eq!(WindowSpec::new("chat", spec()).unfocused_fps(0.25).app.unfocused_period, Some(p1));
+
+    for raw in [0.0, -0.0, -30.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        let cleared = WindowSpec::new("chat", spec()).unfocused_fps(30.0).unfocused_fps(raw);
+        assert_eq!(cleared.app.unfocused_period, None, "raw={raw:?} must clear unfocused_period");
+    }
 }
 
 #[test]
@@ -614,6 +704,27 @@ fn app_and_window_spec_keyboard_dispatch_default_batched_and_retain_per_window_v
     assert_eq!(kept.app.keyboard_dispatch, crate::KeyboardDispatch::Immediate);
     let reset = kept.keyboard_dispatch(crate::KeyboardDispatch::Batched);
     assert_eq!(reset.app.keyboard_dispatch, crate::KeyboardDispatch::Batched);
+}
+
+#[test]
+fn app_and_window_spec_pointer_dispatch_default_batched_and_retain_per_window_value() {
+    let spec = || AppSpec::new("transport", (800.0, 520.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).pointer_dispatch, crate::PointerDispatch::Batched);
+    assert_eq!(WindowSpec::new("main", spec()).app.pointer_dispatch, crate::PointerDispatch::Batched);
+
+    let app_imm = App::new(spec()).pointer_dispatch(crate::PointerDispatch::Immediate);
+    assert_eq!(app_imm.pointer_dispatch, crate::PointerDispatch::Immediate);
+    let from_app = WindowSpec::from_app("main", app_imm);
+    assert_eq!(from_app.app.pointer_dispatch, crate::PointerDispatch::Immediate);
+
+    let win_a = WindowSpec::new("a", spec()).pointer_dispatch(crate::PointerDispatch::Immediate);
+    let win_b = WindowSpec::new("b", spec()).pointer_dispatch(crate::PointerDispatch::Batched);
+    assert_eq!(win_a.app.pointer_dispatch, crate::PointerDispatch::Immediate);
+    assert_eq!(win_b.app.pointer_dispatch, crate::PointerDispatch::Batched);
+    let kept = win_a.options(WindowOptions::default());
+    assert_eq!(kept.app.pointer_dispatch, crate::PointerDispatch::Immediate);
+    let reset = kept.pointer_dispatch(crate::PointerDispatch::Batched);
+    assert_eq!(reset.app.pointer_dispatch, crate::PointerDispatch::Batched);
 }
 
 #[test]
@@ -820,4 +931,75 @@ fn app_and_window_spec_frame_latency_clamps_and_retains() {
     assert_eq!(via_spec.options(WindowOptions::default()).app.frame_latency, Some(1));
 
     assert_eq!(WindowSpec::new("panel", spec()).frame_latency(3).app.frame_latency, Some(2));
+}
+
+#[test]
+fn app_and_window_spec_wide_color_defaults_false_and_retains_opt_in() {
+    let spec = || AppSpec::new("picker", (480.0, 360.0), || (), |_, _| crate::el());
+    assert!(!App::new(spec()).wide_color);
+    assert!(App::new(spec()).wide_color(true).wide_color);
+    assert!(!App::new(spec()).wide_color(true).wide_color(false).wide_color);
+
+    let from_app = WindowSpec::from_app("picker", App::new(spec()).wide_color(true));
+    assert!(from_app.app.wide_color);
+
+    let via_spec = WindowSpec::new("picker", spec()).wide_color(true);
+    assert!(via_spec.app.wide_color);
+    assert!(via_spec.options(WindowOptions::default()).app.wide_color);
+    assert!(!WindowSpec::new("picker", spec()).wide_color(true).wide_color(false).app.wide_color);
+
+    let headless = Display { id: None, name: None, position: (0, 0), size: (1280, 800), scale: 2.0, primary: true };
+    assert!(!headless.wide_color(), "headless virtual display reports wide_color = false");
+}
+
+#[test]
+fn app_and_window_spec_vsync_defaults_true_and_retains_opt_out() {
+    let spec = || AppSpec::new("low-latency", (960.0, 640.0), || (), |_, _| crate::el());
+    assert!(App::new(spec()).vsync);
+    assert!(!App::new(spec()).vsync(false).vsync);
+    assert!(App::new(spec()).vsync(false).vsync(true).vsync);
+
+    let from_app = WindowSpec::from_app("low-latency", App::new(spec()).vsync(false));
+    assert!(!from_app.app.vsync);
+
+    let via_spec = WindowSpec::new("low-latency", spec()).vsync(false);
+    assert!(!via_spec.app.vsync);
+    // Replacing WindowOptions keeps portable/window-level vsync intact.
+    assert!(!via_spec.options(WindowOptions::default()).app.vsync);
+    assert!(WindowSpec::new("low-latency", spec()).vsync(false).vsync(true).app.vsync);
+}
+
+#[test]
+fn app_and_window_spec_resize_anchor_defaults_top_left_and_retains() {
+    use crate::ResizeAnchor;
+    let spec = || AppSpec::new("launcher", (600.0, 400.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).resize_anchor, ResizeAnchor::TopLeft);
+    assert_eq!(App::new(spec()).resize_anchor(ResizeAnchor::Bottom).resize_anchor, ResizeAnchor::Bottom);
+
+    let from_app = WindowSpec::from_app("launcher", App::new(spec()).resize_anchor(ResizeAnchor::BottomRight));
+    assert_eq!(from_app.app.resize_anchor, ResizeAnchor::BottomRight);
+
+    let via_spec = WindowSpec::new("launcher", spec()).resize_anchor(ResizeAnchor::Bottom);
+    assert_eq!(via_spec.app.resize_anchor, ResizeAnchor::Bottom);
+    // Replacing WindowOptions keeps portable resize_anchor intact.
+    assert_eq!(via_spec.options(WindowOptions::default()).app.resize_anchor, ResizeAnchor::Bottom);
+}
+
+#[test]
+fn app_and_window_spec_aspect_ratio_sanitizes_and_retains_across_options() {
+    let spec = || AppSpec::new("device", (360.0, 780.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).aspect_ratio, None);
+    assert_eq!(App::new(spec()).aspect_ratio((9.0, 19.5)).aspect_ratio, Some((9.0, 19.5)));
+    assert_eq!(App::new(spec()).aspect_ratio((9.0, 19.5)).aspect_ratio((0.0, 10.0)).aspect_ratio, None);
+    assert_eq!(App::new(spec()).aspect_ratio((-9.0, 19.5)).aspect_ratio, None);
+    assert_eq!(App::new(spec()).aspect_ratio((f32::NAN, 19.5)).aspect_ratio, None);
+    assert_eq!(App::new(spec()).aspect_ratio((f32::INFINITY, 1.0)).aspect_ratio, None);
+
+    let from_app = WindowSpec::from_app("device", App::new(spec()).aspect_ratio((16.0, 9.0)));
+    assert_eq!(from_app.app.aspect_ratio, Some((16.0, 9.0)));
+
+    let via_spec = WindowSpec::new("device", spec()).aspect_ratio((9.0, 19.5));
+    assert_eq!(via_spec.app.aspect_ratio, Some((9.0, 19.5)));
+    // Replacing WindowOptions keeps portable aspect_ratio intact.
+    assert_eq!(via_spec.options(WindowOptions::default()).app.aspect_ratio, Some((9.0, 19.5)));
 }

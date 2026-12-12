@@ -6,9 +6,11 @@ use std::time::Duration;
 use rune::{Live, Pixels, Tx};
 
 use super::ambient::{self, AmbientGlow, EdgeGrid};
-use super::audio::layout::Plan;
+use super::audio::layout::{Plan, plan as plan_audio};
 use super::audio::spectrum::Spectrum;
-use super::audio::{DISC_SLID_OUT, DISC_SLIDE_RATE, DISC_TUCK_RATE, DISC_TUCKED};
+use super::audio::{
+    DISC_SLID_OUT, DISC_SLIDE_RATE, DISC_TUCK_RATE, DISC_TUCKED, FADE_SECONDS as ART_FADE_SECONDS,
+};
 use super::clock::{PlaybackClock, PlaybackState};
 use super::data::{Art, AudioTags, Chapter, Clip, Details, MediaError, MediaKind};
 use super::intent::MediaIntent;
@@ -17,6 +19,7 @@ use super::labels::Labels;
 use super::storyboard::Storyboard;
 use super::time::{self, VOLUME_STEP};
 use super::timeline::levels::Levels;
+use crate::viewers::layout::{self, SlotPart};
 use crate::viewers::viewport::{Mode, ViewportState};
 
 /// The stand-in fades out over this long once the first frame shows (`frame.rs`, `FADE`).
@@ -36,6 +39,15 @@ enum StandIn {
     /// The first frame showed at this time: the stand-in fades.
     Fading(f64),
     Gone,
+}
+
+/// An active album-art crossfade from an optional outgoing cover to the current art (or record).
+struct ArtFade {
+    previous: Option<Art>,
+    /// Virtual-clock timestamp recorded on the first `tick` after the switch.
+    since: Option<f64>,
+    /// Linear crossfade progress in `0.0..=1.0`.
+    progress: f32,
 }
 
 /// The live values: positions the view binds and never reads.
@@ -58,6 +70,10 @@ pub(crate) struct Lives {
     pub(crate) ambient: Live<f32>,
     /// The peeking vinyl disc's offset behind the album cover.
     pub(crate) disc: Live<[f32; 2]>,
+    /// The incoming album cover's opacity during an artwork crossfade.
+    pub(crate) art_in: Live<f32>,
+    /// The outgoing album cover's opacity while dissolving to the vinyl record.
+    pub(crate) art_out: Live<f32>,
 }
 
 impl Default for Lives {
@@ -72,6 +88,8 @@ impl Default for Lives {
             stand_in: Live::new(1.0),
             ambient: Live::new(0.0),
             disc: Live::new([0.0; 2]),
+            art_in: Live::new(1.0),
+            art_out: Live::new(0.0),
         }
     }
 }
@@ -82,6 +100,7 @@ pub(crate) type Bubble<'a> = (Option<(u32, &'a Pixels)>, Duration, Option<&'a Ch
 /// What the built view shows that the state can move: a change commits.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shown {
+    kind: MediaKind,
     elapsed: u64,
     target: bool,
     value: u64,
@@ -89,15 +108,18 @@ pub(crate) struct Shown {
     playback: PlaybackState,
     seekable: bool,
     stand_in: bool,
+    poster: bool,
     ambient: bool,
     cover: Option<u32>,
     bubble: Option<(Option<u32>, u64, Option<usize>)>,
+    chapters: u64,
     levels: u64,
     bars: usize,
     spectrum: usize,
     plan: Plan,
     volume: (u32, bool),
     art: Option<u64>,
+    art_fade: Option<Option<u64>>,
 }
 
 pub struct MediaState {
@@ -119,6 +141,7 @@ pub struct MediaState {
 
     error: Option<MediaError>,
     chapters: Vec<Chapter>,
+    chapters_gen: u64,
     pub(crate) levels: Levels,
     levels_shown: u64,
     grow_at: f64,
@@ -129,6 +152,7 @@ pub struct MediaState {
     frame: Option<[u32; 2]>,
     ambient: AmbientGlow,
     art: Option<Art>,
+    art_fade: Option<ArtFade>,
     /// The peeking vinyl disc's horizontal offset behind the album cover, as a share of side.
     disc_offset: f32,
     tags: AudioTags,
@@ -136,11 +160,15 @@ pub struct MediaState {
 
     hover: Option<f32>,
     drag: Option<f32>,
-    timeline_w: f32,
-    bars: usize,
-    frame_box: [f32; 2],
+    timeline_w: Cell<f32>,
+    bars: Cell<usize>,
+    frame_box: Cell<[f32; 2]>,
+    section_box: Option<[f32; 2]>,
+    lower_height: f32,
+    lower_laid_out: bool,
+    decode_scale: f32,
     bubble_w: Cell<f32>,
-    plan: Plan,
+    plan: Cell<Plan>,
 
     pub(crate) live: Lives,
 
@@ -156,6 +184,9 @@ pub struct MediaState {
     pub(crate) glow: Cell<bool>,
     pub(crate) bar_pitch: Cell<f32>,
     pub(crate) wave_h: Cell<f32>,
+    pub(crate) slot_pad: Cell<f32>,
+    pub(crate) slot_gap: Cell<f32>,
+    pub(crate) slot_inset: Cell<f32>,
 }
 
 impl Default for MediaState {
@@ -166,8 +197,10 @@ impl Default for MediaState {
 
 fn viewport_mode(kind: MediaKind) -> Mode {
     match kind {
-        MediaKind::Animation => Mode::ScaleDown,
-        MediaKind::Video | MediaKind::Audio | MediaKind::Plain => Mode::Fit,
+        MediaKind::Video | MediaKind::Animation | MediaKind::Plain => {
+            Mode::FitMax(crate::viewers::layout::MAX_UPSCALE)
+        }
+        MediaKind::Audio => Mode::Fit,
     }
 }
 
@@ -190,6 +223,7 @@ impl MediaState {
             volume_drag: None,
             error: None,
             chapters: Vec::new(),
+            chapters_gen: 0,
             levels: Levels::default(),
             levels_shown: 0,
             grow_at: f64::NEG_INFINITY,
@@ -200,16 +234,21 @@ impl MediaState {
             frame: None,
             ambient: AmbientGlow::new(),
             art: None,
+            art_fade: None,
             disc_offset: DISC_TUCKED,
             tags: AudioTags::default(),
             spectrum: Spectrum::default(),
             hover: None,
             drag: None,
-            timeline_w: 0.0,
-            bars: 0,
-            frame_box: [0.0, 0.0],
+            timeline_w: Cell::new(0.0),
+            bars: Cell::new(0),
+            frame_box: Cell::new([0.0, 0.0]),
+            section_box: None,
+            lower_height: 0.0,
+            lower_laid_out: false,
+            decode_scale: 1.0,
             bubble_w: Cell::new(0.0),
-            plan: Plan::default(),
+            plan: Cell::new(Plan::default()),
             live: Lives::default(),
             stand_in: StandIn::Shown,
             asked_storyboard: false,
@@ -222,6 +261,9 @@ impl MediaState {
             glow: Cell::new(true),
             bar_pitch: Cell::new(3.0),
             wave_h: Cell::new(40.0),
+            slot_pad: Cell::new(0.0),
+            slot_gap: Cell::new(0.0),
+            slot_inset: Cell::new(0.0),
         }
     }
 
@@ -235,7 +277,10 @@ impl MediaState {
         self.seekable = false;
         self.pending_seek = None;
         self.error = None;
-        self.chapters.clear();
+        if !self.chapters.is_empty() {
+            self.chapters.clear();
+            self.chapters_gen = self.chapters_gen.wrapping_add(1);
+        }
         self.levels.clear();
         self.storyboard = None;
         self.details = Details::Loading;
@@ -243,6 +288,11 @@ impl MediaState {
         self.aspect = None;
         self.frame = None;
         self.ambient.clear();
+        if self.clip.kind != MediaKind::Audio {
+            self.art = None;
+            self.clear_art_fade();
+            self.disc_offset = DISC_TUCKED;
+        }
         self.viewport
             .set_default_mode(viewport_mode(self.clip.kind));
         self.viewport.set_content(None);
@@ -270,6 +320,28 @@ impl MediaState {
         self.clip.has_next = has_next;
     }
 
+    /// Switches an audio-classified clip to the video layout without resetting playback.
+    pub fn promote_to_video(&mut self) {
+        if self.clip.kind != MediaKind::Audio {
+            return;
+        }
+        self.clip.kind = MediaKind::Video;
+        self.art = None;
+        self.clear_art_fade();
+        self.disc_offset = DISC_TUCKED;
+        self.tags = AudioTags::default();
+        self.spectrum = Spectrum::default();
+        self.plan.set(Plan::default());
+        self.details = Details::Loading;
+        self.stand_in = StandIn::Shown;
+        self.live.stand_in.set(1.0);
+        self.asked_storyboard = false;
+        self.decode_loaded = None;
+        self.viewport
+            .set_default_mode(viewport_mode(MediaKind::Video));
+        self.place();
+    }
+
     pub fn clip(&self) -> &Clip {
         &self.clip
     }
@@ -291,6 +363,7 @@ impl MediaState {
     pub fn set_error(&mut self, error: Option<MediaError>) {
         if error.is_some() {
             self.clear_ambient();
+            self.poster = None;
         }
         self.error = error;
     }
@@ -299,8 +372,13 @@ impl MediaState {
         self.error.as_ref()
     }
 
-    pub fn set_chapters(&mut self, chapters: Vec<Chapter>) {
+    pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) {
+        chapters.sort_by_key(|c| c.start);
+        if self.chapters == chapters {
+            return;
+        }
         self.chapters = chapters;
+        self.chapters_gen = self.chapters_gen.wrapping_add(1);
     }
 
     pub fn chapters(&self) -> &[Chapter] {
@@ -407,12 +485,71 @@ impl MediaState {
         if art.is_none() {
             self.disc_offset = DISC_TUCKED;
         }
-        self.art = art;
+        let same = match (&self.art, &art) {
+            (Some(cur), Some(next)) => cur.id == next.id,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            self.art = art;
+            self.place();
+            return;
+        }
+        let previous = std::mem::replace(&mut self.art, art);
+        if self.clip.kind == MediaKind::Audio && self.motion.get() {
+            self.art_fade = Some(ArtFade {
+                previous,
+                since: None,
+                progress: 0.0,
+            });
+            self.sync_art_opacity();
+        } else {
+            self.clear_art_fade();
+        }
         self.place();
+    }
+
+    /// Seeds initial album artwork without starting a crossfade (used when carrying art across audio tracks).
+    pub fn seed_art(&mut self, art: Option<Art>) {
+        if art.is_none() {
+            self.disc_offset = DISC_TUCKED;
+        }
+        self.art = art;
+        self.clear_art_fade();
+        self.place();
+    }
+
+    /// Updates whether motion animations are enabled before the next view build.
+    pub fn set_motion(&mut self, animations: bool) {
+        self.motion.set(animations);
+        if !animations {
+            self.clear_art_fade();
+        }
     }
 
     pub fn art(&self) -> Option<&Art> {
         self.art.as_ref()
+    }
+
+    /// The outgoing cover retained during an active album-art crossfade, if any.
+    pub fn outgoing_art(&self) -> Option<&Art> {
+        self.motion
+            .get()
+            .then(|| self.art_fade.as_ref().and_then(|f| f.previous.as_ref()))
+            .flatten()
+    }
+
+    /// Whether an album-art crossfade is currently active.
+    pub fn art_fading(&self) -> bool {
+        self.motion.get() && self.art_fade.is_some()
+    }
+
+    /// Current album-art crossfade progress in `0.0..=1.0` (`1.0` when idle).
+    pub fn art_fade_progress(&self) -> f32 {
+        if !self.motion.get() {
+            return 1.0;
+        }
+        self.art_fade.as_ref().map_or(1.0, |f| f.progress)
     }
 
     /// The peeking vinyl disc's current offset behind the album cover, as a fraction of cover side.
@@ -454,10 +591,33 @@ impl MediaState {
     }
 
     pub fn decode_size(&mut self) -> Option<[u32; 2]> {
-        let frame = self.viewport.frame()?;
-        let wanted = time::decode_request(frame, self.viewport.scale());
+        let (frame, scale) = self.decode_frame()?;
+        let wanted = time::decode_request(frame, scale);
         self.decode_loaded = Some(wanted);
         Some(wanted)
+    }
+
+    fn decode_frame(&self) -> Option<([f32; 2], f32)> {
+        let uncapped = self
+            .section_box
+            .filter(|_| self.lower_laid_out)
+            .and_then(|section| {
+                let aspect = self.aspect.unwrap_or(16.0 / 9.0);
+                layout::uncapped_content_slot(
+                    section,
+                    self.lower_height,
+                    self.slot_inset.get(),
+                    aspect,
+                    self.slot_pad.get(),
+                    self.slot_gap.get(),
+                )
+                .map(|slot| (slot, self.decode_scale))
+            });
+        uncapped.or_else(|| {
+            self.viewport
+                .frame()
+                .map(|frame| (frame, self.viewport.scale()))
+        })
     }
 
     // What the clock says.
@@ -501,6 +661,7 @@ impl MediaState {
                 self.stand_in = if motion {
                     StandIn::Fading(now)
                 } else {
+                    self.poster = None;
                     StandIn::Gone
                 };
                 if self.clip.kind == MediaKind::Video && !self.asked_storyboard {
@@ -512,6 +673,7 @@ impl MediaState {
                 let t = (now - since) / STAND_IN_FADE;
                 if t >= 1.0 || !motion {
                     self.stand_in = StandIn::Gone;
+                    self.poster = None;
                 }
                 self.live.stand_in.set((1.0 - t).clamp(0.0, 1.0) as f32);
             }
@@ -529,11 +691,13 @@ impl MediaState {
 
         let spectrum = self.clip.kind == MediaKind::Audio && self.spectrum.tick(elapsed);
         let disc_moving = self.step_disc(elapsed, motion);
+        let art_fading = self.step_art_fade(now, motion);
         self.check_decode();
         self.place();
 
         let fading = matches!(self.stand_in, StandIn::Fading(_));
-        if self.playing() || spectrum || self.levels.moving() || fading || disc_moving {
+        if self.playing() || spectrum || self.levels.moving() || fading || disc_moving || art_fading
+        {
             tx.wake_after(FRAME);
         }
         self.stale()
@@ -586,13 +750,55 @@ impl MediaState {
         };
         let dt = elapsed.clamp(0.0, 0.1);
         let moved = self.disc_offset + (target - self.disc_offset) * (1.0 - (-rate * dt).exp());
-        let side = self.plan.art.unwrap_or(160.0).max(1.0);
+        let side = self.plan.get().art.unwrap_or(160.0).max(1.0);
         self.disc_offset = if (target - moved).abs() * side < 0.5 {
             target
         } else {
             moved
         };
         (self.disc_offset - target).abs() > 0.0
+    }
+
+    /// Advances an active album-art crossfade across `ART_FADE_SECONDS`. True while still fading.
+    fn step_art_fade(&mut self, now: f64, motion: bool) -> bool {
+        let Some(fade) = &mut self.art_fade else {
+            return false;
+        };
+        if self.clip.kind != MediaKind::Audio || !motion {
+            self.clear_art_fade();
+            return false;
+        }
+        let since = *fade.since.get_or_insert(now);
+        let progress = ((now - since) / ART_FADE_SECONDS).clamp(0.0, 1.0) as f32;
+        if progress >= 1.0 {
+            self.clear_art_fade();
+            return false;
+        }
+        fade.progress = progress;
+        self.sync_art_opacity();
+        true
+    }
+
+    fn sync_art_opacity(&self) {
+        let Some(fade) = &self.art_fade else {
+            self.live.art_in.set(1.0);
+            self.live.art_out.set(0.0);
+            return;
+        };
+        if self.art.is_some() {
+            // Keep the outgoing cover opaque beneath the incoming one to avoid a brightness dip.
+            self.live.art_in.set(fade.progress);
+            self.live.art_out.set(1.0);
+        } else {
+            self.live.art_in.set(1.0);
+            self.live.art_out.set(1.0 - fade.progress);
+        }
+    }
+
+    fn clear_art_fade(&mut self) {
+        self.art_fade = None;
+        self.live.art_in.set(1.0);
+        self.live.art_out.set(0.0);
     }
 
     fn read(&mut self, clock: &dyn PlaybackClock, now: f64) {
@@ -619,10 +825,10 @@ impl MediaState {
         if self.clip.kind == MediaKind::Audio {
             return;
         }
-        let (Some(decoded), Some(frame)) = (self.frame, self.viewport.frame()) else {
+        let (Some(decoded), Some((frame, scale))) = (self.frame, self.decode_frame()) else {
             return;
         };
-        let wanted = time::decode_request(frame, self.viewport.scale());
+        let wanted = time::decode_request(frame, scale);
         let loaded = *self.decode_loaded.get_or_insert(decoded);
         if time::needs_restart(decoded, loaded, wanted) {
             self.decode_loaded = Some(wanted);
@@ -822,64 +1028,80 @@ impl MediaState {
     }
 
     fn fraction(&self, x: f32) -> f32 {
-        if self.timeline_w <= 0.0 {
+        let w = self.timeline_w.get();
+        if w <= 0.0 {
             0.0
         } else {
-            (x / self.timeline_w).clamp(0.0, 1.0)
+            (x / w).clamp(0.0, 1.0)
         }
     }
 
-    /// The timeline's laid-out width. True when the bar count changed (the view rebuilds).
-    pub(crate) fn set_timeline_width(&mut self, w: f32) -> bool {
-        self.timeline_w = w;
+    pub(crate) fn set_timeline_width(&self, w: f32) {
+        self.timeline_w.set(w);
         let pitch = self.bar_pitch.get().max(1.0);
         let bars = (((w + 1.0) / pitch).floor().max(1.0)) as usize;
-        let changed = self.bars != bars;
-        self.bars = bars;
+        self.bars.set(bars);
         self.place();
-        changed
     }
 
     pub(crate) fn timeline_width(&self) -> f32 {
-        self.timeline_w
+        self.timeline_w.get()
     }
 
     pub(crate) fn bars(&self) -> usize {
-        self.bars
+        self.bars.get()
     }
 
     /// The frame's laid-out size, for the bubble.
-    pub(crate) fn set_frame_box(&mut self, size: [f32; 2]) -> bool {
-        let changed = self.frame_box != size;
-        self.frame_box = size;
+    pub(crate) fn set_frame_box(&self, size: [f32; 2]) {
+        self.frame_box.set(size);
         self.place();
-        changed
+    }
+
+    /// Records the section or lower-controls layout box for uncapped decode sizing.
+    /// Returns true if this triggered a pending `DecodeSize` intent.
+    pub(crate) fn set_slot_part(&mut self, part: SlotPart, size: [f32; 2], scale: f32) -> bool {
+        if scale.is_finite() && scale > 0.0 {
+            self.decode_scale = scale;
+        }
+        match part {
+            SlotPart::Section if size[0] > 0.0 && size[1] > 0.0 => {
+                self.section_box = Some(size);
+            }
+            SlotPart::Lower => {
+                self.lower_height = size[1].max(0.0);
+                self.lower_laid_out = true;
+            }
+            SlotPart::Section => {}
+        }
+        let before = self.outbox.len();
+        if self.lower_laid_out {
+            self.check_decode();
+        }
+        self.outbox.len() > before
     }
 
     pub(crate) fn set_bubble_width(&self, w: f32) {
         self.bubble_w.set(w);
     }
 
-    pub(crate) fn set_audio_box(&mut self, plan: Plan) -> bool {
-        let changed = self.plan != plan;
-        self.plan = plan;
-        if changed {
+    /// The audio layout for the element's latest size, kept for hysteresis and the disc offset.
+    pub(crate) fn audio_plan(&self, size: Option<[f32; 2]>, fixed: f32, gap: f32) -> Plan {
+        let previous = self.plan.get();
+        let Some([width, height]) = size else {
+            return previous;
+        };
+        let next = plan_audio(width, height, fixed, gap, previous.wide);
+        if next != previous {
+            self.plan.set(next);
             self.place();
         }
-        changed
-    }
-
-    pub(crate) fn plan(&self) -> Plan {
-        self.plan
-    }
-
-    pub(crate) fn was_wide(&self) -> bool {
-        self.plan.wide
+        next
     }
 
     /// Writes the live values from the state.
     pub(crate) fn place(&self) {
-        let w = self.timeline_w;
+        let w = self.timeline_w.get();
         let played = self.drag.unwrap_or_else(|| self.played_fraction());
         let px = played * w;
         let h = self.wave_h.get();
@@ -901,12 +1123,12 @@ impl MediaState {
             }
         }
         if let Some(f) = pointer {
-            let fw = self.frame_box[0];
+            let fw = self.frame_box.get()[0];
             let bw = self.bubble_w.get();
             let x = (f * fw - bw / 2.0).clamp(0.0, (fw - bw).max(0.0));
             self.live.bubble.set([x, 0.0]);
         }
-        let side = self.plan.art.unwrap_or(0.0);
+        let side = self.plan.get().art.unwrap_or(0.0);
         self.live.disc.set([self.disc_offset * side, 0.0]);
     }
 
@@ -921,15 +1143,15 @@ impl MediaState {
 
     // What the view reads.
 
-    pub(crate) fn poster(&self) -> Option<&Pixels> {
+    pub fn poster(&self) -> Option<&Pixels> {
         self.poster.as_ref()
     }
 
-    pub(crate) fn aspect(&self) -> Option<f32> {
+    pub fn aspect(&self) -> Option<f32> {
         self.aspect
     }
 
-    pub(crate) fn stand_in_shown(&self) -> bool {
+    pub fn stand_in_shown(&self) -> bool {
         self.stand_in != StandIn::Gone
     }
 
@@ -974,6 +1196,7 @@ impl MediaState {
 
     fn shown(&self) -> Shown {
         Shown {
+            kind: self.clip.kind,
             elapsed: self.shown_time().as_secs(),
             target: self.pointer_time().is_some(),
             value: self.position.as_secs(),
@@ -981,6 +1204,7 @@ impl MediaState {
             playback: self.playback,
             seekable: self.seekable(),
             stand_in: self.stand_in_shown(),
+            poster: self.poster.is_some(),
             ambient: self.ambient_shown(),
             cover: self.cover().map(|(i, _)| i),
             bubble: self.bubble().map(|(c, t, ch)| {
@@ -990,12 +1214,18 @@ impl MediaState {
                     ch.map(|c| c.start.as_millis() as usize),
                 )
             }),
+            chapters: self.chapters_gen,
             levels: self.levels_shown,
-            bars: self.bars,
+            bars: self.bars(),
             spectrum: self.spectrum.count(),
-            plan: self.plan,
+            plan: self.plan.get(),
             volume: ((self.volume * 1000.0).round() as u32, self.muted),
             art: self.art.as_ref().map(|a| a.id),
+            art_fade: self.art_fading().then(|| {
+                self.art_fade
+                    .as_ref()
+                    .and_then(|f| f.previous.as_ref().map(|a| a.id))
+            }),
         }
     }
 

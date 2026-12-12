@@ -70,11 +70,36 @@ impl Host {
         }
     }
 
-    /// `Tx::set_window_backdrop`: applies a per-window system backdrop requested since the shell
-    /// last checked, retaining it on `Host` across native window recreation.
-    pub(in crate::window) fn apply_tx_window_backdrop(&mut self) {
-        if let Some(backdrop) = self.app.rt_mut().host.window_backdrop_request.take() {
-            self.set_window_backdrop(backdrop);
+
+    /// `Tx::set_resize_anchor`: applies a per-window resize anchor requested since the shell or
+    /// frame request last checked, retaining it on `Host` across native window recreation.
+    pub(in crate::window) fn apply_tx_resize_anchor(&mut self) {
+        if let Some(anchor) = self.app.rt_mut().host.window_resize_anchor.take() {
+            self.set_resize_anchor(anchor);
+        }
+    }
+
+    /// `Tx::set_window_size_limits`: applies per-window content size limits requested since the
+    /// shell or frame request last checked, retaining them on `Host` across native recreation.
+    pub(in crate::window) fn apply_tx_size_limits(&mut self) {
+        if let Some(limits) = self.app.rt_mut().host.window_size_limits.take() {
+            self.set_size_limits(limits);
+        }
+    }
+
+    /// `Tx::set_window_aspect_ratio`: applies a per-window content aspect ratio requested
+    /// since the shell last checked, retaining it on `Host` across native window recreation.
+    pub(in crate::window) fn apply_tx_aspect_ratio(&mut self) {
+        if let Some(ratio) = self.app.rt_mut().host.window_aspect_ratio.take() {
+            self.set_aspect_ratio(ratio);
+        }
+    }
+
+    /// `Tx::set_keep_awake`: applies a per-window keep-awake toggle requested since the shell
+    /// last checked, retaining it across native window recreation.
+    pub(in crate::window) fn apply_tx_keep_awake(&mut self) {
+        if let Some(keep_awake) = self.app.rt_mut().host.window_keep_awake.take() {
+            self.set_keep_awake(keep_awake);
         }
     }
 

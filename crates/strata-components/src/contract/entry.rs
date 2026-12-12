@@ -113,8 +113,10 @@ impl From<EntryGlyph<'_>> for OwnedGlyph {
 pub struct Entry<'a> {
     /// The entry's id.
     pub id: EntryId,
-    /// The name the row shows.
+    /// The committed entry name, used as the row's accessible identity.
     pub name: &'a str,
+    /// Optional visual label override shown in place of [`Entry::name`] (for example while an inline rename settles).
+    pub display_name: Option<&'a str>,
     /// What the entry is.
     pub kind: EntryKind,
     /// The icon's catalog name: the output of the host's file-name-to-icon mapping.
@@ -125,6 +127,8 @@ pub struct Entry<'a> {
     pub glyph: Option<EntryGlyph<'a>>,
     /// A custom colour worn over the view's default icon colour.
     pub color: Option<rune::Color>,
+    /// Whether this entry is hidden (e.g. a dotfile or listed in `.hidden`).
+    pub hidden: bool,
 }
 
 impl<'a> Entry<'a> {
@@ -133,11 +137,33 @@ impl<'a> Entry<'a> {
         Self {
             id,
             name,
+            display_name: None,
             kind,
             icon,
             thumbnail: None,
             glyph: None,
             color: None,
+            hidden: false,
+        }
+    }
+
+    /// The same entry, drawing `name` visually while keeping [`Entry::name`] as its committed name.
+    pub const fn display_name(mut self, name: &'a str) -> Self {
+        self.display_name = Some(name);
+        self
+    }
+
+    /// The same entry, drawing `name` visually when `Some`.
+    pub const fn maybe_display_name(mut self, name: Option<&'a str>) -> Self {
+        self.display_name = name;
+        self
+    }
+
+    /// The label drawn on the row: [`Entry::display_name`] when set, otherwise [`Entry::name`].
+    pub const fn shown_name(&self) -> &'a str {
+        match self.display_name {
+            Some(name) => name,
+            None => self.name,
         }
     }
 
@@ -168,6 +194,12 @@ impl<'a> Entry<'a> {
     /// The same entry, coloured `color` when `Some`.
     pub const fn maybe_color(mut self, color: Option<rune::Color>) -> Self {
         self.color = color;
+        self
+    }
+
+    /// The same entry, marked hidden (or not).
+    pub const fn hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
         self
     }
 }
@@ -209,6 +241,8 @@ pub struct ListEntry {
     pub glyph: Option<OwnedGlyph>,
     /// A custom icon colour, if any; see [`Entry::color`].
     pub color: Option<rune::Color>,
+    /// Whether this entry is hidden; see [`Entry::hidden`].
+    pub hidden: bool,
 }
 
 impl ListEntry {
@@ -227,6 +261,7 @@ impl ListEntry {
             thumbnail: None,
             glyph: None,
             color: None,
+            hidden: false,
         }
     }
 }
@@ -297,6 +332,7 @@ impl EntrySource for ListSource {
     fn entry(&self, index: usize) -> Entry<'_> {
         let e = &self.entries[index];
         let entry = Entry::new(e.id, &e.name, e.kind, &e.icon)
+            .hidden(e.hidden)
             .maybe_glyph(e.glyph.as_ref().map(OwnedGlyph::as_glyph))
             .maybe_color(e.color);
         match e.thumbnail {

@@ -1,14 +1,14 @@
 use super::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
-use winit::event::{ElementState, TouchPhase};
+use winit::event::{ElementState, TouchPhase, WindowEvent};
 use winit::keyboard::ModifiersState;
 
 #[wasm_bindgen(module = "/src/platform/web/bridge.js")]
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
-    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool) -> JsValue;
-    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str);
+    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool) -> JsValue;
+    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool);
     #[wasm_bindgen(js_name = syncCopy)]
     fn sync_copy(handle: &JsValue, text: &str);
     #[wasm_bindgen(js_name = syncA11y)]
@@ -32,11 +32,13 @@ extern "C" {
     #[wasm_bindgen(js_name = scheduleA11yIdle)]
     fn schedule_a11y_idle(handle: &JsValue, attempt: u32, timeout_ms: u32);
     #[wasm_bindgen(js_name = cancelA11y)]
-    fn cancel_a11y(handle: &JsValue);
+    pub(super) fn cancel_a11y(handle: &JsValue);
     #[wasm_bindgen(js_name = syncSecondary)]
     fn sync_secondary(handle: &JsValue, claim: &str);
     #[wasm_bindgen(js_name = syncMediaKeys)]
     fn sync_media_keys(handle: &JsValue, enabled: bool);
+    #[wasm_bindgen(js_name = syncKeepAwake)]
+    pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
     fn sync_wheel(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncGesture)]
@@ -48,13 +50,13 @@ extern "C" {
     #[wasm_bindgen(js_name = syncVisualViewport)]
     fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32);
     #[wasm_bindgen(js_name = cancelIme)]
-    fn cancel_ime(handle: &JsValue);
+    pub(super) fn cancel_ime(handle: &JsValue);
     #[wasm_bindgen(js_name = syncFamilies)]
     fn sync_families(handle: &JsValue, sans: &str, mono: &str);
     #[wasm_bindgen(js_name = showMenu)]
     fn show_menu(handle: &JsValue, json: &str, x: f32, y: f32, min_width: f32, dark: bool);
     #[wasm_bindgen(js_name = hideMenu)]
-    fn hide_menu(handle: &JsValue);
+    pub(super) fn hide_menu(handle: &JsValue);
     #[wasm_bindgen(js_name = takeTouchTimestamp)]
     fn take_touch_timestamp(handle: &JsValue, id: f64) -> f64;
     #[wasm_bindgen(js_name = performanceNow)]
@@ -62,38 +64,42 @@ extern "C" {
     #[wasm_bindgen(js_name = scheduleTouchHoldConfirm)]
     fn schedule_touch_hold_confirm(handle: &JsValue, attempt: u32);
     #[wasm_bindgen(js_name = cancelTouchHoldConfirm)]
-    fn cancel_touch_hold_confirm(handle: &JsValue);
+    pub(super) fn cancel_touch_hold_confirm(handle: &JsValue);
     #[wasm_bindgen(js_name = supportsLiveTouchContextMenu)]
     fn supports_live_touch_context_menu() -> bool;
+    #[wasm_bindgen(js_name = navigatorPlatformHint)]
+    fn navigator_platform_hint() -> String;
+    #[wasm_bindgen(js_name = syncAutoscroll)]
+    fn sync_autoscroll(handle: &JsValue, active: bool);
     #[wasm_bindgen(js_name = requestPointerLock)]
     fn request_pointer_lock(handle: &JsValue);
     #[wasm_bindgen(js_name = exitPointerLock)]
-    fn exit_pointer_lock(handle: &JsValue);
+    pub(super) fn exit_pointer_lock(handle: &JsValue);
 }
 
-pub(super) fn live_touch_context_menu() -> bool {
-    supports_live_touch_context_menu()
+pub(super) fn configure_runtime_policies(rt: &mut crate::runtime::RuntimeCore) {
+    rt.set_touch_hold_policy(web_math::web_touch_hold_policy(supports_live_touch_context_menu()));
+    rt.set_autoscroll_enabled(web_math::web_autoscroll_enabled_from_hint(&navigator_platform_hint()));
 }
 
 /// How the canvas sits in the page.
 #[derive(Clone, Copy)]
-pub(super) struct Mode {
-    /// Inline at its parent's width.
+pub(super) struct Mode<'a> {
     pub embedded: bool,
-    /// As tall as its content: vertical wheel and pans belong to the page.
     pub fit_height: bool,
-    /// The app is the page (`App::web_document`).
     pub document: bool,
+    pub test_id_attr: &'a str,
+    pub automation: bool,
 }
 
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _callback: Closure<dyn FnMut(String)>,
     dispose_viewport: js_sys::Function,
-    mods: ModifiersState,
+    pub(super) mods: ModifiersState,
     is_mac: bool,
-    control_click: bool,
-    mirror: crate::runtime::web_runtime::Mirror,
+    pub(super) control_click: bool,
+    pub(super) mirror: crate::runtime::web_runtime::Mirror,
     a11y: crate::runtime::web_a11y::A11yMirror,
     copy_cache: String,
     fit_height: bool,
@@ -116,6 +122,7 @@ pub(super) struct Bridge {
     families: (String, String),
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
     media_keys: bool,
+    autoscroll: bool,
 }
 
 /// Reads the pasted image bytes from the page's clipboard bridge.
@@ -126,8 +133,8 @@ pub(super) fn pasted_image_promise(handle: &JsValue) -> js_sys::Promise {
 impl Bridge {
     pub(super) fn new(canvas: &web_sys::HtmlCanvasElement,
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
-        mode: Mode) -> Self {
-        let Mode { embedded, fit_height, document } = mode;
+        mode: Mode<'_>) -> Self {
+        let Mode { embedded, fit_height, document, test_id_attr, automation } = mode;
         let callback = Closure::new(move |event: String| {
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
@@ -141,10 +148,10 @@ impl Bridge {
         // A page's canvas is sized by its style and reports no safe area: the page lays out
         // around the notch itself.
         let dispose_viewport = platform::viewport(canvas, callback.as_ref().unchecked_ref(), embedded || document);
-        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document);
+        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(),
-            copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false }
+            copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false }
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror.
@@ -158,7 +165,7 @@ impl Bridge {
     fn sync_mirror(&self) {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
-        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt);
+        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime);
     }
 }
 impl Drop for Bridge {
@@ -195,6 +202,12 @@ impl Running {
         if reset {
             cancel_ime(&self.input.handle);
         }
+        // The page's text field sits at the caret in window points, so an input method's
+        // candidates open beside it at any zoom (placed before `sync_mirror` focuses it).
+        if self.input.caret != caret {
+            self.input.caret = caret;
+            if let Some([x, y, w, h]) = self.input.caret { sync_caret(&self.input.handle, x, y, w, h); }
+        }
         // While a finger is still down, wait for the touch release (`TouchPhase::Ended`, which
         // calls `sync_input(true)` inside the `touchend` gesture) instead of focusing the hidden
         // input prematurely from a mid-tap `requestAnimationFrame` outside any user gesture.
@@ -213,12 +226,8 @@ impl Running {
             self.input.media_keys = media_keys;
             sync_media_keys(&self.input.handle, media_keys);
         }
-        // The page's text field sits at the caret in window points, so an input method's
-        // candidates open beside it at any zoom.
-        if self.input.caret != caret {
-            self.input.caret = caret;
-            if let Some([x, y, w, h]) = self.input.caret { sync_caret(&self.input.handle, x, y, w, h); }
-        }
+        let autoscroll = rt.autoscroll_active();
+        if self.input.autoscroll != autoscroll { self.input.autoscroll = autoscroll; sync_autoscroll(&self.input.handle, autoscroll); }
         if self.input.visual_viewport != self.input.visual_viewport_sent {
             self.input.visual_viewport_sent = self.input.visual_viewport;
             let [top, bottom, layout_h] = self.input.visual_viewport.unwrap_or([0.0; 3]);
@@ -237,18 +246,15 @@ impl Running {
             self.input.document,
         );
         self.run_a11y_schedule(event);
-        let rt = self.app.rt();
         // An app's focus, for a reader: the browser's focus stays on the canvas or its text field.
-        if !self.input.document && let Some(focus) = rt.web_a11y_focus(&mut self.input.a11y) {
+        if !self.input.document && let Some(focus) = self.app.rt().web_a11y_focus(&mut self.input.a11y) {
             focus_a11y(&self.input.handle, focus);
         }
         // `Tx::announce`: the page's own live regions say it, as the native tree's announcer does.
-        if rt.host.announcement.said() != self.input.announced {
-            self.input.announced = rt.host.announcement.said();
-            if let Some((words, how)) = rt.host.announcement.words() {
-                announce_a11y(&self.input.handle, &words, how == crate::LiveRegion::Assertive);
-            }
+        for (words, how) in self.app.rt_mut().host.announcement.drain_pending_for_cursor(&mut self.input.announced) {
+            announce_a11y(&self.input.handle, &words, how == crate::LiveRegion::Assertive);
         }
+        let rt = self.app.rt();
         if self.input.document {
             let page = (rt.page_height().ceil(), rt.has_focus());
             if self.input.page != Some(page) {
@@ -323,7 +329,7 @@ impl Running {
         let insets_moved = INSETS.replace(insets) != insets;
         if !insets_moved && !moved {
             if !visual_moved { return false; }
-            if self.app.rt().web_has_editable_focus() {
+            if self.app.rt().web_has_text_proxy_focus() {
                 if visual_y.is_some() { self.app.rt_mut().request_caret_follow(); }
                 return true;
             }
@@ -347,6 +353,7 @@ impl Running {
     fn finish_focus(&mut self, focus: web_math::platform_events::FocusChange, window: &Arc<Window>) {
         if !focus.focused {
             self.input.mods = ModifiersState::empty();
+            self.app.rt_mut().set_key_modifier_state(crate::KeyModifierState::default());
             self.input.control_click = false;
             if focus.changed {
                 self.cursor.apply(window, crate::el::Cursor::Default, false);
@@ -356,8 +363,7 @@ impl Running {
 
     fn commit_dom_frame(&mut self, window: &Arc<Window>, activate: bool) {
         self.app.frame(0.0);
-        self.apply_frame_requests(window);
-        self.clipboard.flush_core(self.app.rt_mut());
+        self.commit_requests(window);
         self.sync_input(activate);
     }
 
@@ -368,19 +374,20 @@ impl Running {
         self.cursor.apply(window, crate::el::Cursor::Default, false);
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
         self.commit_dom_frame(window, false);
+        self.app.rt_mut().drop_images();
         self.app.rt_mut().rest();
     }
 
     /// Handles one DOM event. Returns whether a frame must be drawn: a page's scroll only draws
     /// when it moves the band (the browser's compositor scrolls the pixels Rune already drew).
     pub(super) fn input_event(&mut self, event: &mut serde_json::Value, window: &Arc<Window>) -> bool {
+        if matches!(self.draw, Draw::TerminalFailed) { return false; }
         use web_math::platform_events::{self as pe, InitAction, VisibilityAction};
         if event["kind"].as_str() == Some("mods") {
-            let next = crate::input::host_events::modifiers_from_flags(
-                event["shift"].as_bool().unwrap_or(false),
-                event["ctrl"].as_bool().unwrap_or(false),
-                event["alt"].as_bool().unwrap_or(false),
-                event["meta"].as_bool().unwrap_or(false),
+            let flag = |k: &str| event[k].as_bool().unwrap_or(false);
+            let next = crate::input::host_events::modifiers_from_web_flags(
+                flag("shift"), flag("ctrl"), flag("alt"), flag("meta"),
+                flag("capsLock"), flag("numLock"), flag("scrollLock"), flag("altGraph"), flag("hyper"),
             );
             let redraw = self.app.sync_modifiers(&mut self.input.mods, next);
             if redraw { self.full_redraw = true; }
@@ -399,9 +406,8 @@ impl Running {
         match event["kind"].as_str() {
             Some("a11y_settle") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
-                let event = self.app.rt().web_a11y_settle_event(attempt, crate::time::Instant::now());
-                self.run_a11y_schedule(event);
-                return false;
+                let ev = self.app.rt().web_a11y_settle_event(attempt, crate::time::Instant::now());
+                self.run_a11y_schedule(ev); return false;
             }
             Some("a11y_idle") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
@@ -413,7 +419,7 @@ impl Running {
             Some("file_dialog") => { let ok = super::file_dialog::handle_event(self.app.rt_mut(), event); if ok { self.full_redraw = true; } return ok; }
             Some("gesture_start") => {
                 let point = event["x"].as_f64().zip(event["y"].as_f64())
-                    .map(|(x, y)| crate::input::host_events::window_point(self.app.rt(), x as f32, y as f32));
+                    .and_then(|(x, y)| self.app.map_window_point(x as f32, y as f32));
                 let used = crate::input::host_events::web_gesture_start(self.app.rt(), point, self.input.document, self.input.fit_height);
                 sync_gesture(&self.input.handle, used);
                 return false;
@@ -432,6 +438,7 @@ impl Running {
                     let _input = crate::input::time::scope(Some(now));
                     if !self.app.host_touch_hold(id) { return false; }
                     crate::input::time::record_last(now);
+                    self.frame_reports.note_input_dispatch(now);
                 }
                 self.full_redraw = true;
                 self.commit_dom_frame(window, false);
@@ -446,6 +453,7 @@ impl Running {
         // elements is live input too: stamp its arrival time (`Tx::input_time`) and `last_input`.
         let _input = event["kind"].as_str().is_some_and(crate::input::time::is_web_dom_input)
             .then(crate::input::time::arrived_now);
+        if _input.is_some() { self.frame_reports.note_input_now(); }
         match event["kind"].as_str() {
             // Startup snapshot combining viewport, motion, primary pointer, contrast, focus and
             // visibility so cold boot runs at most one synchronous `app.frame(0.0)` pass.
@@ -469,6 +477,7 @@ impl Running {
             }
             Some("motion") => if !pe::apply_motion(self.app.rt_mut(), event) { return false; },
             Some("transparency") => if !pe::apply_transparency(self.app.rt_mut(), event) { return false; },
+            Some("fullscreen") => if !pe::apply_fullscreen(self.app.rt_mut(), event) { return false; },
             Some("languages") => if !pe::apply_languages(self.app.rt_mut(), event) { return false; },
             // The primary pointer can or can't hover (a mouse or a touch screen), read by views
             // through `Cx::hover_none`.
@@ -488,7 +497,7 @@ impl Running {
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,
                 VisibilityAction::Redraw => return true,
-                VisibilityAction::Hide => { self.last_presented = None; self.commit_hidden(window); return false; }
+                VisibilityAction::Hide => { self.frame_reports.clear_input(); self.last_presented = None; self.commit_hidden(window); return false; }
                 VisibilityAction::Show => { self.last_presented = None; return true; }
             },
             Some("leave") => {
@@ -529,6 +538,7 @@ impl Running {
             Some("field_blur") => {
                 if !self.app.rt_mut().web_field_blur(event["key"].as_str().unwrap_or_default()) { return false; }
             }
+            Some("file_drag_over" | "file_drag_leave" | "file_drop" | "text_drag_over" | "text_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
                 let text = match event["text"].take() {
                     serde_json::Value::String(s) => s,
@@ -558,10 +568,11 @@ impl Running {
                     self.app.web_autofill(event["key"].as_str().unwrap_or_default(), text, event["secure"].as_bool() == Some(true));
                 }
             }
+            Some("ime") => if !self.app.web_ime(event) { return false; },
             Some("key") => { self.app.rt_mut().take_key_consumed(); activate = self.app.web_key(event); }
-            Some("a11y_press" | "a11y_link" | "a11y_custom") => {
+            Some("a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value") => {
                 let _ = self.app.rt_mut().web_a11y_action(event);
-                a11y_press = matches!(event["kind"].as_str(), Some("a11y_press" | "a11y_custom"));
+                a11y_press = matches!(event["kind"].as_str(), Some("a11y_press" | "a11y_custom" | "a11y_value"));
                 flush_a11y = true;
             }
             // The page's menu (`showMenu`) was picked from or dismissed.
@@ -604,27 +615,17 @@ impl Running {
                 let dx_pages = event["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy_pages = event["dy"].as_f64().unwrap_or(0.0) as f32;
                 let shift = !self.input.is_mac && mods.shift && !mods.ctrl;
-                let (dx, dy) = crate::input::host_events::wheel_page_delta(self.app.rt(), dx_pages, dy_pages, shift);
-                let notch = dx_pages.fract() == 0.0 && dy_pages.fract() == 0.0;
-                let input = crate::input::host_events::WheelInput {
-                    dx, dy, ticks: None, mods, phase: crate::GesturePhase::Moved, precise: false, notch, pinch: false,
-                };
+                let input = crate::input::host_events::wheel_page_input(self.app.rt(), dx_pages, dy_pages, mods, shift);
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 return redraw;
             }
             // The pointer is over mirrored text or a link, which takes it from the canvas.
             Some("hover") => {
-                let (x, y, offset) = {
-                    let rt = self.app.rt();
-                    if rt.touching() { return false; }
-                    let (x, y) = crate::input::host_events::window_point(
-                        rt,
-                        event["x"].as_f64().unwrap_or(0.0) as f32,
-                        event["y"].as_f64().unwrap_or(0.0) as f32,
-                    );
-                    (x, y, rt.page_window().0)
-                };
+                if self.app.rt().touching() { return false; }
+                let (wx, wy) = (event["x"].as_f64().unwrap_or(0.0) as f32, event["y"].as_f64().unwrap_or(0.0) as f32);
+                let Some((x, y)) = self.app.map_window_point(wx, wy) else { return self.app.rt_mut().observe_pointer_leave(); };
+                let offset = self.app.rt().page_window().0;
                 // The mirror's pointer is in window points; the canvas draws the band.
                 return self.app.observe_pointer(x, y + offset);
             }
@@ -633,9 +634,8 @@ impl Running {
         // Commit within the DOM event: clipboard, link and soft-keyboard APIs need activation.
         self.app.frame(0.0);
         if is_key { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
-        self.apply_frame_requests(window);
-        self.clipboard.flush_core(self.app.rt_mut());
-        let activate = (activate || (a11y_press && self.app.rt().web_has_editable_focus()))
+        self.commit_requests(window);
+        let activate = (activate || (a11y_press && self.app.rt().web_has_text_proxy_focus()))
             && self.app.rt().popup_menu().is_none();
         self.sync_input(activate);
         if flush_a11y {
@@ -653,10 +653,10 @@ impl Running {
                 return self.app.sync_modifiers(&mut self.input.mods, mods.state());
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
-                let (x, y) = crate::input::host_events::physical_point(self.app.rt(), position.x, position.y);
-                let changed = self.app.observe_pointer(x, y);
+                let changed = self.app.observe_physical_pointer(position.x, position.y);
                 if !self.app.rt().pointer_locked() {
-                    self.cursor.apply(window, self.app.rt().cursor(), true);
+                    let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
+                    self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
                 }
                 return changed;
             }
@@ -668,7 +668,13 @@ impl Running {
             }
             WindowEvent::MouseInput { button, state, .. } if !self.app.rt().touching() => {
                 immediate = true;
-                let Some((x, y)) = self.app.rt().pointer() else { return false };
+                let mapped_button = crate::window::pointer_button(*button);
+                if self.app.has_pointer_map() && self.app.rt().pointer_left() {
+                    return *state == ElementState::Released && self.app.release_off_plane(mapped_button);
+                }
+                let Some((x, y)) = self.app.rt().pointer() else {
+                    return *state == ElementState::Released && self.app.release_off_plane(mapped_button);
+                };
                 let mods = crate::window::map_mods(self.input.mods);
                 let action = self.app.mouse_button(
                     crate::input::host_events::MouseButtonInput {
@@ -687,6 +693,7 @@ impl Running {
                 activate = crate::input::host_events::web_mouse_activate(action);
                 match action {
                     crate::input::host_events::ButtonAction::PrimaryDown => {
+                        if self.input.is_mac && mods.ctrl { sync_secondary(&self.input.handle, "primary"); }
                         // A press into a text field: the field takes focus now (a key may follow
                         // before the next frame, and a phone's keyboard opens only inside the
                         // press); the frame waits for the display's.
@@ -712,20 +719,17 @@ impl Running {
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                // On macOS, AppKit swaps Shift+mouse-wheel before the browser sees it while
-                // leaving Shift+trackpad vertical. Elsewhere, browsers that keep deltaX == 0
-                // rely on wheel_delta to swap vertical into horizontal (it never double-swaps
-                // when dx != 0).
-                let shift = !self.input.is_mac && self.input.mods.shift_key() && !self.input.mods.control_key();
-                let (dx, dy) = crate::runtime::wheel_delta(*delta, scale, shift, self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS));
-                let precise = matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_));
-                let notch = crate::input::host_events::line_delta_is_notch(*delta, self.input.is_mac, !self.input.is_mac);
                 // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
                 // desktop mouse wheels so WheelLock uses its idle timeout.
-                let phase = crate::input::host_events::gesture_phase(*phase);
-                let input = crate::input::host_events::WheelInput {
-                    dx, dy, ticks: None, mods: crate::window::map_mods(self.input.mods), phase, precise, notch, pinch: false,
-                };
+                let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
+                let input = crate::input::host_events::web_mouse_wheel_input(
+                    *delta,
+                    crate::input::host_events::gesture_phase(*phase),
+                    scale,
+                    crate::window::map_mods(self.input.mods),
+                    self.input.is_mac,
+                    points,
+                );
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if !redraw { return false; }
@@ -782,9 +786,8 @@ impl Running {
         if immediate {
             self.app.frame(0.0);
             if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
-            self.apply_frame_requests(window);
-            self.clipboard.flush_core(self.app.rt_mut());
-            let focus = activate.should_activate(self.app.rt());
+            self.commit_requests(window);
+            let focus = crate::runtime::web_runtime::should_activate_web(activate, self.app.rt());
             self.sync_input(focus);
             let rt = self.app.rt();
             if !rt.pointer_locked() {

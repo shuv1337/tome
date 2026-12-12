@@ -13,7 +13,7 @@ fn default_instance_descriptor_hides_noncompliant_adapters() {
         desc.backend_options.dx12.latency_waitable_object,
         wgpu::Dx12UseFrameLatencyWaitableObject::DontWait,
     ));
-    assert!(matches!(desc.backend_options.dx12.shader_compiler, wgpu::Dx12Compiler::Fxc));
+    assert_eq!(format!("{:?}", desc.backend_options.dx12.shader_compiler), format!("{:?}", Gpu::dx12_compiler()));
 }
 
 #[test]
@@ -21,6 +21,103 @@ fn fallback_instance_descriptor_allows_noncompliant_adapters() {
     let desc = Gpu::instance_descriptor(wgpu::Backends::all(), true);
     assert!(desc.flags.contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER));
     assert!(!desc.flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
+}
+
+#[test]
+fn default_backends_restricts_windows_to_dx12() {
+    let expected = if cfg!(target_os = "windows") { wgpu::Backends::DX12 } else { wgpu::Backends::all() };
+    assert_eq!(Gpu::default_backends(), expected);
+    assert_eq!(Gpu::instance_descriptor(Gpu::default_backends(), false).backends, expected);
+    #[cfg(target_os = "windows")]
+    assert!(Gpu::enumerate_adapters_serialized(&Gpu::wgpu_instance()).iter().all(|a| a.get_info().backend == wgpu::Backend::Dx12));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapters() {
+    let mut gles_like = wgpu::Limits::default();
+    #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
+    {
+        gles_like.max_uniform_buffer_binding_size = 16_384;
+    }
+    let limits = Gpu::required_device_limits(&gles_like, 0);
+    assert_eq!(
+        limits.max_uniform_buffer_binding_size, 16_384,
+        "an adapter whose only shortfall is a 16 KiB UBO limit (Android GLES) must request downlevel limits",
+    );
+
+    let full = wgpu::Limits::default();
+    let desktop = Gpu::required_device_limits(&full, 128);
+    assert_eq!(desktop.max_uniform_buffer_binding_size, wgpu::Limits::default().max_uniform_buffer_binding_size);
+    assert_eq!(desktop.max_immediate_size, 128);
+    assert!(desktop.max_non_sampler_bindings <= super::MAX_VIEWS);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn required_device_limits_uses_adapter_buffer_sizes_within_adapter_caps() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // 1 GiB / 4 GiB desktop adapters raise buffer size limits above wgpu's 256 / 128 MiB defaults.
+    for (buf, storage) in [(GIB, GIB), (4 * GIB, 2 * GIB)] {
+        let mut adapter = wgpu::Limits::default();
+        #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
+        {
+            adapter.max_buffer_size = buf;
+        }
+        adapter.max_storage_buffer_binding_size = storage;
+        let requested = Gpu::required_device_limits(&adapter, 0);
+        assert_eq!(requested.max_buffer_size, buf);
+        assert_eq!(requested.max_storage_buffer_binding_size, storage);
+        assert!(requested.check_limits(&adapter), "requested limits must stay within adapter caps");
+    }
+
+    // Downlevel adapters with smaller buffer caps never exceed what the adapter supports.
+    let mut downlevel = wgpu::Limits::downlevel_defaults();
+    downlevel.max_buffer_size = 128 * MIB;
+    downlevel.max_storage_buffer_binding_size = 64 * MIB;
+    let requested = Gpu::required_device_limits(&downlevel, 0);
+    assert_eq!(requested.max_buffer_size, 128 * MIB);
+    assert_eq!(requested.max_storage_buffer_binding_size, 64 * MIB);
+    assert!(requested.check_limits(&downlevel));
+}
+
+#[test]
+fn web_required_limits_use_adapter_buffer_sizes_within_adapter_caps() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let mut webgpu = wgpu::Limits::default();
+    #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
+    {
+        webgpu.max_buffer_size = GIB;
+    }
+    webgpu.max_storage_buffer_binding_size = 512 * MIB;
+    let requested = Gpu::webgpu_required_limits(&webgpu);
+    assert_eq!(requested.max_buffer_size, GIB);
+    assert_eq!(requested.max_storage_buffer_binding_size, 512 * MIB);
+    assert!(requested.check_limits(&webgpu));
+
+    for buf in [128 * MIB, 2 * GIB] {
+        let mut webgl2 = wgpu::Limits::downlevel_webgl2_defaults();
+        webgl2.max_buffer_size = buf;
+        webgl2.max_storage_buffer_binding_size = 0;
+        let requested = Gpu::webgl2_required_limits(&webgl2);
+        assert_eq!(requested.max_buffer_size, buf);
+        assert_eq!(requested.max_storage_buffer_binding_size, 0);
+        assert!(requested.check_limits(&webgl2));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn headless_device_exposes_adapter_buffer_size_limits() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let adapter = gpu.adapter.limits();
+    let device = gpu.device.limits();
+    assert_eq!(device.max_buffer_size, adapter.max_buffer_size);
+    assert_eq!(device.max_storage_buffer_binding_size, adapter.max_storage_buffer_binding_size);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -39,7 +136,7 @@ fn dx12_presentation_system_env_child() {
         desc.backend_options.dx12.latency_waitable_object,
         wgpu::Dx12UseFrameLatencyWaitableObject::DontWait,
     ));
-    assert!(matches!(desc.backend_options.dx12.shader_compiler, wgpu::Dx12Compiler::Fxc));
+    assert_eq!(format!("{:?}", desc.backend_options.dx12.shader_compiler), format!("{:?}", Gpu::dx12_compiler()));
     #[cfg(target_os = "windows")]
     {
         let instance = Gpu::instance();
@@ -138,7 +235,7 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
@@ -146,16 +243,10 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
 
     let mut tried = Vec::new();
     let mut surfaces_made = 0usize;
-    let res = Gpu::try_setup_on(
-        instance,
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            surfaces_made += 1;
-            Ok(())
-        },
+    let res = Gpu::try_setup_on_with_fallback(
+        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { surfaces_made += 1; Ok(()) },
+        |_, _, _| None,
         |_| None,
         |gpu, _| {
             let info = gpu.adapter.get_info();
@@ -198,21 +289,12 @@ fn happy_path_first_adapter_does_no_fallback_work() {
     let instance = Gpu::instance();
     let mut tried = 0usize;
     let mut extra_surfaces = 0usize;
-    let res = Gpu::try_setup_on(
-        instance,
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            extra_surfaces += 1;
-            Ok(())
-        },
+    let res = Gpu::try_setup_on_with_fallback(
+        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { extra_surfaces += 1; Ok(()) },
+        |_, _, _| None,
         |_| None,
-        |_, _| {
-            tried += 1;
-            Ok(42u32)
-        },
+        |_, _| { tried += 1; Ok(42u32) },
     );
     let (_gpu, (), value) = res.expect("first adapter succeeds");
     assert_eq!(value, 42);
@@ -239,21 +321,12 @@ fn transient_and_pinned_failures_do_not_switch_real_adapters() {
     ] {
         let mut tried = 0usize;
         let mut extra_surfaces = 0usize;
-        let err = Gpu::try_setup_on(
-            Gpu::instance(),
-            (),
-            Some(policy),
-            wgpu::Features::empty(),
-            false,
-            |_| {
-                extra_surfaces += 1;
-                Ok(())
-            },
+        let err = Gpu::try_setup_on_with_fallback(
+            Gpu::instance(), (), Some(policy), wgpu::Features::empty(), false,
+            |_| { extra_surfaces += 1; Ok(()) },
+            |_, _, _| None,
             |_| None,
-            |_, _| {
-                tried += 1;
-                Err::<(), _>(SurfaceSetupError { kind, message: "stop here".into() })
-            },
+            |_, _| { tried += 1; Err::<(), _>(SurfaceSetupError { kind, message: "stop here".into() }) },
         )
         .err()
         .expect("must stop with error");
@@ -277,14 +350,9 @@ fn exhausting_every_real_adapter_returns_first_error() {
 
     if !Gpu::test_adapter_available() { return; }
     let mut tried = 0usize;
-    let err = Gpu::try_setup_on(
-        Gpu::instance(),
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| Ok(()),
-        |_| None,
+    let err = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| Ok(()), |_, _, _| None, |_| None,
         |gpu, _| {
             tried += 1;
             Err::<(), _>(SurfaceSetupError {
@@ -435,7 +503,7 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
@@ -443,16 +511,10 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
 
     let mut tried = Vec::new();
     let mut surfaces_made = 0usize;
-    let res = Gpu::try_setup_on(
-        instance,
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            surfaces_made += 1;
-            Ok(())
-        },
+    let res = Gpu::try_setup_on_with_fallback(
+        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { surfaces_made += 1; Ok(()) },
+        |_, _, _| None,
         |_| None,
         |gpu, _| {
             let info = gpu.adapter.get_info();
@@ -490,16 +552,10 @@ fn pinned_adapter_rejected_shader_is_not_replaced() {
     if !Gpu::test_adapter_available() { return; }
     let mut tried = 0usize;
     let mut extra_surfaces = 0usize;
-    let err = Gpu::try_setup_on(
-        Gpu::instance(),
-        (),
-        Some(Policy::Pinned),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            extra_surfaces += 1;
-            Ok(())
-        },
+    let err = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Pinned), wgpu::Features::empty(), false,
+        |_| { extra_surfaces += 1; Ok(()) },
+        |_, _, _| None,
         |_| None,
         |gpu, _| {
             tried += 1;
@@ -528,14 +584,9 @@ fn exhausting_every_adapter_on_rejected_shader_reaches_window_error_and_try_run(
 
     if !Gpu::test_adapter_available() { return; }
     let mut tried = 0usize;
-    let err = Gpu::try_setup_on(
-        Gpu::instance(),
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| Ok(()),
-        |_| None,
+    let err = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| Ok(()), |_, _, _| None, |_| None,
         |gpu, _| {
             tried += 1;
             shader_check::with_uber_shaders_refused(true, || {
@@ -649,6 +700,7 @@ fn headless_run_exits_nonzero_when_every_adapter_rejects_classic_shader() {
 #[test]
 fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {
     use crate::gpu::fallback::Policy;
+    use super::super::surface_setup::InstanceFallback;
 
     if !Gpu::test_adapter_available() { return; }
     let mut empty_desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -658,20 +710,10 @@ fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {
 
     let mut widen_calls = 0usize;
     let mut surfaces_made = 0usize;
-    let res = Gpu::try_setup_on_with_widen(
-        restricted,
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            surfaces_made += 1;
-            Ok(())
-        },
-        |_| {
-            widen_calls += 1;
-            Some(unlimited.clone())
-        },
+    let res = Gpu::try_setup_on_with_fallback(
+        restricted, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { surfaces_made += 1; Ok(()) },
+        |_, allow_widen, _| allow_widen.then(|| { widen_calls += 1; InstanceFallback::Widen(unlimited.clone()) }),
         |_| None,
         |_, _| Ok(7u32),
     );
@@ -688,35 +730,26 @@ fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {
 #[test]
 fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_path() {
     use crate::gpu::fallback::{Failure, Policy};
-    use super::super::SurfaceSetupError;
+    use super::super::{SurfaceSetupError, surface_setup::InstanceFallback};
 
     if !Gpu::test_adapter_available() { return; }
-    // 1. Exhausting adapters with SurfaceRefused triggers widen_instance exactly once and
+    // 1. Exhausting adapters with SurfaceRefused triggers widening exactly once and
     // preserves the first error if the widened instance has no untried adapters left.
     let mut widen_calls = 0usize;
     let mut surfaces_made = 0usize;
-    let err = Gpu::try_setup_on_with_widen(
-        Gpu::instance(),
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            surfaces_made += 1;
-            Ok(())
-        },
-        |reason| {
+    let err = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { surfaces_made += 1; Ok(()) },
+        |_, allow_widen, reason| allow_widen.then(|| {
             assert!(reason.starts_with("refused #1"), "got reason={reason}");
             widen_calls += 1;
-            Some(Gpu::instance())
-        },
+            InstanceFallback::Widen(Gpu::instance())
+        }),
         |_| None,
-        |gpu, _| {
-            Err::<(), _>(SurfaceSetupError {
-                kind: Failure::SurfaceRefused,
-                message: format!("refused #1 on {}", gpu.adapter.get_info().name),
-            })
-        },
+        |gpu, _| Err::<(), _>(SurfaceSetupError {
+            kind: Failure::SurfaceRefused,
+            message: format!("refused #1 on {}", gpu.adapter.get_info().name),
+        }),
     )
     .err()
     .expect("all adapters refused");
@@ -724,19 +757,12 @@ fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_p
     assert!(surfaces_made >= 2, "must recreate surface on widened instance");
     assert!(err.message.starts_with("refused #1 on "), "got: {}", err.message);
 
-    // 2. Happy path, OOM, DeviceLost, and Pinned never call widen_instance.
+    // 2. Happy path, OOM, DeviceLost, and Pinned never widen.
     let mut happy_widens = 0usize;
-    let ok = Gpu::try_setup_on_with_widen(
-        Gpu::instance(),
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
+    let ok = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
         |_| Ok(()),
-        |_| {
-            happy_widens += 1;
-            Some(Gpu::instance())
-        },
+        |_, allow_widen, _| allow_widen.then(|| { happy_widens += 1; InstanceFallback::Widen(Gpu::instance()) }),
         |_| None,
         |_, _| Ok(1u32),
     );
@@ -749,17 +775,10 @@ fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_p
         (Policy::Pinned, Failure::SurfaceRefused),
     ] {
         let mut stop_widens = 0usize;
-        let err = Gpu::try_setup_on_with_widen(
-            Gpu::instance(),
-            (),
-            Some(policy),
-            wgpu::Features::empty(),
-            false,
+        let err = Gpu::try_setup_on_with_fallback(
+            Gpu::instance(), (), Some(policy), wgpu::Features::empty(), false,
             |_| Ok(()),
-            |_| {
-                stop_widens += 1;
-                Some(Gpu::instance())
-            },
+            |_, allow_widen, _| allow_widen.then(|| { stop_widens += 1; InstanceFallback::Widen(Gpu::instance()) }),
             |_| None,
             |_, _| Err::<(), _>(SurfaceSetupError { kind, message: "stop".into() }),
         )
@@ -784,7 +803,7 @@ fn gpu_memory_policy_defaults_to_memory_usage_and_maps_to_wgpu_hints() {
     };
 
     assert_eq!(GpuMemoryPolicy::default(), GpuMemoryPolicy::MemoryUsage);
-    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::default()), wgpu::MemoryHints::MemoryUsage));
+    assert_manual(GpuMemoryPolicy::default(), crate::gpu::memory::MEMORY_USAGE_BLOCK_SIZE);
     assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), wgpu::MemoryHints::Performance));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) }, (4 * MIB)..(8 * MIB));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) }, (4 * MIB)..(4 * MIB));
@@ -876,7 +895,7 @@ fn gpu_memory_policy_child() {
 
     let mode = crate::env::var("RUNE_TEST_GPU_MEMORY_POLICY").expect("policy test mode");
     let (expected_device, expected_host) = match mode.as_str() {
-        "default" => (8 * MIB, 4 * MIB),
+        "default" => (4 * MIB, 4 * MIB),
         "manual-setter" => {
             crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
             (4 * MIB, 4 * MIB)
@@ -893,6 +912,7 @@ fn gpu_memory_policy_child() {
         "parked-invalidation" => {
             #[cfg(not(target_os = "macos"))]
             {
+                let _prewarm = crate::render::lock_prewarm_for_test();
                 let Some(gpu) = Gpu::test_headless_or_noop() else { return };
                 let renderer = super::super::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);
@@ -917,18 +937,17 @@ fn gpu_memory_policy_child() {
         mapped_at_creation: false,
     });
     let info = gpu.adapter.get_info();
-    if matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan) {
-        if let Some(report) = gpu.device.generate_allocator_report() {
-            if let Some(max_block) = report.blocks.iter().map(|b| b.size).max() {
-                assert!(
-                    expected_memory_block_matches(info.backend, info.device_type, expected_device, expected_host, max_block),
-                    "mode={mode} backend={:?} device_type={:?} expected max block size {expected_device} (or host {expected_host}), got blocks: {:?}",
-                    info.backend,
-                    info.device_type,
-                    report.blocks.iter().map(|b| b.size).collect::<Vec<_>>(),
-                );
-            }
-        }
+    if matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan)
+        && let Some(report) = gpu.device.generate_allocator_report()
+        && let Some(max_block) = report.blocks.iter().map(|b| b.size).max()
+    {
+        assert!(
+            expected_memory_block_matches(info.backend, info.device_type, expected_device, expected_host, max_block),
+            "mode={mode} backend={:?} device_type={:?} expected max block size {expected_device} (or host {expected_host}), got blocks: {:?}",
+            info.backend,
+            info.device_type,
+            report.blocks.iter().map(|b| b.size).collect::<Vec<_>>(),
+        );
     }
     // Resources larger than a Manual block range still succeed via dedicated allocations.
     if mode.starts_with("manual-") {

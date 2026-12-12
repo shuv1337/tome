@@ -8,14 +8,30 @@ use std::{
     process::Command,
 };
 
-pub(super) fn image(path: &Path, edge: u32) -> Result<Vec<u8>, String> {
+pub(super) struct RenderedImage {
+    pub png: Vec<u8>,
+    pub source_size: Option<(i32, i32)>,
+}
+
+pub(super) fn image_with_size(path: &Path, edge: u32) -> Result<RenderedImage, String> {
     // Other loaders accept SVG dialects resvg rejects.
     if let Some(source) = super::svg_source(path)
         && let Ok(rendered) = svg(&source, edge)
     {
-        return Ok(rendered.png);
+        let source_size = (rendered.width > 0 && rendered.height > 0)
+            .then_some((rendered.width, rendered.height));
+        return Ok(RenderedImage {
+            png: rendered.png,
+            source_size,
+        });
     }
-    super::render_raw(path, edge as i32)
+    let source_size = super::raster::image_dimensions(path);
+    let png = super::raster::render_raster(path, edge as i32, source_size)?;
+    Ok(RenderedImage { png, source_size })
+}
+
+pub(super) fn image(path: &Path, edge: u32) -> Result<Vec<u8>, String> {
+    image_with_size(path, edge).map(|rendered| rendered.png)
 }
 
 pub(super) fn mermaid(path: &Path) -> Result<Vec<u8>, String> {
@@ -113,7 +129,7 @@ pub(super) fn svg(source: &str, edge: u32) -> Result<RenderedSvg, String> {
     }
     let tree = usvg::Tree::from_str(source, &options).map_err(|error| error.to_string())?;
     let size = tree.size();
-    let edge = edge.clamp(1, 800) as f32;
+    let edge = edge.clamp(1, crate::sandbox::ImageRenderEdge::MAX) as f32;
     let scale = (edge / size.width().max(size.height())).min(1.0);
     let width = (size.width() * scale).ceil().clamp(1.0, edge) as u32;
     let height = (size.height() * scale).ceil().clamp(1.0, edge) as u32;

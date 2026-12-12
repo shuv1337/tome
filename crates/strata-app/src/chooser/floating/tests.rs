@@ -1,250 +1,366 @@
 // SPDX-License-Identifier: MIT
 
-use std::{future::Future, path::Path};
+use std::{
+    cell::RefCell,
+    future::Future,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
-use rune::Tx;
+use rune::{Key, KeyEvent, Mods, Tx};
+use strata_components::contract::Rect;
 use strata_core::model::Location;
 use strata_test_support::PrivateContext;
 
-use super::{FloatingRequest, existing_folder, take, transferable};
+use super::{FloatingRequest, existing_folder, send_to_with_resolver, take, transferable};
 use crate::{
     App,
+    chooser::source::OUTSIDE_ROOT,
     commands::{self, On, Outcome},
     host::offscreen::Offscreen,
     portal::{ChooserKind, PortalError, SelectedResult, local_uri},
     shell,
-    test_support::{PATIENCE, hosted, view::idle},
+    test_support::{PATIENCE, hosted, send_key, view::idle},
 };
 
 const MODULE: &str = "chooser::floating::tests";
 
 fn run_async<T>(future: impl Future<Output = T>) -> T {
-    let context = PrivateContext::new();
-    context
-        .with_thread_default(|| context.block_on(future))
-        .expect("test main context")
+    let ctx = PrivateContext::new();
+    ctx.with_thread_default(|| ctx.block_on(future)).unwrap()
 }
 
-/// Opens `root` and waits for it to list `name`.
-fn open_listing(host: &mut Offscreen, root: &Path, name: &str) {
-    host.app().open(Location::local(root));
-    let wanted = Location::local(root.join(name));
-    let listed = |host: &Offscreen| {
-        let browser = host.app().browser();
-        let count = browser
-            .column_entry_counts(0)
-            .map_or(0, |counts| counts.total);
-        browser.active_location().as_ref() == Some(&Location::local(root))
-            && browser
-                .with_entries(0, 0..count, |entries| {
-                    entries.iter().any(|entry| entry.location == wanted)
-                })
+fn open_listing(h: &mut Offscreen, root: &Path, name: &str) {
+    let (loc, want) = (Location::local(root), Location::local(root.join(name)));
+    h.app().open(loc.clone());
+    assert!(h.run_until(PATIENCE, |h| {
+        let b = h.app().browser();
+        let n = b.column_entry_counts(0).map_or(0, |c| c.total);
+        b.active_location().as_ref() == Some(&loc)
+            && b.with_entries(0, 0..n, |es| es.iter().any(|e| e.location == want))
                 .unwrap_or(false)
-    };
-    assert!(host.run_until(PATIENCE, listed), "the folder lists {name}");
-    while host.turn() {}
+    }));
+    while h.turn() {}
 }
 
-/// Runs the row `command` on `path` and takes the chooser it asked for.
-fn ask(host: &mut Offscreen, command: &'static str, path: &Path) -> Option<FloatingRequest> {
-    ask_at(host, (command, 0), path)
-}
-
-/// [`ask`], on a row of the column at `depth`.
-fn ask_at(
-    host: &mut Offscreen,
-    (command, depth): (&'static str, usize),
-    path: &Path,
-) -> Option<FloatingRequest> {
-    let id = shell::id_of(host.app(), &Location::local(path));
-    host.runtime().update(move |app: &mut App, tx: &mut Tx| {
+fn ask(h: &mut Offscreen, cmd: &'static str, depth: usize, p: &Path) -> Option<FloatingRequest> {
+    let id = shell::id_of(h.app(), &Location::local(p));
+    h.runtime().update(move |a: &mut App, tx: &mut Tx| {
         assert_eq!(
-            commands::run(app, command, On::Row((depth, id)), tx),
+            commands::run(a, cmd, On::Row((depth, id)), tx),
             Outcome::Ran
         );
     });
-    idle(host);
-    take(host.app_mut())
+    idle(h);
+    take(h.app_mut())
 }
 
-fn copy_through_chooser(host: &mut Offscreen, (depth, source): (usize, &Path), folder: &Path) {
-    let request = ask_at(host, ("copy-to", depth), source).expect("a chooser");
-    answer(host, request, Some(folder));
-    let copied = folder.join(source.file_name().expect("a name"));
-    assert!(
-        host.run_until(PATIENCE, |_| copied.exists()),
-        "the copy lands"
-    );
-    idle(host);
-}
-
-fn answer(host: &mut Offscreen, request: FloatingRequest, folder: Option<&Path>) {
-    let result = match folder {
-        Some(folder) => Ok(SelectedResult {
-            uris: vec![local_uri(folder).expect("a local URI")],
-            ..SelectedResult::default()
+fn answer(h: &mut Offscreen, req: FloatingRequest, folder: Option<&Path>) {
+    let res = match folder {
+        Some(f) => Ok(SelectedResult {
+            uris: vec![local_uri(f).unwrap()],
+            ..Default::default()
         }),
         None => Err(PortalError::Cancelled("dismissed".into())),
     };
-    (request.completion)(result);
-    idle(host);
+    (req.completion)(res);
+    idle(h);
 }
 
-fn assert_folder_chooser(
-    host: &Offscreen,
-    request: &FloatingRequest,
-    (title, accept): (&str, &str),
-    base: &Path,
-) {
-    let asked = &request.request;
-    let browser = host.app().window_size();
-    assert!(browser.is_some(), "the browser window has been laid out");
-    assert_eq!(
-        asked.parent_size_hint, browser,
-        "{title}: sized against the browser"
-    );
-    assert_eq!(
-        (asked.title.as_str(), asked.accept_label.as_str()),
-        (title, accept)
-    );
-    assert_eq!(
-        (&asked.kind, asked.initial_directory.as_path()),
-        (
-            &ChooserKind::Open {
-                directory: true,
-                multiple: false
-            },
-            base
-        )
-    );
+fn check_req(h: &Offscreen, req: &FloatingRequest, title: &str, accept: &str, base: &Path) {
+    let a = &req.request;
+    assert_eq!(a.parent_size_hint, h.app().window_size());
+    assert_eq!((a.title.as_str(), a.accept_label.as_str()), (title, accept));
+    assert_eq!(a.initial_directory.as_path(), base);
+    assert!(matches!(
+        a.kind,
+        ChooserKind::Open {
+            directory: true,
+            multiple: false
+        }
+    ));
 }
 
 #[test]
-fn the_destination_rows_ask_for_a_folder_chooser_and_act_on_its_answer() {
+fn existing_folder_and_transferable_validate_destinations_and_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let err = Err("Choose an existing folder.".to_owned());
+    for (p, want) in [
+        (temp.path().to_path_buf(), Ok(temp.path().to_path_buf())),
+        (temp.path().join("missing"), err.clone()),
+        (file, err),
+    ] {
+        assert_eq!(run_async(existing_folder(&p)), want);
+    }
+    let (loc, trash) = (
+        Location::local("/tmp/a"),
+        Location::uri("trash:///folder/inner"),
+    );
+    for (srcs, mv, ok) in [
+        (vec![], false, false),
+        (vec![loc.clone()], false, true),
+        (vec![loc.clone()], true, true),
+        (vec![loc.clone(), trash.clone()], false, true),
+        (vec![loc, trash], true, false),
+    ] {
+        assert_eq!(transferable(&srcs, mv), ok);
+    }
+}
+
+#[test]
+fn floating_destination_and_confined_send_to_choosers_lifecycle() {
     hosted(
         MODULE,
-        "the_destination_rows_ask_for_a_folder_chooser_and_act_on_its_answer",
-        |mut host| {
-            let temp = tempfile::tempdir().expect("a folder");
-            let dest = temp.path().join("dest");
-            std::fs::create_dir(&dest).expect("dest");
-            for name in ["copied.txt", "moved.txt", "bundle.zip"] {
-                std::fs::write(temp.path().join(name), "x\n").expect("a file");
+        "floating_destination_and_confined_send_to_choosers_lifecycle",
+        |mut h| {
+            let temp = tempfile::tempdir().unwrap();
+            let (dest, sub, drive, outside) = (
+                temp.path().join("dest"),
+                temp.path().join("sub"),
+                temp.path().join("drive"),
+                temp.path().join("outside"),
+            );
+            let photos = drive.join("Photos");
+            for d in [&dest, &sub, &photos, &outside] {
+                std::fs::create_dir_all(d).unwrap();
             }
-            for (command, name, title, accept) in [
+            let escape_link = drive.join("escape");
+            symlink(&outside, &escape_link).unwrap();
+            for name in ["copied.txt", "moved.txt", "bundle.zip"] {
+                std::fs::write(temp.path().join(name), "x\n").unwrap();
+            }
+            std::fs::write(sub.join("inner.txt"), "x\n").unwrap();
+
+            // 1. Copy/Move/Extract-to open single folder chooser, raise duplicate, and navigate on copy/move.
+            for (cmd, name, title, accept) in [
                 ("copy-to", "copied.txt", "Copy to", "Copy here"),
                 ("move-to", "moved.txt", "Move to", "Move here"),
                 ("extract-to", "bundle.zip", "Extract to", "Extract here"),
             ] {
-                open_listing(&mut host, temp.path(), name);
-                let source = temp.path().join(name);
-                let request = ask(&mut host, command, &source).expect(command);
-                assert_folder_chooser(&host, &request, (title, accept), temp.path());
-                assert!(
-                    ask(&mut host, command, &source).is_none(),
-                    "{command}: one chooser at a time"
-                );
-                assert!(
-                    super::take_raise(host.app_mut()),
-                    "{command}: asked again, the open one is brought forward"
-                );
-                let chosen = (command != "extract-to").then_some(dest.as_path());
-                answer(&mut host, request, chosen);
+                open_listing(&mut h, temp.path(), name);
+                let src = temp.path().join(name);
+                let req = ask(&mut h, cmd, 0, &src).expect(cmd);
+                check_req(&h, &req, title, accept, temp.path());
+                assert!(ask(&mut h, cmd, 0, &src).is_none());
+                assert!(super::take_raise(h.app_mut()));
+                let chosen = (cmd != "extract-to").then_some(dest.as_path());
+                answer(&mut h, req, chosen);
+                if chosen.is_some() {
+                    assert!(h.run_until(PATIENCE, |h| dest.join(name).exists()
+                        && h.app().browser().active_location() == Some(Location::local(&dest))));
+                }
             }
-            let landed =
-                |_: &Offscreen| dest.join("moved.txt").exists() && dest.join("copied.txt").exists();
-            assert!(
-                host.run_until(PATIENCE, landed),
-                "both transfers land in the folder chosen"
-            );
-            assert!(
-                temp.path().join("copied.txt").exists(),
-                "a copy leaves its source"
-            );
-            assert!(
-                !temp.path().join("moved.txt").exists(),
-                "a move takes its source"
-            );
-            open_listing(&mut host, temp.path(), "bundle.zip");
-            let again = ask(&mut host, "extract-to", &temp.path().join("bundle.zip"));
-            assert!(
-                again.is_some(),
-                "a cancelled chooser lets the next one open"
-            );
-        },
-    );
-}
+            assert!(temp.path().join("copied.txt").exists());
+            assert!(!temp.path().join("moved.txt").exists());
 
-#[test]
-fn a_chosen_copy_leaves_the_browser_on_its_destination() {
-    hosted(
-        MODULE,
-        "a_chosen_copy_leaves_the_browser_on_its_destination",
-        |mut host| {
-            let temp = tempfile::tempdir().expect("a folder");
-            let (dest, sub) = (temp.path().join("dest"), temp.path().join("sub"));
-            for folder in [&dest, &sub] {
-                std::fs::create_dir(folder).expect("a folder");
-            }
-            std::fs::write(temp.path().join("top.txt"), "x\n").expect("a file");
-            std::fs::write(sub.join("inner.txt"), "x\n").expect("a file");
-            open_listing(&mut host, temp.path(), "top.txt");
-            copy_through_chooser(&mut host, (0, &temp.path().join("top.txt")), &dest);
-            assert_eq!(
-                host.app().browser().active_location(),
-                Some(Location::local(&dest)),
-                "a folder the shown one holds"
+            open_listing(&mut h, temp.path(), "copied.txt");
+            h.app().browser().descend(0, Location::local(&sub));
+            assert!(
+                h.run_until(PATIENCE, |h| h.app().browser().active_location()
+                    == Some(Location::local(&sub)))
             );
-            open_listing(&mut host, temp.path(), "sub");
-            host.app().browser().descend(0, Location::local(&sub));
-            let opened = |host: &Offscreen| {
-                host.app().browser().active_location() == Some(Location::local(&sub))
+            idle(&mut h);
+            let req = ask(&mut h, "copy-to", 1, &sub.join("inner.txt")).unwrap();
+            answer(&mut h, req, Some(temp.path()));
+            assert!(
+                h.run_until(PATIENCE, |h| temp.path().join("inner.txt").exists()
+                    && h.app().browser().active_location()
+                        == Some(Location::local(temp.path())))
+            );
+
+            // 2. Confined Send-to: validation, UI confinement, copy without navigating, recent tracking, unavailable error.
+            let note = temp.path().join("copied.txt");
+            let dev_id = "volume:confined-usb";
+            let cur_root: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(Some(drive.clone())));
+            let resolver = {
+                let r = Rc::clone(&cur_root);
+                Rc::new(move |id: &str| (id == dev_id).then(|| r.borrow().clone()).flatten())
             };
-            assert!(
-                host.run_until(PATIENCE, opened),
-                "the subfolder's column opens"
+            let ask_send = |h: &mut Offscreen| {
+                let (srcs, r) = (vec![Location::local(&note)], Rc::clone(&resolver));
+                h.runtime()
+                    .update(move |a, _| send_to_with_resolver(a, dev_id.into(), srcs, r));
+                assert!(h.run_until(PATIENCE, |h| h.app().chooser.floating.pending.is_some()));
+                take(h.app_mut()).unwrap()
+            };
+
+            let req = ask_send(&mut h);
+            let (cdrive, cphotos) = (
+                std::fs::canonicalize(&drive).unwrap(),
+                std::fs::canonicalize(&photos).unwrap(),
             );
-            idle(&mut host);
-            copy_through_chooser(&mut host, (1, &sub.join("inner.txt")), temp.path());
+            check_req(&h, &req, "Send to folder", "Copy here", &cdrive);
+            assert_eq!(req.source.root_limit.as_deref(), Some(cdrive.as_path()));
+            assert!(req.destination.confined && !req.destination.allow_create);
+            for bad in [&outside, &escape_link] {
+                assert_eq!(
+                    run_async((req.destination.validate)(bad)),
+                    Err(OUTSIDE_ROOT.into())
+                );
+            }
+            cur_root.replace(None);
             assert_eq!(
-                host.app().browser().active_location(),
-                Some(Location::local(temp.path())),
-                "the open ancestor column"
+                run_async((req.destination.validate)(&cphotos)),
+                Err("The removable device is no longer available.".into())
             );
+            cur_root.replace(Some(drive.clone()));
+            assert_eq!(
+                run_async((req.destination.validate)(&cphotos)),
+                Ok(cphotos.clone())
+            );
+
+            let ui = crate::startup::UiThread::claim().unwrap();
+            let FloatingRequest {
+                request,
+                source,
+                destination,
+                completion,
+            } = req;
+            let initial = Location::local(request.initial_directory.clone());
+            let app = App::new_chooser(
+                &ui,
+                crate::startup::load_settings(),
+                (request, source, Some(destination), completion),
+            );
+            app.open(initial.clone());
+            let mut ch = Offscreen::from_app(ui, app, (800.0, 560.0));
+            assert!(
+                ch.run_until(PATIENCE, |h| h.app().browser().active_location()
+                    == Some(initial.clone()))
+            );
+            idle(&mut ch);
+            assert!(ch.app().chooser.is_confined() && !ch.app().chooser.allows_create());
+            assert!(
+                !ch.runtime()
+                    .elements()
+                    .iter()
+                    .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sidebar-")))
+            );
+            let ctrl = Mods {
+                ctrl: true,
+                ..Default::default()
+            };
+            send_key(
+                &mut ch,
+                KeyEvent {
+                    key: Key::Text("k".into()),
+                    mods: ctrl,
+                },
+            );
+            idle(&mut ch);
+            assert!(!ch.app().palette.state().is_open());
+            ch.runtime().update(|a, tx| {
+                crate::menus::open(
+                    a,
+                    crate::menus::Request {
+                        depth: 0,
+                        entry: None,
+                        anchor: Rect::new(20.0, 20.0, 0.0, 0.0),
+                    },
+                    tx,
+                )
+            });
+            idle(&mut ch);
+            let items = ch
+                .app()
+                .menu
+                .state
+                .model()
+                .unwrap()
+                .sections
+                .iter()
+                .flat_map(|s| &s.items);
+            assert!(
+                !items
+                    .into_iter()
+                    .find(|i| &*i.action == "new-folder")
+                    .unwrap()
+                    .enabled
+            );
+            for _ in 0..2 {
+                send_key(
+                    &mut ch,
+                    KeyEvent {
+                        key: Key::Escape,
+                        mods: Mods::default(),
+                    },
+                );
+            }
+            idle(&mut ch);
+            drop(ch);
+            idle(&mut h);
+
+            for (target, expected_file) in [
+                (&cphotos, photos.join("copied.txt")),
+                (&cdrive, drive.join("copied.txt")),
+            ] {
+                let r = ask_send(&mut h);
+                assert_eq!(
+                    run_async((r.destination.validate)(target)),
+                    Ok(target.clone())
+                );
+                answer(&mut h, r, Some(target));
+                assert!(h.run_until(PATIENCE, |_| expected_file.exists()));
+                idle(&mut h);
+                assert_eq!(
+                    h.app().browser().active_location(),
+                    Some(Location::local(temp.path()))
+                );
+                assert_eq!(
+                    shell::preferences(h.app()).send_to_recent_destinations(dev_id),
+                    [PathBuf::from("Photos")]
+                );
+            }
+
+            cur_root.replace(None);
+            let srcs = vec![Location::local(&note)];
+            h.runtime()
+                .update(move |a, _| send_to_with_resolver(a, dev_id.into(), srcs, resolver));
+            assert!(h.run_until(PATIENCE, |h| {
+                crate::error_dialog::shown_details(h.app())
+                    .is_some_and(|(_, _, t, _, _)| t == "Destination unavailable")
+            }));
+            assert!(take(h.app_mut()).is_none());
         },
     );
 }
 
 #[test]
-fn only_existing_folders_are_destinations() {
-    let temp = tempfile::tempdir().expect("a folder");
-    let file = temp.path().join("file.txt");
-    std::fs::write(&file, "x\n").expect("a file");
-    let refused = Err("Choose an existing folder.".to_owned());
-    for (path, expected) in [
-        (temp.path().to_path_buf(), Ok(temp.path().to_path_buf())),
-        (temp.path().join("missing"), refused.clone()),
-        (file, refused),
-    ] {
-        assert_eq!(run_async(existing_folder(&path)), expected, "{path:?}");
-    }
-}
+fn concurrent_windows_generate_distinct_tokens_and_dropped_completion_resets_open() {
+    crate::test_support::in_own_process(
+        &format!(
+            "{MODULE}::concurrent_windows_generate_distinct_tokens_and_dropped_completion_resets_open"
+        ),
+        &[],
+        || {
+            let ui = crate::startup::UiThread::claim().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join("note.txt");
+            std::fs::write(&file, "x\n").unwrap();
 
-#[test]
-fn a_move_leaves_out_what_cannot_be_removed_from_where_it_is() {
-    let local = Location::local("/tmp/a");
-    let inside_trashed = Location::uri("trash:///folder/inner");
-    for (sources, move_sources, allowed) in [
-        (vec![], false, false),
-        (vec![local.clone()], false, true),
-        (vec![local.clone()], true, true),
-        (vec![local.clone(), inside_trashed.clone()], false, true),
-        (vec![local, inside_trashed], true, false),
-    ] {
-        assert_eq!(
-            transferable(&sources, move_sources),
-            allowed,
-            "{sources:?} move={move_sources}"
-        );
-    }
+            let mut w1 = Offscreen::new(ui, crate::startup::load_settings());
+            let mut w2 = Offscreen::new(ui, crate::startup::load_settings());
+            open_listing(&mut w1, temp.path(), "note.txt");
+            open_listing(&mut w2, temp.path(), "note.txt");
+
+            let req1 = ask(&mut w1, "copy-to", 0, &file).expect("first window chooser");
+            let req2 = ask(&mut w2, "copy-to", 0, &file).expect("second window chooser");
+            assert_ne!(
+                req1.request.token, req2.request.token,
+                "simultaneous floating choosers across windows must not collide on window key"
+            );
+
+            // Dropping a floating request without invoking its completion still clears `open`.
+            drop(req1);
+            idle(&mut w1);
+            let retry = ask(&mut w1, "copy-to", 0, &file).expect("reopened after dropped request");
+            assert_ne!(retry.request.token, req2.request.token);
+
+            answer(&mut w1, retry, None);
+            answer(&mut w2, req2, None);
+        },
+    );
 }

@@ -1,21 +1,56 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(any(test, feature = "qa"))]
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rune::{Env, Mods, PhysicalInput, Runtime, text::TextSystem};
+use rune::{AppSpec, Env, Mods, PhysicalInput, Runtime, WindowOptions};
 use strata_kit::fonts::{FAMILIES, FONTS};
 
-use crate::{App, commands, settings::Saved, shell, slots::Entry, startup::UiThread};
+use crate::{App, commands, menus, settings::Saved, shell, slots::Entry, startup::UiThread};
+
+#[cfg(any(test, feature = "qa"))]
+pub(crate) mod snap;
+
+/// `AppSpec` needs a plain function; `App::init` supplies the state, so Rune never calls it.
+fn unused() -> App {
+    unreachable!("the window's state comes from App::init")
+}
+
+#[inline(never)]
+fn build_runtime(app: Box<App>, size: (f32, f32)) -> Box<Runtime<App>> {
+    Box::new(
+        rune::App::new(AppSpec {
+            poll: Some(shell::poll),
+            on_key: Some(commands::on_key),
+            fonts: FONTS,
+            families: FAMILIES,
+            ..AppSpec::new("Strata", size, unused, shell::view)
+        })
+        .init(move || *app)
+        .on_field_menu(menus::open_field_menu)
+        .on_modifiers(shell::modifiers)
+        .on_visibility(shell::window_shown)
+        .window_options(WindowOptions {
+            borderless: true,
+            transparent: true,
+            ..WindowOptions::default()
+        })
+        .headless_runtime(size, Env::new(true, 1.0)),
+    )
+}
 
 /// The QA runner's offscreen viewport (1440x900): what the tests draw on.
 #[cfg(test)]
 const SIZE: (f32, f32) = (1440.0, 900.0);
 
 pub(crate) struct Offscreen {
-    runtime: Runtime<App>,
+    runtime: Box<Runtime<App>>,
     context: glib::MainContext,
     stepped: Instant,
     ui: UiThread,
+    #[cfg(any(test, feature = "qa"))]
+    gpu: Option<snap::OffscreenGpu>,
 }
 
 impl Offscreen {
@@ -30,6 +65,16 @@ impl Offscreen {
         Self::over(parts, ui, settings, SIZE)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_source(
+        source: std::rc::Rc<dyn strata_fs::services::FileSource>,
+        ui: UiThread,
+        settings: Saved,
+    ) -> Self {
+        let app = App::with_source(source, &ui, settings);
+        Self::from_app(ui, app, SIZE)
+    }
+
     /// A host that draws at `size`, in points.
     pub(crate) fn sized(ui: UiThread, settings: Saved, size: (f32, f32)) -> Self {
         Self::over(crate::PARTS, ui, settings, size)
@@ -41,42 +86,14 @@ impl Offscreen {
     }
 
     pub(crate) fn from_app(ui: UiThread, app: App, size: (f32, f32)) -> Self {
-        let mut runtime = Runtime::with_text(
-            app,
-            shell::view,
-            size,
-            Env::new(true, 1.0),
-            TextSystem::new(FONTS, FAMILIES),
-        );
-        runtime.poll = Some(shell::poll);
-        runtime.on_key = Some(commands::on_key);
+        let runtime = build_runtime(Box::new(app), size);
         Self {
             runtime,
             context: glib::MainContext::default(),
             stepped: Instant::now(),
             ui,
-        }
-    }
-
-    /// Headless host built through `rune::App::headless_runtime` so `App::on_field_menu` is wired.
-    #[cfg(test)]
-    pub(crate) fn with_field_menu(ui: UiThread, settings: Saved) -> Self {
-        let app = App::over(crate::PARTS, &ui, settings);
-        let runtime = rune::App::new(rune::AppSpec {
-            poll: Some(shell::poll),
-            on_key: Some(commands::on_key),
-            fonts: FONTS,
-            families: FAMILIES,
-            ..rune::AppSpec::new("Strata", SIZE, || unreachable!(), shell::view)
-        })
-        .init(move || app)
-        .on_field_menu(crate::menus::open_field_menu)
-        .headless_runtime(SIZE, Env::new(true, 1.0));
-        Self {
-            runtime,
-            context: glib::MainContext::default(),
-            stepped: Instant::now(),
-            ui,
+            #[cfg(any(test, feature = "qa"))]
+            gpu: None,
         }
     }
 
@@ -124,13 +141,80 @@ impl Offscreen {
         &mut self.runtime
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn runtime_ref(&self) -> &Runtime<App> {
         &self.runtime
     }
 
+    /// Lands every running motion and any fading dialog closing shield before the next frame.
+    #[cfg(any(test, feature = "qa"))]
+    pub(crate) fn settle_all(&mut self) {
+        shell::disarm_closing_dialog_shield(&self.runtime.state);
+        self.runtime.settle_all();
+    }
+
+    /// Captures the current offscreen window to a PNG file, initializing the GPU lazily on first call.
+    #[cfg(any(test, feature = "qa"))]
+    pub(crate) fn snap_png(
+        &mut self,
+        path: &Path,
+        scale_override: Option<f32>,
+    ) -> Result<snap::SnapMeta, String> {
+        snap::capture(&mut self.gpu, &mut self.runtime, path, scale_override)
+    }
+
+    /// Advances the virtual clock by `dt_secs` after pumping ready GLib callbacks, without
+    /// calling `settle_all()` or sleeping wall time. Returns whether Rune is still animating.
+    #[cfg(any(test, feature = "qa"))]
+    pub(crate) fn step_virtual(&mut self, dt_secs: f64) -> bool {
+        shell::publish(&mut self.runtime.state);
+        let _ = self.dispatch_ready();
+        let animating = self.runtime.frame(dt_secs);
+        self.stepped = Instant::now();
+        animating
+    }
+
+    /// Pumps ready GLib callbacks and runs a zero-dt frame only when non-animation work is
+    /// pending (yielded GLib sources, queued browser changes, or a due wake), without advancing
+    /// virtual time or calling `settle_all()`. Returns whether any such work ran or remains pending.
+    #[cfg(any(test, feature = "qa"))]
+    pub(crate) fn turn_virtual_zero(&mut self) -> bool {
+        shell::publish(&mut self.runtime.state);
+        let yielded = self.dispatch_ready();
+        let queued = self.runtime.state.has_queued_changes();
+        let due_before = self
+            .runtime
+            .wake_deadline()
+            .is_some_and(|deadline| deadline <= self.runtime.clock);
+        if !(yielded || queued || due_before) {
+            return false;
+        }
+        let _ = self.runtime.frame(0.0);
+        self.stepped = Instant::now();
+        let left = self.runtime.state.has_queued_changes();
+        let due_after = self
+            .runtime
+            .wake_deadline()
+            .is_some_and(|deadline| deadline <= self.runtime.clock);
+        yielded || queued || left || due_after
+    }
+
+    /// Blocks on GLib for up to `limit` without advancing or consulting wall-clock Rune timers.
+    #[cfg(any(test, feature = "qa"))]
+    pub(crate) fn wait_glib(&mut self, limit: Duration) {
+        let timer = glib::timeout_source_new(limit, None, glib::Priority::DEFAULT, || {
+            glib::ControlFlow::Break
+        });
+        timer.attach(Some(&self.context));
+        self.context.iteration(true);
+        timer.destroy();
+    }
+
     pub(crate) fn modifiers(&mut self, mods: Mods) {
         self.runtime.physical_input(PhysicalInput::Modifiers(mods));
+        // `physical_input` defers `on_modifiers` until the next frame; apply immediately so
+        // callers reading `held_modifiers` before `turn()` see `mods` (`shell::modifiers` is
+        // idempotent when the queued `on_modifiers` hook later fires).
         self.runtime.update_if(|app, tx| {
             let changed = shell::held_modifiers(app) != mods;
             shell::modifiers(app, mods, tx);
@@ -149,30 +233,54 @@ impl Offscreen {
         self.runtime.elements()
     }
 
-    /// Dispatches the sources GLib has ready. Returns whether any ran.
+    /// Dispatches the sources GLib has ready. Returns whether it yielded early with more work waiting.
     fn dispatch_ready(&self) -> bool {
         let started = Instant::now();
-        let mut dispatched = false;
         while self.context.iteration(false) {
-            dispatched = true;
             if self.runtime.state.take_yield_paint() || started.elapsed() >= super::DISPATCH_BUDGET
             {
-                break;
+                return self.context.pending();
             }
         }
-        dispatched
+        false
     }
 
+    /// Runs one frame of real time. True while there is more to do: GLib or Rune work, or motion
+    /// that ends. Loops that never end, such as a spinner's, are not more to do.
     pub(crate) fn turn(&mut self) -> bool {
         shell::publish(&mut self.runtime.state);
-        let dispatched = self.dispatch_ready();
+        let yielded = self.dispatch_ready();
         let queued = self.runtime.state.has_queued_changes();
         let now = Instant::now();
         let animating = self.runtime.frame((now - self.stepped).as_secs_f64());
         self.stepped = now;
-        // What a handler queued during the frame is work for the next turn.
+        // What a handler queued during the frame, or an immediately due wake, is work for the next turn.
         let left = self.runtime.state.has_queued_changes();
-        dispatched || queued || animating || left
+        let due = self
+            .runtime
+            .wake_deadline()
+            .is_some_and(|deadline| deadline <= self.runtime.clock);
+        // Reports Rune queued during the frame (a drawn layout, a scroll) reach handlers next frame.
+        let reports = self.runtime.has_pending_input();
+        yielded || queued || left || due || reports || (animating && !self.only_loops_move())
+    }
+
+    /// Whether every element in motion is a loop or inside one, and one is. Rune animates every
+    /// frame a spinner shows, so a frame still animating may have nothing left to finish.
+    fn only_loops_move(&self) -> bool {
+        let elements = self.runtime.elements();
+        let mut in_loop: Vec<bool> = Vec::with_capacity(elements.len());
+        for element in &elements {
+            let inherited = element
+                .parent
+                .is_some_and(|parent| in_loop.get(parent).copied().unwrap_or(false));
+            in_loop.push(element.loop_phase.is_some() || inherited);
+        }
+        in_loop.contains(&true)
+            && elements
+                .iter()
+                .zip(&in_loop)
+                .all(|(element, &looping)| looping || !element.moving)
     }
 
     /// Blocks until GLib has work or Rune's next timer is due, and for `limit` at most.

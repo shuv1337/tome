@@ -75,9 +75,9 @@ static EXTENSION_GROUPS: &[(&[&str], &str)] = &[
     (
         &[
             "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "heic", "heif", "jxl",
-            "tif", "tiff", "3fr", "arw", "cr2", "cr3", "dcr", "dng", "erf", "kdc", "mef", "mos",
-            "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw",
-            "x3f",
+            "psd", "psb", "tif", "tiff", "3fr", "arw", "cr2", "cr3", "dcr", "dng", "erf", "kdc",
+            "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2",
+            "srf", "srw", "x3f",
         ],
         PICTURES,
     ),
@@ -139,8 +139,8 @@ static EXTENSION_GROUPS: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "zip", "7z", "tar", "gz", "tgz", "tbz", "tbz2", "txz", "tzst", "bz2", "xz", "zst",
-            "rar", "lz", "lzma", "lzo", "rz", "sz", "cab", "arj", "cpio",
+            "zip", "skill", "7z", "tar", "gz", "tgz", "tbz", "tbz2", "txz", "tzst", "bz2", "xz",
+            "zst", "rar", "lz", "lzma", "lzo", "rz", "sz", "cab", "arj", "cpio",
         ],
         FILE_ARCHIVE,
     ),

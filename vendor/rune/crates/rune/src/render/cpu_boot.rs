@@ -29,6 +29,7 @@ use crate::text::{Atlas, FontSmoothing};
 mod backdrop;
 pub(super) mod bin;
 mod blend;
+mod cache;
 mod damage;
 mod drift;
 mod fill;
@@ -39,8 +40,15 @@ mod scroll;
 #[doc(hidden)]
 pub mod record;
 mod shade;
+pub(crate) mod subtree;
 pub(crate) mod tool;
 
+#[cfg(test)]
+mod cache_tests;
+#[cfg(test)]
+mod conic_tests;
+#[cfg(test)]
+mod effect_fallback_tests;
 #[cfg(test)]
 mod tests;
 
@@ -53,12 +61,12 @@ pub use painter::{CpuPainter, Painted};
 /// Inline storage for up to `N` atlas pages so steady-frame `Scene::new` performs zero heap
 /// allocations in the common case (0..=4 pages), spilling to `Vec` only when a scene exceeds `N`.
 #[derive(Clone)]
-enum SmallPages<T: Copy + Default, const N: usize> {
+enum SmallPages<T: Clone + Default, const N: usize> {
     Inline { items: [T; N], len: usize },
     Heap(Vec<T>),
 }
 
-impl<T: Copy + Default, const N: usize> std::ops::Deref for SmallPages<T, N> {
+impl<T: Clone + Default, const N: usize> std::ops::Deref for SmallPages<T, N> {
     type Target = [T];
     #[inline]
     fn deref(&self) -> &[T] {
@@ -69,7 +77,7 @@ impl<T: Copy + Default, const N: usize> std::ops::Deref for SmallPages<T, N> {
     }
 }
 
-impl<'b, T: Copy + Default, const N: usize> IntoIterator for &'b SmallPages<T, N> {
+impl<'b, T: Clone + Default, const N: usize> IntoIterator for &'b SmallPages<T, N> {
     type Item = &'b T;
     type IntoIter = std::slice::Iter<'b, T>;
     #[inline]
@@ -78,9 +86,9 @@ impl<'b, T: Copy + Default, const N: usize> IntoIterator for &'b SmallPages<T, N
     }
 }
 
-impl<T: Copy + Default, const N: usize> FromIterator<T> for SmallPages<T, N> {
+impl<T: Clone + Default, const N: usize> FromIterator<T> for SmallPages<T, N> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        let mut items = [T::default(); N];
+        let mut items = std::array::from_fn(|_| T::default());
         let mut len = 0usize;
         let mut iter = iter.into_iter();
         while len < N {
@@ -94,7 +102,7 @@ impl<T: Copy + Default, const N: usize> FromIterator<T> for SmallPages<T, N> {
             return Self::Inline { items, len };
         };
         let mut v = Vec::with_capacity(N + 1 + iter.size_hint().0);
-        v.extend_from_slice(&items);
+        v.extend(items);
         v.push(extra);
         v.extend(iter);
         Self::Heap(v)
@@ -119,42 +127,11 @@ pub struct Scene<'a> {
     /// How many times the atlas has evicted a page (`Atlas::resets`): a glyph at the same place
     /// may be another mask after one.
     atlas_resets: u64,
-    /// How the GPU that takes over rounds into half floats (layers, blur levels).
-    half: HalfRounding,
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`), matching `Globals::flags[2..4]`.
     fade_stops: [f32; 2],
     /// When true, degradable GPU-only features paint live without their GPU-only modifier while a
     /// mid-session GPU handover builds off the UI thread (`NeedsGpu::is_degradable`).
     degraded: bool,
-}
-
-/// How a GPU stores a float into an `Rgba16Float` target. Vendors differ, and a layer's pixels
-/// come out a step apart when the CPU guesses wrong, so the painter follows the adapter the
-/// window will use (`gpu::pick`, known before any device exists).
-///
-/// Measured on D3D12 (a mid-animation layer frame at 2880×1800 against each GPU's own frame of
-/// the same draw data): Intel Iris Xe and NVIDIA RTX 3080 Ti both store toward zero (rounded to
-/// nearest, 9% of that frame's pixels come out a step off; toward zero, 0.13–0.27%). D3D lets a
-/// float target's conversion round either way, so a vendor not measured takes toward zero too;
-/// if it rounds to nearest instead, layer pixels can come out a step off (two inside a nested
-/// layer), and the drift count at the hand-over says so.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum HalfRounding {
-    #[default]
-    TowardZero,
-    /// To nearest, ties to even (IEEE's default).
-    NearestEven,
-}
-
-/// PCI vendor IDs whose half-float rounding was measured.
-const MEASURED: [(u32, HalfRounding); 2] = [(0x8086, HalfRounding::TowardZero), (0x10de, HalfRounding::TowardZero)];
-
-impl HalfRounding {
-    /// The rounding of the GPU with PCI vendor ID `vendor`: measured for Intel and NVIDIA,
-    /// assumed (toward zero) for any other, AMD (0x1002) among them.
-    pub fn of_vendor(vendor: u32) -> HalfRounding {
-        MEASURED.iter().find(|m| m.0 == vendor).map_or(HalfRounding::TowardZero, |m| m.1)
-    }
 }
 
 /// A scene's switches (`Scene::flags`).
@@ -165,16 +142,15 @@ struct Flags {
     compositor: bool,
     lcd: bool,
     smoothing: Option<FontSmoothing>,
-    half: HalfRounding,
     fade_stops: [u32; 2],
     degraded: bool,
 }
 
 /// An image atlas page: RGBA8 texels, `width * 4` bytes a row.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Image<'a> {
     width: u32,
-    data: &'a [u8],
+    data: std::borrow::Cow<'a, [u8]>,
     /// Rows written since the renderer last uploaded the page (`ImagePage::dirty`).
     dirty: Option<(u32, u32)>,
 }
@@ -185,8 +161,17 @@ impl<'a> Scene<'a> {
     /// sRGB encoding as windows do by default.
     pub fn new(instances: &'a [Instance], atlas: &'a Atlas, images: &'a ImageAtlas, size: (u32, u32), clear: [f32; 4]) -> Self {
         let glyph_pages = (0..atlas.page_count()).filter_map(|p| atlas.page_data(p)).collect();
-        let images = images.pages.iter().map(|p| Image { width: p.width, data: &p.data, dirty: p.dirty }).collect();
-        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), half: HalfRounding::default(), fade_stops: [0.0; 2], degraded: false }
+        let images = images.pages.iter().enumerate().map(|(index, p)| {
+            let data = if !p.data.is_empty() {
+                std::borrow::Cow::Borrowed(p.data.as_slice())
+            } else if p.is_active() {
+                std::borrow::Cow::Owned(images.read_page_rgba(index))
+            } else {
+                std::borrow::Cow::Borrowed(&[][..])
+            };
+            Image { width: p.width, data, dirty: p.dirty }
+        }).collect();
+        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], degraded: false }
     }
 
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`).
@@ -223,8 +208,9 @@ impl<'a> Scene<'a> {
     }
 
     /// Allows painting degradable GPU-only features live without their GPU-only modifier
-    /// (`LayerBlur` unblurred, `TurnedLayer` unrotated, nested `BackdropBlur` unblurred, `Effect`
-    /// and `NativeSurface` blank, `LinearBlend` in sRGB) instead of refusing the frame.
+    /// (`LayerBlur` unblurred, `ElementShader` unshaded, `TurnedLayer` unrotated, nested
+    /// `BackdropBlur` unblurred, `Effect` and `NativeSurface` blank, `LinearBlend` in sRGB)
+    /// instead of refusing the frame.
     ///
     /// Non-degradable reasons (`NeedsGpu::SlugText`, `NeedsGpu::OutlineGlyph`,
     /// `NeedsGpu::UnknownKind`, `NeedsGpu::Target`) still fail so the caller keeps the previous
@@ -267,7 +253,6 @@ impl<'a> Scene<'a> {
             compositor: self.compositor,
             smoothing: self.smoothing,
             atlas_resets: self.atlas_resets,
-            half: self.half,
             fade_stops: self.fade_stops,
             degraded: self.degraded,
         }
@@ -275,13 +260,7 @@ impl<'a> Scene<'a> {
 
     /// The scene-wide switches, which a frame that only recolours keeps.
     fn flags(&self) -> Flags {
-        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, half: self.half, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], degraded: self.degraded }
-    }
-
-    /// How the GPU that will take over rounds half floats (`HalfRounding::of_vendor`).
-    pub fn half_rounding(mut self, r: HalfRounding) -> Self {
-        self.half = r;
-        self
+        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], degraded: self.degraded }
     }
 
     /// The text's font smoothing (`Runtime::font_smoothing`): Slug's coverage has no CPU form.
@@ -292,27 +271,38 @@ impl<'a> Scene<'a> {
 
     /// The first thing in this frame only the GPU can draw, or None when `paint` draws all of it.
     pub fn needs_gpu(&self) -> Option<NeedsGpu> {
-        if !self.srgb_blend { return Some(NeedsGpu::LinearBlend); }
-        if self.native_surfaces { return Some(NeedsGpu::NativeSurface); }
-        if self.smoothing == Some(FontSmoothing::Slug) { return Some(NeedsGpu::SlugText); }
+        self.needs_gpu_cause().map(|(why, _)| why)
+    }
+
+    /// The first thing in this frame only the GPU can draw, together with the offending index in
+    /// `self.instances` when the cause is a specific instance (and `None` for scene-wide switches
+    /// like [`NeedsGpu::LinearBlend`], [`NeedsGpu::NativeSurface`], and [`NeedsGpu::SlugText`]).
+    pub(crate) fn needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
+        if !self.srgb_blend { return Some((NeedsGpu::LinearBlend, None)); }
+        if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
+        if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
         // How many layer scopes are open: a backdrop blur inside one reads that layer's target.
         let mut depth = 0u32;
-        self.instances.iter().find_map(|i| match i.kind() {
-            Some(Kind::Layer) if i.params[2] != 0.0 => Some(NeedsGpu::LayerBlur),
-            // A quarter turn paints (`bin::quarter`); any other needs the GPU's resampling.
-            Some(Kind::Layer) if i.border[1] != 0.0 && bin::quarter(i).is_none() => Some(NeedsGpu::TurnedLayer),
-            Some(Kind::Layer) => { depth += 1; None }
-            Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); None }
-            Some(Kind::BackdropBlur) if depth > 0 => Some(NeedsGpu::BackdropBlur),
-            Some(Kind::Effect) if self.compositor => Some(NeedsGpu::Effect),
-            // Slug's rays (coverage 1) have no CPU form; Windfoil's box does (outline::coverage).
-            Some(Kind::Glyph) if i.radii[3] > 0.0 && (self.outlines.is_none() || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) => Some(NeedsGpu::OutlineGlyph),
-            Some(
-                Kind::Rect | Kind::Shadow | Kind::Glyph | Kind::Inset | Kind::Gradient
-                | Kind::Segment | Kind::Triangle | Kind::Image | Kind::Dashed | Kind::Radial
-                | Kind::Effect | Kind::BackdropBlur,
-            ) => None,
-            None => Some(NeedsGpu::UnknownKind),
+        self.instances.iter().enumerate().find_map(|(idx, i)| {
+            let why = match i.kind() {
+                Some(Kind::Layer) if i.params[2] != 0.0 => NeedsGpu::LayerBlur,
+                Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                // A quarter turn paints (`bin::quarter`); any other needs the GPU's resampling.
+                Some(Kind::Layer) if i.border[1] != 0.0 && bin::quarter(i).is_none() => NeedsGpu::TurnedLayer,
+                Some(Kind::Layer) => { depth += 1; return None; }
+                Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); return None; }
+                Some(Kind::BackdropBlur) if depth > 0 => NeedsGpu::BackdropBlur,
+                Some(Kind::Effect) if self.compositor => NeedsGpu::Effect,
+                // Slug's rays (coverage 1) have no CPU form; Windfoil's box does (outline::coverage).
+                Some(Kind::Glyph) if i.radii[3] > 0.0 && (self.outlines.is_none() || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) => NeedsGpu::OutlineGlyph,
+                Some(
+                    Kind::Rect | Kind::Shadow | Kind::Glyph | Kind::Inset | Kind::Gradient
+                    | Kind::Segment | Kind::Triangle | Kind::Image | Kind::Dashed | Kind::Radial
+                    | Kind::Effect | Kind::BackdropBlur,
+                ) => return None,
+                None => NeedsGpu::UnknownKind,
+            };
+            Some((why, Some(idx)))
         })
     }
 
@@ -320,22 +310,28 @@ impl<'a> Scene<'a> {
     /// [`Scene::needs_gpu`] when `degraded` is false, or only non-degradable reasons
     /// (`SlugText`, `OutlineGlyph`, `UnknownKind`) when `degraded` is true.
     pub(super) fn blocking_needs_gpu(&self) -> Option<NeedsGpu> {
+        self.blocking_needs_gpu_cause().map(|(why, _)| why)
+    }
+
+    /// Like [`Scene::needs_gpu_cause`], returning only non-degradable reasons and their offending
+    /// instance index when `self.degraded` is true.
+    pub(crate) fn blocking_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         if !self.degraded {
-            return self.needs_gpu();
+            return self.needs_gpu_cause();
         }
         if self.smoothing == Some(FontSmoothing::Slug) {
-            return Some(NeedsGpu::SlugText);
+            return Some((NeedsGpu::SlugText, None));
         }
-        self.instances.iter().find_map(|i| match i.kind() {
+        self.instances.iter().enumerate().find_map(|(idx, i)| match i.kind() {
             Some(Kind::Glyph)
                 if i.radii[3] > 0.0
                     && (self.outlines.is_none()
                         || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) =>
             {
-                Some(NeedsGpu::OutlineGlyph)
+                Some((NeedsGpu::OutlineGlyph, Some(idx)))
             }
             Some(_) => None,
-            None => Some(NeedsGpu::UnknownKind),
+            None => Some((NeedsGpu::UnknownKind, Some(idx))),
         })
     }
 }
@@ -351,6 +347,8 @@ pub enum NeedsGpu {
     SlugText,
     /// A layer blurred as a whole (`El::blur`).
     LayerBlur,
+    /// A layer shaded with a custom WGSL fragment shader (`El::shader`).
+    ElementShader,
     /// A layer turned as a whole (`Instance::turned`) by anything but a multiple of 90°, or a
     /// turned layer that is cached or plus-lighter.
     TurnedLayer,
@@ -367,18 +365,38 @@ pub enum NeedsGpu {
 }
 
 impl NeedsGpu {
+    /// Static variant name recorded in `rune::marks::notes()` under `"cpu_first.needs_gpu"` and in
+    /// `RUNE_GPU_LOG` / `RUNE_PERF_WARN` diagnostic lines.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LinearBlend => "LinearBlend",
+            Self::NativeSurface => "NativeSurface",
+            Self::SlugText => "SlugText",
+            Self::LayerBlur => "LayerBlur",
+            Self::ElementShader => "ElementShader",
+            Self::TurnedLayer => "TurnedLayer",
+            Self::BackdropBlur => "BackdropBlur",
+            Self::Effect => "Effect",
+            Self::OutlineGlyph => "OutlineGlyph",
+            Self::UnknownKind => "UnknownKind",
+            Self::Target => "Target",
+        }
+    }
+
     /// Whether a live CPU fallback frame can paint without this GPU-only feature while a
     /// mid-session GPU handover builds off the UI thread.
     ///
     /// Degradable reasons paint without their GPU-only modifier (`LayerBlur` unblurred,
-    /// `TurnedLayer` unrotated, nested `BackdropBlur` unblurred, `Effect` and `NativeSurface`
-    /// blank, `LinearBlend` in sRGB). Non-degradable reasons (`SlugText`, `OutlineGlyph`,
-    /// `UnknownKind`, `Target`) keep the previous frame until the GPU takes over.
+    /// `ElementShader` unshaded, `TurnedLayer` unrotated, nested `BackdropBlur` unblurred,
+    /// `Effect` via its optional `El::effect_fallback` / `El::effect_fallback_border` or blank,
+    /// `NativeSurface` blank, `LinearBlend` in sRGB). Non-degradable reasons (`SlugText`,
+    /// `OutlineGlyph`, `UnknownKind`, `Target`) keep the previous frame until the GPU takes over.
     ///
     /// ```
     /// use rune::render::cpu_boot::NeedsGpu;
     ///
     /// assert!(NeedsGpu::LayerBlur.is_degradable());
+    /// assert!(NeedsGpu::ElementShader.is_degradable());
     /// assert!(NeedsGpu::TurnedLayer.is_degradable());
     /// assert!(!NeedsGpu::SlugText.is_degradable());
     /// ```
@@ -389,6 +407,7 @@ impl NeedsGpu {
             Self::LinearBlend
                 | Self::NativeSurface
                 | Self::LayerBlur
+                | Self::ElementShader
                 | Self::TurnedLayer
                 | Self::BackdropBlur
                 | Self::Effect

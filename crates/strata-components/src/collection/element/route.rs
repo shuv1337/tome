@@ -6,8 +6,9 @@ use rune::{Drag, KeyEvent, KeyPlatform, Mods, Phase, PointerButton, PointerEvent
 
 use super::lines::{GroupedRows, LineMap};
 use super::seam::{
-    Ctx, Effect, Flow, Hit, KeyInput, PointerInput, PointerPhase, Region, default_pointer,
+    Ctx, Effect, Flow, Hit, Intent, KeyInput, PointerInput, PointerPhase, Region, default_pointer,
 };
+use super::state::ReloadRestStage;
 use super::{Config, keys};
 use crate::collection::selection::{Changed, Position};
 use crate::contract::{CollectionGeometry, EntrySource, Point, Rect};
@@ -36,8 +37,9 @@ pub(super) fn geometry<S: 'static>(cfg: &Config<S>, s: &S) -> Box<dyn Collection
                 .inset_y(cfg.row_gap_y)
                 .viewport_height(st.viewport.h),
         ),
-        LineMap::Packed(1) if cfg.row_gap_y > 0.0 => Box::new(
+        LineMap::Packed(1) if cfg.row_gap_y > 0.0 || cfg.top_pad > 0.0 => Box::new(
             crate::contract::UniformRows::new(src.len(), row_height, st.viewport.w)
+                .top(cfg.top_pad)
                 .inset_y(cfg.row_gap_y)
                 .viewport_height(st.viewport.h),
         ),
@@ -53,12 +55,11 @@ fn in_stuck_header<S: 'static>(cfg: &Config<S>, s: &S, p: Point) -> bool {
     let offset = st.scroll.get();
     let h = cfg.row_height_of(s);
     let map = line_map(cfg, s);
-    let shown = st.stuck_shown.get();
-    if shown.is_none() || map.top_group(offset, h) != shown {
+    let Some(shown) = st.stuck_shown.get() else {
         return false;
-    }
-    let extent = map.stuck_extent(offset, h);
-    p.y >= offset && p.y < offset + extent
+    };
+    let dy = map.stuck_shift(offset, h, shown);
+    p.y >= offset + dy.max(0.0) && p.y < offset + dy + h
 }
 
 /// Whether the window point of a drag is under the stuck group header.
@@ -97,10 +98,19 @@ pub(super) fn dispatch<S: 'static>(
     let (changed, effects, repaint) = cx.finish();
     let moved = before != st.selection.cursor();
     let mode_was = (st.keyboard, st.hover_live);
+    let key_suppresses = from == Source::Key && flow == Flow::Handled;
+    if key_suppresses {
+        st.hover_live = false;
+    }
     let mode = effects.iter().fold(mode_was, |mode, e| match e {
         Effect::KeyboardMode(on) => (*on, !*on),
         _ => mode,
     });
+    let mode = if key_suppresses {
+        (mode.0, false)
+    } else {
+        mode
+    };
     let shows = changed.any()
         || repaint
         || mode != mode_was
@@ -175,12 +185,14 @@ fn after<S: 'static>(
             Effect::Intent(intent) => intents.push(intent),
         }
     }
-    if from == Source::Key && moved && !mode_set {
+    let key_move = from == Source::Key && moved;
+    if key_move && !mode_set {
         let st = (cfg.get_mut)(s).1;
         st.keyboard = true;
         st.hover_live = false;
     }
-    if moved && !matches!(from, Source::Pointer(_)) && !revealed {
+    let unrevealed_move = moved && !revealed;
+    if unrevealed_move && !matches!(from, Source::Pointer(_)) {
         let index = {
             let (src, st) = (cfg.get)(s);
             st.selection.cursor_index(src)
@@ -189,6 +201,8 @@ fn after<S: 'static>(
             reveal(s, index, tx);
         }
     }
+    let (menus, intents): (Vec<_>, Vec<_>) = intents.into_iter().partition(opens_menu);
+    deliver(cfg, s, tx, menus);
     // The status line reads a band's count once its gesture ends, not at every step.
     {
         let (src, st) = (cfg.get_mut)(s);
@@ -208,6 +222,16 @@ fn after<S: 'static>(
     {
         f(s, tx);
     }
+    deliver(cfg, s, tx, intents);
+}
+
+/// A context menu is handed over before the selection its press made, so the host can tell the
+/// menu's target from a pick to follow.
+fn opens_menu(intent: &Intent) -> bool {
+    matches!(intent, Intent::ContextMenu { .. })
+}
+
+fn deliver<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, tx: &mut Tx, intents: Vec<Intent>) {
     if let Some(f) = &cfg.on_intent {
         for intent in intents {
             f(s, intent, tx);
@@ -283,7 +307,7 @@ fn default_region<S: 'static>(
 ) -> Region {
     let look = (cfg.look)(s);
     let entry = src.entry(index);
-    let (label_w, _) = rune::text::measure(entry.name, &[], look.kit.ty.ui_compact, None);
+    let (label_w, _) = rune::text::measure(entry.shown_name(), &[], look.kit.ty.ui_compact, None);
     let left = strata_kit::slots::collection::row_inset(look) + look.space.xs;
     let name = left + look.icon_size.md + look.space.sm;
     if local.x >= name && local.x < name + label_w {
@@ -417,7 +441,7 @@ pub(super) fn on_drag<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, d: &mut Drag, 
         let st = (cfg.get_mut)(s).1;
         match phase {
             PointerPhase::Down => {
-                st.pending = None;
+                st.clear_pending_restore(tx);
                 st.keyboard = false;
                 st.gesture = Some(hit);
             }
@@ -461,6 +485,9 @@ fn handle_deferred_header<S: 'static>(
     (input, on_header): (&PointerInput, bool),
 ) -> Option<bool> {
     let Some(threshold) = cfg.header_defer else {
+        if on_header && !cfg.keys_by_host {
+            tx.focus(&*cfg.key, false);
+        }
         return Some(false);
     };
     let st = (cfg.get_mut)(s).1;
@@ -480,6 +507,9 @@ fn handle_deferred_header<S: 'static>(
                 return None;
             }
             let down = st.deferred.take().expect("checked");
+            if !cfg.keys_by_host {
+                tx.focus(&*cfg.key, false);
+            }
             Some(route_pointer(cfg, s, tx, &down))
         }
         PointerPhase::Up if st.deferred.is_some() => {
@@ -522,7 +552,7 @@ pub(super) fn on_secondary<S: 'static>(
         return;
     }
     let point = st.content_point(window);
-    (cfg.get_mut)(s).1.pending = None;
+    (cfg.get_mut)(s).1.clear_pending_restore(tx);
     let input = PointerInput {
         phase: PointerPhase::Down,
         button: PointerButton::Secondary,
@@ -585,6 +615,21 @@ pub(crate) enum KeyTaken {
     ByController,
 }
 
+/// `on_focus_change` on a self-focusable container.
+pub(super) fn on_focus_change<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    s: &mut S,
+    focused: bool,
+    tx: &mut Tx,
+) {
+    let st = (cfg.get_mut)(s).1;
+    if st.focused == focused {
+        tx.live_only();
+    } else {
+        st.focused = focused;
+    }
+}
+
 /// `on_key` on the container: the host's hook, then the controllers.
 pub(super) fn on_key<S: 'static>(
     cfg: &Rc<Config<S>>,
@@ -595,6 +640,7 @@ pub(super) fn on_key<S: 'static>(
     if let Some(before) = &cfg.before_keys
         && before(s, event, tx)
     {
+        (cfg.get_mut)(s).1.suppress_hover();
         return KeyTaken::ByHost;
     }
     let keys = tx.clone();
@@ -624,41 +670,50 @@ pub(super) fn on_key<S: 'static>(
         }
     });
     if flow == Flow::Handled {
-        drop_waiting_restore(cfg, s, waiting);
+        drop_waiting_restore(cfg, s, waiting, tx);
         KeyTaken::ByController
     } else {
         KeyTaken::No
     }
 }
 
-fn drop_waiting_restore<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, waiting: Option<Position>) {
+fn drop_waiting_restore<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    s: &mut S,
+    waiting: Option<Position>,
+    tx: &mut Tx,
+) {
     let st = (cfg.get_mut)(s).1;
     if waiting.is_some() && st.pending == waiting {
-        st.pending = None;
+        st.clear_pending_restore(tx);
     }
 }
 
-pub(super) fn on_rest<S: 'static>(
+fn entry_at_window<S: 'static>(
     cfg: &Rc<Config<S>>,
+    s: &S,
+    window: Point,
+) -> Option<crate::contract::EntryId> {
+    let (src, st) = (cfg.get)(s);
+    if !st.viewport.contains(window) {
+        return None;
+    }
+    geometry(cfg, s)
+        .index_at(st.content_point(window))
+        .filter(|&i| i < src.len())
+        .map(|i| src.id_at(i))
+}
+
+fn report_rest<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    rest: &super::Rest<S>,
     s: &mut S,
     id: crate::contract::EntryId,
     inside: bool,
+    index: Option<usize>,
     tx: &mut Tx,
 ) {
-    let Some(rest) = &cfg.rest else {
-        tx.live_only();
-        return;
-    };
-    let (src, st) = (cfg.get)(s);
-    if inside && (!st.hover_live || st.rest_entered != Some(id)) {
-        tx.live_only();
-        return;
-    }
-    let index = src.index_of(id);
-    if inside && index.is_none() {
-        tx.live_only();
-        return;
-    }
+    let st = (cfg.get)(s).1;
     let row = index.map_or_else(Rect::default, |i| {
         st.content_to_window(geometry(cfg, s).rect_of(i))
     });
@@ -672,6 +727,71 @@ pub(super) fn on_rest<S: 'static>(
     (rest.report)(s, report, tx);
 }
 
+fn hold_reload_prune<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    s: &mut S,
+    id: crate::contract::EntryId,
+    tx: &mut Tx,
+) -> bool {
+    let st = (cfg.get_mut)(s).1;
+    if st.rest_reload_pruned.get() != Some(id) {
+        return false;
+    }
+    st.rest_reload_pruned.set(None);
+    if st.rest_pointer.is_none() {
+        return false;
+    }
+    st.rest_reload_held = Some(id);
+    st.rest_reload_stage.set(ReloadRestStage::Waiting);
+    if st.pending.is_none() {
+        tx.wake_after(std::time::Duration::ZERO);
+    } else {
+        tx.live_only();
+    }
+    true
+}
+
+pub(super) fn on_rest<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    s: &mut S,
+    id: crate::contract::EntryId,
+    inside: bool,
+    tx: &mut Tx,
+) {
+    let Some(rest) = &cfg.rest else {
+        tx.live_only();
+        return;
+    };
+    if inside {
+        let st = (cfg.get_mut)(s).1;
+        if st.rest_reload_held == Some(id) {
+            st.rest_reload_held = None;
+            st.rest_moved_in_pending = false;
+            st.rest_reload_stage.set(ReloadRestStage::Waiting);
+            st.rest_under = Some(id);
+            if st.hover_live {
+                st.rest_entered = Some(id);
+            }
+            // Return without `tx.live_only()` so the row memo drops its zero-delay reload
+            // override, and without re-emitting a duplicate enter report for the open rest.
+            return;
+        }
+    } else if hold_reload_prune(cfg, s, id, tx) {
+        return;
+    }
+    let (src, st) = (cfg.get)(s);
+    if inside && (!st.hover_live || st.rest_entered != Some(id)) {
+        tx.live_only();
+        return;
+    }
+    let index = src.index_of(id);
+    if inside && index.is_none() {
+        tx.live_only();
+        return;
+    }
+    report_rest(cfg, rest, s, id, inside, index, tx);
+}
+
 pub(super) fn dropped_on_row<S: 'static>(cfg: &Config<S>, s: &mut S, id: crate::contract::EntryId) {
     if cfg.rest.is_some() {
         let st = (cfg.get_mut)(s).1;
@@ -682,9 +802,60 @@ pub(super) fn dropped_on_row<S: 'static>(cfg: &Config<S>, s: &mut S, id: crate::
 
 pub(super) fn on_hover<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, inside: bool, tx: &mut Tx) {
     if !inside {
-        (cfg.get_mut)(s).1.rest_under = None;
+        let held = {
+            let st = (cfg.get_mut)(s).1;
+            st.rest_under = None;
+            st.rest_pointer = None;
+            st.rest_moved_in_pending = false;
+            st.rest_reload_pruned.set(None);
+            st.rest_reload_stage.set(ReloadRestStage::Waiting);
+            st.rest_reload_held.take()
+        };
+        if let (Some(id), Some(rest)) = (held, &cfg.rest) {
+            let index = (cfg.get)(s).0.index_of(id);
+            report_rest(cfg, rest, s, id, false, index, tx);
+            return;
+        }
     }
     tx.live_only();
+}
+
+fn update_rest_pointer<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    s: &mut S,
+    window: Point,
+) -> Option<crate::contract::EntryId> {
+    cfg.rest.as_ref()?;
+    let (in_viewport, pending) = {
+        let st = (cfg.get)(s).1;
+        (st.viewport.contains(window), st.pending.is_some())
+    };
+    if !in_viewport {
+        let st = (cfg.get_mut)(s).1;
+        st.rest_pointer = None;
+        st.rest_under = None;
+        st.rest_entered = None;
+        st.rest_moved_in_pending = false;
+        st.rest_reload_pruned.set(None);
+        st.rest_reload_stage.set(ReloadRestStage::Waiting);
+        return st.rest_reload_held.take();
+    }
+    let under = entry_at_window(cfg, s, window);
+    let st = (cfg.get_mut)(s).1;
+    st.rest_pointer = Some(window);
+    if pending {
+        st.rest_moved_in_pending = true;
+        return None;
+    }
+    if under != st.rest_under {
+        st.rest_under = under;
+        st.rest_entered = under;
+    }
+    if st.rest_reload_held.is_some_and(|id| under != Some(id)) {
+        st.rest_reload_stage.set(ReloadRestStage::Waiting);
+        return st.rest_reload_held.take();
+    }
+    None
 }
 
 pub(super) fn on_pointer_move<S: 'static>(
@@ -693,28 +864,16 @@ pub(super) fn on_pointer_move<S: 'static>(
     p: rune::PointerEvent,
     tx: &mut Tx,
 ) {
-    if cfg.rest.is_some() {
-        let window = Point::new(p.window_x, p.window_y);
-        let under = {
-            let (src, st) = (cfg.get)(s);
-            if st.viewport.contains(window) {
-                geometry(cfg, s)
-                    .index_at(st.content_point(window))
-                    .filter(|&i| i < src.len())
-                    .map(|i| src.id_at(i))
-            } else {
-                None
-            }
-        };
-        let st = (cfg.get_mut)(s).1;
-        if under != st.rest_under {
-            st.rest_under = under;
-            st.rest_entered = under;
-        }
+    let left_held = update_rest_pointer(cfg, s, Point::new(p.window_x, p.window_y));
+    if let (Some(id), Some(rest)) = (left_held, &cfg.rest) {
+        let index = (cfg.get)(s).0.index_of(id);
+        report_rest(cfg, rest, s, id, false, index, tx);
     }
     let st = (cfg.get_mut)(s).1;
     if st.hover_live {
-        tx.live_only();
+        if left_held.is_none() {
+            tx.live_only();
+        }
     } else {
         st.hover_live = true;
     }
@@ -726,11 +885,20 @@ pub(super) fn on_layout<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, r: [f32; 4],
     let (src, st) = (cfg.get_mut)(s);
     st.viewport = Rect::from(r);
     st.row_height = row_height;
+    st.top_pad = cfg.top_pad;
+    let viewport = st.viewport;
     if r[2] <= 0.0 {
-        tx.live_only();
+        let changed = cfg
+            .rest
+            .as_ref()
+            .and_then(|r| r.on_viewport.as_ref())
+            .is_some_and(|on_viewport| on_viewport(s, viewport, tx));
+        if !changed {
+            tx.live_only();
+        }
         return;
     }
-    let changed = if st.laid_out {
+    let mut changed = if st.laid_out {
         st.reflow_to(&cfg.key, src, per, tx)
     } else {
         st.laid_out = true;
@@ -744,7 +912,20 @@ pub(super) fn on_layout<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, r: [f32; 4],
     {
         st.reveal(&cfg.key, src, index, tx);
     }
-    if !changed {
+    if let Some(bar) = cfg.vertical_bar {
+        let map = line_map(cfg, s);
+        let lines = map.count((cfg.get)(s).0.len());
+        let content_h = lines as f32 * row_height + map.top_pad(cfg.top_pad);
+        let shown = super::vertical_bar_shown(content_h, viewport.h, bar);
+        changed |= (cfg.get)(s).1.v_bar_shown.replace(shown) != shown;
+    }
+    if let Some(on_viewport) = cfg.rest.as_ref().and_then(|r| r.on_viewport.as_ref()) {
+        changed |= on_viewport(s, viewport, tx);
+    }
+    let st = (cfg.get)(s).1;
+    if st.pending.is_none() && (st.rest_reload_held.is_some() || st.rest_moved_in_pending) {
+        tx.wake_after(std::time::Duration::ZERO);
+    } else if !changed {
         tx.live_only();
     }
 }
@@ -761,8 +942,11 @@ pub(super) fn on_visible<S: 'static>(
     let (src, st) = (cfg.get_mut)(s);
     let range = map.entries_in(lines, src.len());
     st.visible = range.clone();
+    let mut reload_cancelled = false;
     if st.pending.is_some() && (st.scroll.get() - st.pending_offset).abs() > 0.5 {
         st.pending = None;
+        st.rest_reload_stage.set(ReloadRestStage::Waiting);
+        reload_cancelled = st.rest_reload_held.is_some() || st.rest_moved_in_pending;
     }
     let rest = match cfg.rest.as_ref().and_then(|r| {
         let f = r.view.as_ref()?;
@@ -783,11 +967,103 @@ pub(super) fn on_visible<S: 'static>(
         Some(f) => f(s, range),
         None => false,
     };
-    host || restick || rest
+    host || restick || rest || reload_cancelled
+}
+
+/// Strictly longer than Rune's `scroll_nudge::NUDGE_HOLD` (`2.0 / 60.0` ≈ 33.33 ms) so a
+/// scrolled reload's `scroll_to_instant` finishes holding hover before any deferred rest leave
+/// flushes, while still finishing well inside `REENTER` (100 ms).
+const RELOAD_REENTER_GRACE: f64 = 0.045;
+
+fn advance_reload_stage<S: 'static>(
+    cfg: &Rc<Config<S>>,
+    s: &mut S,
+    stage: ReloadRestStage,
+    held: Option<crate::contract::EntryId>,
+    tx: &mut Tx,
+) -> Option<bool> {
+    match stage {
+        ReloadRestStage::Waiting => {
+            (cfg.get)(s)
+                .1
+                .rest_reload_stage
+                .set(ReloadRestStage::WaitingForBuild);
+            tx.wake_after(std::time::Duration::ZERO);
+            Some(true)
+        }
+        ReloadRestStage::WaitingForBuild => Some(false),
+        ReloadRestStage::Built { until } if held.is_some() => {
+            let now = tx.clock();
+            let due = until.unwrap_or(now + RELOAD_REENTER_GRACE);
+            if now + 1e-6 < due {
+                (cfg.get)(s)
+                    .1
+                    .rest_reload_stage
+                    .set(ReloadRestStage::Built { until: Some(due) });
+                tx.wake_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+                return Some(false);
+            }
+            (cfg.get)(s)
+                .1
+                .rest_reload_stage
+                .set(ReloadRestStage::ReadyToFlush);
+            tx.wake_after(std::time::Duration::ZERO);
+            Some(false)
+        }
+        ReloadRestStage::Built { .. } | ReloadRestStage::ReadyToFlush => None,
+    }
+}
+
+fn settle_reload_rest<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, tx: &mut Tx) -> bool {
+    let (stage, held, moved) = {
+        let st = (cfg.get)(s).1;
+        if st.pending.is_some() || (st.rest_reload_held.is_none() && !st.rest_moved_in_pending) {
+            return false;
+        }
+        (
+            st.rest_reload_stage.get(),
+            st.rest_reload_held,
+            st.rest_moved_in_pending,
+        )
+    };
+    if let Some(commit) = advance_reload_stage(cfg, s, stage, held, tx) {
+        return commit;
+    }
+    let under = (cfg.get)(s)
+        .1
+        .rest_pointer
+        .and_then(|window| entry_at_window(cfg, s, window));
+    let flush = {
+        let st = (cfg.get_mut)(s).1;
+        st.rest_reload_stage.set(ReloadRestStage::Waiting);
+        st.rest_moved_in_pending = false;
+        if moved {
+            st.rest_under = under;
+            if st.hover_live {
+                st.rest_entered = under;
+            }
+        } else if st.rest_reload_held.is_some() {
+            // The rested row did not re-enter under the pointer: clear cached rest entry so
+            // stationary items stay quiet while any later pointer arrival arms cleanly.
+            st.rest_under = None;
+            st.rest_entered = None;
+        }
+        st.rest_reload_held.take()
+    };
+    let Some(id) = flush else {
+        return false;
+    };
+    let Some(rest) = &cfg.rest else {
+        return false;
+    };
+    let index = (cfg.get)(s).0.index_of(id);
+    report_rest(cfg, rest, s, id, false, index, tx);
+    true
 }
 
 /// The controllers' timeouts and queued commands, from the host's poll.
 pub(super) fn tick<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, tx: &mut Tx) -> bool {
+    let reload_leave = settle_reload_rest(cfg, s, tx);
     let (_, shows) = dispatch(cfg, s, tx, Source::Tick, |c, cx| {
         for p in c.pointer.iter_mut() {
             p.tick(cx);
@@ -800,7 +1076,7 @@ pub(super) fn tick<S: 'static>(cfg: &Rc<Config<S>>, s: &mut S, tx: &mut Tx) -> b
         }
         Flow::Pass
     });
-    shows
+    shows || reload_leave
 }
 
 pub(super) fn drop_edge_scroll<S: 'static>(

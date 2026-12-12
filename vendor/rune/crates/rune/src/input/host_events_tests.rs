@@ -3,7 +3,7 @@ use winit::event::{MouseScrollDelta, TouchPhase};
 use winit::keyboard::ModifiersState;
 
 use super::*;
-use crate::{Cx, El, Env, GesturePhase, Runtime, WheelEvent, el};
+use crate::{Cx, El, Env, GesturePhase, Ime, Runtime, WheelEvent, el};
 
 #[test]
 fn gesture_phase_maps_every_winit_touch_phase() {
@@ -112,7 +112,7 @@ fn pointer_wheel_hover_and_ime_area_scale_by_view_zoom() {
     rt.frame(0.0);
     assert_eq!(rt.state.clicks, ["mid", "top"]);
 
-    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, mods, phase: GesturePhase::Moved, precise: true, notch: false, pinch: false };
+    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, unrouted_dy: None, page: false, mods, phase: GesturePhase::Moved, precise: true, notch: false, pinch: false };
     let (redraw, used) = web_wheel(rt.core_mut(), wheel_in(0.0, -30.0, crate::Mods::default()), false, false);
     assert!(redraw && used.is_none());
     rt.frame(0.0);
@@ -163,7 +163,7 @@ fn web_page_wheel_scales_by_viewport_zoom_and_respects_shift_without_double_swap
     let (dx, dy) = wheel_page_delta(rt.core(), 0.0, -1.0, false);
     assert!((dx - 0.0).abs() < 1e-4 && (dy - (-175.0)).abs() < 1e-4);
     let page_in = |dx, dy, mods| WheelInput {
-        dx, dy, ticks: None, mods, phase: GesturePhase::Moved, precise: false, notch: true, pinch: false,
+        dx, dy, ticks: None, unrouted_dy: None, page: true, mods, phase: GesturePhase::Moved, precise: false, notch: true, pinch: false,
     };
     let (redraw, _) = web_wheel(rt.core_mut(), page_in(dx, dy, crate::Mods::default()), false, false);
     assert!(redraw);
@@ -641,7 +641,7 @@ fn ime_sync_skips_unchanged_cursor_area_and_resends_on_change_reset_or_reentry()
 
     let mut ime = ImeSync::default();
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(step, ImeStep { cancel: false, set_allowed: None, cursor_area: None });
+    assert_eq!(step, ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None });
 
     // Focusing a text field enables IME and sends the cursor area once.
     let (fx, fy) = rt.find("field").unwrap();
@@ -656,7 +656,7 @@ fn ime_sync_skips_unchanged_cursor_area_and_resends_on_change_reset_or_reentry()
     ime_core(rt.core_mut(), None, Ime::Preedit(String::new(), None, Vec::new()));
     rt.frame(0.0);
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(step, ImeStep { cancel: false, set_allowed: None, cursor_area: None });
+    assert_eq!(step, ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None });
 
     // Moving the caret sends the updated rectangle once, then rests again.
     ime_core(rt.core_mut(), None, Ime::Commit("abc".into()));
@@ -671,13 +671,13 @@ fn ime_sync_skips_unchanged_cursor_area_and_resends_on_change_reset_or_reentry()
     // An IME reset toggles allowance and resends the same rectangle.
     rt.core_mut().edit.ime_reset = true;
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(step, ImeStep { cancel: true, set_allowed: Some(true), cursor_area: Some(moved) });
+    assert_eq!(step, ImeStep { cancel: true, set_allowed: Some(true), set_purpose: None, cursor_area: Some(moved) });
     assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true).cursor_area, None);
 
     // A platform Ime::Enabled/Disabled invalidates the sent area so a late text_input enter gets it.
     ime.invalidate_area();
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(step, ImeStep { cancel: false, set_allowed: None, cursor_area: Some(moved) });
+    assert_eq!(step, ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: Some(moved) });
 
     // Scale factor changes resend even when logical coordinates stay identical (Windows/X11 physical coords).
     rt.core_mut().set_viewport((240.0, 120.0), 2.0);
@@ -689,15 +689,15 @@ fn ime_sync_skips_unchanged_cursor_area_and_resends_on_change_reset_or_reentry()
 
     // Unfocused window disables IME and does not send a cursor area; regaining focus resends.
     let step = ime_sync_step(rt.core_mut(), &mut ime, false);
-    assert_eq!(step, ImeStep { cancel: false, set_allowed: Some(false), cursor_area: None });
-    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, false), ImeStep { cancel: false, set_allowed: None, cursor_area: None });
+    assert_eq!(step, ImeStep { cancel: false, set_allowed: Some(false), set_purpose: None, cursor_area: None });
+    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, false), ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None });
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(step, ImeStep { cancel: false, set_allowed: Some(true), cursor_area: Some(scaled_area) });
+    assert_eq!(step, ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: Some(scaled_area) });
 
     // Direct clear (focus loss / hide) forgets both allowance and area.
     ime.clear();
     let step = ime_sync_step(rt.core_mut(), &mut ime, true);
-    assert_eq!(step, ImeStep { cancel: false, set_allowed: Some(true), cursor_area: Some(scaled_area) });
+    assert_eq!(step, ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: Some(scaled_area) });
 
     // Blurring the field disables IME without sending an area; refocusing sends it again.
     let (bx, by) = rt.find("btn").unwrap();
@@ -757,12 +757,12 @@ fn ime_sync_skips_unchanged_area_for_app_ime_cursor() {
 
     // Repeated frames with the same El::ime_cursor rect send nothing.
     rt.frame(0.0);
-    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true), ImeStep { cancel: false, set_allowed: None, cursor_area: None });
+    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true), ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None });
 
     // Moving the app-drawn caret sends the new rect once.
     rt.update(|s, tx| { s.caret_x = 40.0; tx.instant(); });
     rt.frame(0.0);
-    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true), ImeStep { cancel: false, set_allowed: None, cursor_area: Some([40.0, 20.0, 2.0, 18.0]) });
+    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true), ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: Some([40.0, 20.0, 2.0, 18.0]) });
     rt.frame(0.0);
     assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true).cursor_area, None);
 }
@@ -896,11 +896,11 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
     // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
     assert_eq!(
-        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 700.0, ticks: Some(1.0), mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 700.0, ticks: Some(1.0), unrouted_dy: None, page: true, mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
         WheelOutcome::Pinched,
     );
     assert_eq!(
-        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 0.0, ticks: Some(1.0), mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 0.0, ticks: Some(1.0), unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
         WheelOutcome::Pinched,
     );
     rt.frame(0.0);

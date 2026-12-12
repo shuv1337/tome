@@ -9,14 +9,14 @@ use strata_core::i18n::tr;
 use strata_kit::icons::IconName;
 
 use super::{
-    ForgetPasswordDialog, PromptTicket, ReleaseProgressOverlay, UnlockProgressOverlay,
+    ForgetPasswordDialog, ReleaseProgressOverlay, UnlockProgressOverlay, answer_prompt,
     cancel_forget_password, confirm_forget_password, dismiss_or_hide_release_overlay,
     hide_unlock_progress,
 };
 use crate::{App, slots::Frame};
 
-/// Strata's `.action-dialog.compact` width (`strata_components::dialog` docs: 440 pt).
-const COMPACT_WIDTH: f32 = 440.0;
+/// `.action-dialog.compact`'s 440 px inside its 1 px border.
+const COMPACT_WIDTH: f32 = 442.0;
 
 pub(super) fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     let state = &app.mount_prompts;
@@ -31,21 +31,57 @@ pub(super) fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     }
     let stacked = state.unlock_progress.is_some()
         || state.release_overlay.is_some()
-        || state.forget_password.is_some();
+        || state.forget_password.is_some()
+        || app.connect_server.is_open();
     MountPrompts::new(
         "mount",
         |app: &App| &app.mount_prompts.prompt,
         |app: &mut App| &mut app.mount_prompts.prompt,
-        |_app: &mut App, ticket: PromptTicket, answer| ticket.answer(answer),
+        answer_prompt,
     )
     .labels(translated_labels())
     .stacked(stacked)
+    .on_end_process(|_app: &mut App, pid: u32| {
+        let _ = end_process(pid);
+    })
     .build(&app.look, app, frame.layer);
     None
 }
 
+#[expect(
+    unsafe_code,
+    reason = "sending SIGTERM to a blocking process calls libc::kill directly"
+)]
+pub(super) fn end_process(pid: u32) -> Result<(), std::io::Error> {
+    let Ok(target) = libc::pid_t::try_from(pid) else {
+        tracing::warn!(pid, "refusing to terminate process with invalid pid");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid process id",
+        ));
+    };
+    if target <= 0 || pid == std::process::id() {
+        tracing::warn!(pid, "refusing to terminate unsafe or self pid");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to signal target pid",
+        ));
+    }
+    // SAFETY: `target` is verified strictly positive (`> 0`) and not our own PID; `libc::kill`
+    // takes no pointers and sends `SIGTERM` only to that specific process.
+    let rc = unsafe { libc::kill(target, libc::SIGTERM) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    tracing::warn!(pid, %error, "failed to terminate blocking process");
+    Err(error)
+}
+
 fn translated_labels() -> MountLabels {
-    let defaults = MountLabels::default();
     MountLabels {
         sign_in_title: tr("Authentication required"),
         passphrase_title: tr("Passphrase required"),
@@ -65,8 +101,8 @@ fn translated_labels() -> MountLabels {
         forever: tr("Forever"),
         show_password: tr("Show password"),
         hide_password: tr("Hide password"),
-        show_passphrase: tr("Show password"),
-        hide_passphrase: tr("Hide password"),
+        show_passphrase: tr("Show passphrase"),
+        hide_passphrase: tr("Hide passphrase"),
         host_key_title: tr("Verify server identity"),
         host_key_subtitle: tr(
             "Only continue after verifying the SSH host key through a trusted source.",
@@ -74,8 +110,10 @@ fn translated_labels() -> MountLabels {
         host_key_warning: tr(
             "If the server did not provide a fingerprint, verify it outside Strata before continuing.",
         ),
+        processes: tr("Programs using the volume"),
+        pid: tr("PID"),
+        end_process: tr("End process"),
         close: tr("Close dialog"),
-        ..defaults
     }
 }
 
@@ -87,7 +125,7 @@ fn build_forget_password(app: &App, dialog: &ForgetPasswordDialog, layer: &mut V
     )
     .open(true)
     .subtitle(dialog.volume_name.clone())
-    .icon(IconName::Lock)
+    .icon(IconName::Key)
     .tone(Tone::Danger)
     .width(MESSAGE_WIDTH)
     .blocking(true)

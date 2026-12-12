@@ -6,8 +6,10 @@ pub(crate) mod floating;
 pub(crate) mod geometry;
 pub(crate) mod image_conversion;
 mod keys;
-pub(crate) use keys::{declines_key, refuse_key};
+pub(crate) use keys::{declines_key, handoff_in_view, refuse_key};
 pub(crate) mod options;
+mod path_input;
+mod select;
 pub(crate) mod source;
 pub(crate) mod state;
 pub(crate) mod tenxer;
@@ -80,6 +82,15 @@ pub(crate) struct Chooser {
 impl Chooser {
     pub(crate) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(crate) fn is_save(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            matches!(
+                active.request.kind,
+                ChooserKind::SaveFile { .. } | ChooserKind::SaveFiles { .. }
+            )
+        })
     }
 
     pub(crate) fn allows_multiple(&self) -> bool {
@@ -171,10 +182,7 @@ impl Part for Chooser {
                 BrowserEvent::FocusChanged { .. }
                 | BrowserEvent::SelectionSetChanged { .. }
                 | BrowserEvent::SelectionSynced { .. } => {
-                    heard.then(|app: &mut App, _: &mut Tx| {
-                        state::update_selected_filename(app);
-                        false
-                    });
+                    heard.then(|app: &mut App, _: &mut Tx| state::update_selected_filename(app));
                 }
                 _ => {}
             }
@@ -252,10 +260,16 @@ pub(crate) fn confirms_focused(app: &mut App, tx: &mut Tx) -> bool {
     if !app.browser.is_chooser_mode() {
         return false;
     }
-    let Some((depth, position, _)) = app.browser.focused_item() else {
+    let entry = if filter::targets::selected(app).is_some() {
+        filter::targets::under_cursor(app).map(|(_, entry)| entry)
+    } else {
+        app.browser.focused_entry()
+    };
+    let Some(entry) = entry.filter(|entry| !entry.is_directory()) else {
         return false;
     };
-    confirm_key_activation(app, (depth, position), Activation::Key, tx)
+    accept::confirm_file(app, &entry, tx);
+    true
 }
 
 pub(crate) fn clicked_entry_in_chooser(app: &mut App) {
@@ -308,25 +322,22 @@ pub(crate) fn confirm_key_activation(
     true
 }
 
-pub(crate) fn choose_filter(app: &mut App, chosen_label: &str, _tx: &mut Tx) {
-    let selected = {
+pub(crate) fn choose_filter(app: &mut App, index: usize, _tx: &mut Tx) {
+    {
         let Some(active) = app.chooser.active.as_mut() else {
             return;
         };
-        let pos = active
-            .filters
-            .iter()
-            .position(|f| f.portal.label == chosen_label);
         active.filter_open = false;
-        let Some(pos) = pos else {
+        if active.filter_selected == Some(index) {
+            return;
+        }
+        let Some(compiled) = active.filters.get(index).cloned() else {
             return;
         };
-        active.filter_selected = Some(pos);
-        let compiled = active.filters.get(pos).cloned();
-        active.source.set_filter(compiled);
-        pos
-    };
-    let _ = selected;
+        active.filter_selected = Some(index);
+        active.source.set_filter(Some(compiled));
+        active.cancel_stale_image_job();
+    }
     if let Some(last) = app.browser.active_depth() {
         for depth in 0..=last {
             app.browser.retry_column(depth);

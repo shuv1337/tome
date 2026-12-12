@@ -8,7 +8,6 @@ use strata_components::pdf_view::{
     RenderRequest, TextLayer, Ticket,
 };
 use strata_core::{i18n::tr, model::FileEntry};
-use strata_desktop::keys::{Modifiers, bindings::PDF_ZOOM_RESET};
 use strata_fs::services::{
     LoadHandle, MediaPreviewSize, PdfTextIndex, PdfTextLayer, Preview, PreviewContent,
     PreviewEvent, PreviewRequest, PreviewRequestId,
@@ -18,10 +17,7 @@ use super::{
     load::TEXT_BYTE_LIMIT,
     viewer::{self, Viewer},
 };
-use crate::{
-    App,
-    commands::{Action, Call, Keys, Outcome, Situation, Stage},
-};
+use crate::App;
 
 /// Key of the PDF viewer inside the preview drawer.
 pub(crate) const PDF_KEY: &str = "preview-pdf";
@@ -123,11 +119,7 @@ pub(super) fn viewer(
 ) -> Viewer {
     match PdfViewer::open(entry, first, text) {
         Ok(pdf) => Viewer::Pdf(Box::new(pdf)),
-        Err(detail) => Viewer::Message {
-            title: tr("Preview unavailable"),
-            detail: Some(detail),
-            can_open: false,
-        },
+        Err(detail) => Viewer::unavailable(Some(detail), false),
     }
 }
 
@@ -194,32 +186,12 @@ pub(super) fn labels() -> PdfLabels {
 pub(super) fn build_view(app: &App, cx: &mut Cx<App>) -> El {
     PdfView::new(pdf_ref, pdf_mut)
         .labels(labels())
-        // The key map's reset is [`RESET`]'s, at the window's stage.
+        .open_button(!app.browser.is_chooser_mode())
+        // The key map's reset is `keys::ZOOM_RESET`'s, at the window's stage.
         .reset_key(|_| false)
         .on_intent(on_intent)
         .build(app, &app.look, cx)
         .no_focus_ring()
-}
-
-pub(super) const RESET: Action<App> = Action::new("preview-pdf-reset", reset_zoom)
-    .command(PDF_ZOOM_RESET)
-    .keys(&[Keys::at(
-        Stage::ZoomShortcut,
-        &[PDF_ZOOM_RESET.ignoring(Modifiers::empty())],
-    )
-    .when(in_pages)]);
-
-fn in_pages(app: &App, at: &Situation) -> bool {
-    matches!(app.preview.viewer, Viewer::Pdf(_)) && at.within(PDF_KEY)
-}
-
-fn reset_zoom(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
-    let Viewer::Pdf(pdf) = &mut app.preview.viewer else {
-        return Outcome::Declined;
-    };
-    pdf.state.reset_zoom(tx);
-    crate::tenxer::cancel_chord(app);
-    Outcome::Ran
 }
 
 fn on_intent(app: &mut App, intent: PdfIntent, tx: &mut Tx) {
@@ -316,16 +288,16 @@ fn on_text_index(
     match result {
         Ok(index) => {
             pdf.text_index = TextIndexState::Loaded;
-            pdf.state.set_page_texts(index.pages);
+            pdf.state.set_page_texts(index.pages, index.truncated);
             let _ = pdf.state.flush(tx);
         }
         Err(error) => {
             tracing::debug!(
                 %error,
-                "single-pass PDF text extraction failed; falling back to per-page text"
+                "single-pass PDF text extraction failed; searching rendered pages only"
             );
             pdf.text_index = TextIndexState::Failed;
-            pdf.state.set_text_index_loading(None);
+            pdf.state.set_text_index_failed();
         }
     }
     pump(app);
@@ -393,6 +365,7 @@ fn page_request(pdf: &mut PdfViewer, asked: &RenderRequest) -> PreviewRequest {
         render_document: false,
         pdf_page: i32::try_from(asked.page).unwrap_or(i32::MAX),
         media_size,
+        image_edge: None,
         model_palette: Default::default(),
         model_view: Default::default(),
         archive_password: None,
@@ -409,8 +382,21 @@ fn on_page(app: &mut App, (id, ticket): (u64, Ticket), event: PreviewEvent, tx: 
                 png, text_layer, ..
             },
             ..
-        }) => (png, text_layer),
+        }) => {
+            app.preview.loader.reset_held_retry();
+            (png, text_layer)
+        }
         PreviewEvent::Progress { .. } => return false,
+        PreviewEvent::Failed { message, .. }
+            if message == strata_core::file_activity::HELD_FOR_OPERATION =>
+        {
+            if let Some(entry) = viewer_mut(app, id).map(|pdf| pdf.entry.clone())
+                && super::load::handle_held_for_operation(app, &entry, tx)
+            {
+                return true;
+            }
+            return land(app, (id, ticket), PageReply::Failed, tx);
+        }
         _ => return land(app, (id, ticket), PageReply::Failed, tx),
     };
     if ticket.kind() == RenderKind::TextOnly {

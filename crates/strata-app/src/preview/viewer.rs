@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use rune::{Cx, El, Tx, col, text};
+use rune::{Align, Cx, El, Tx, col, text};
 use rune_kit::{Button, Spinner};
 use strata_components::{
     code_view::{CodeIntent, CodeState, CodeView, highlight::Highlighter},
     contract::EntryId,
+    dialog::confirm_button,
     document_view::DocumentState,
     preview_drawer::{DocumentView, FindStatus, HostedPreview},
     sheet_grid::SheetGridState,
@@ -87,6 +88,9 @@ pub(super) struct DocumentViewer {
 
 /// The key of a feedback card, such as `No visual preview`, that takes the keyboard on Right.
 pub(super) const MESSAGE_KEY: &str = "preview-message";
+/// The key of the external `Open` action button on a message preview card.
+pub(super) const OPEN_EXTERNAL_KEY: &str = "preview-open-external";
+pub(super) const DIAGNOSTICS_KEY: &str = "preview-open-diagnostics";
 
 pub(super) enum Viewer {
     Empty,
@@ -195,8 +199,38 @@ impl Viewer {
         }
     }
 
+    pub(super) fn select_archive_edge(&mut self, last: bool, tx: &mut Tx) -> bool {
+        match self {
+            Self::Archive(state) => state.select_edge(last, tx),
+            _ => false,
+        }
+    }
+
+    pub(super) fn archive_up(&mut self, tx: &mut Tx) -> bool {
+        match self {
+            Self::Archive(state) => state.up(tx),
+            _ => false,
+        }
+    }
+
     pub(super) fn code(source: CodeSource<'_>, highlighter: &Highlighter) -> Self {
         Self::Code(Box::new(build_code_state(source, highlighter)))
+    }
+
+    pub(super) fn unavailable(detail: Option<String>, can_open: bool) -> Self {
+        let title = tr("Preview unavailable");
+        let detail = detail.filter(|detail| distinct_detail(&title, detail));
+        Self::Message {
+            title,
+            detail,
+            can_open,
+        }
+    }
+
+    pub(super) fn unavailable_message(message: &str, can_open: bool) -> Self {
+        let trimmed = message.trim();
+        let detail = (!trimmed.is_empty()).then(|| tr(trimmed));
+        Self::unavailable(detail, can_open)
     }
 
     pub(super) fn rendered_only(rendered: RenderedBody) -> Self {
@@ -232,7 +266,7 @@ impl Viewer {
             Self::Document(doc) => doc.stop(),
             Self::Pdf(pdf) => pdf.stop(),
             Self::Model(model) => model.stop(),
-            Self::Route(route) => route.state.pause(),
+            Self::Route(route) => route.stop(),
             Self::Media(media) => media.stop(),
             _ => {}
         }
@@ -312,6 +346,37 @@ impl Viewer {
                     code.restore_selection_range(*lo, *hi, tx);
                 }
             }
+            crate::menus::SavedPreviewSelection::DocumentRange(lo, hi) => {
+                if let Some(doc) = self.document_state_mut() {
+                    doc.restore_selection_range(*lo, *hi, tx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn document_state(&self) -> Option<&DocumentState> {
+        let Self::Document(doc) = self else {
+            return None;
+        };
+        if doc.active != DocumentView::Rendered {
+            return None;
+        }
+        match doc.rendered.as_ref()? {
+            RenderedBody::Document(rendered) => Some(&rendered.state),
+            RenderedBody::Sheet(_) => None,
+        }
+    }
+
+    fn document_state_mut(&mut self) -> Option<&mut DocumentState> {
+        let Self::Document(doc) = self else {
+            return None;
+        };
+        if doc.active != DocumentView::Rendered {
+            return None;
+        }
+        match doc.rendered.as_mut()? {
+            RenderedBody::Document(rendered) => Some(&mut rendered.state),
+            RenderedBody::Sheet(_) => None,
         }
     }
 
@@ -342,6 +407,42 @@ impl Viewer {
             return false;
         };
         code.scroll_to_edge(end, tx);
+        true
+    }
+
+    /// Scrolls the active rendered `DocumentView` to its exact start or end via its position controller.
+    pub(super) fn scroll_document_edge(&self, end: bool, tx: &mut Tx) -> bool {
+        let Self::Document(doc) = self else {
+            return false;
+        };
+        if doc.active != DocumentView::Rendered {
+            return false;
+        }
+        let Some(RenderedBody::Document(rendered)) = doc.rendered.as_ref() else {
+            return false;
+        };
+        rendered.state.scroll_to_edge(end, tx);
+        true
+    }
+
+    /// The key of the viewer that zooms, if this one does.
+    pub(super) fn zoom_key(&self) -> Option<&'static str> {
+        match self {
+            Self::Image(_) => Some(image::IMAGE_KEY),
+            Self::Pdf(_) => Some(pdf::PDF_KEY),
+            _ => None,
+        }
+    }
+
+    /// Back to the fitted zoom: false when this viewer does not zoom.
+    pub(super) fn reset_zoom(&mut self, tx: &mut Tx) -> bool {
+        match self {
+            Self::Image(img) => img.reset(),
+            Self::Pdf(pdf) => {
+                pdf.state.reset_zoom(tx);
+            }
+            _ => return false,
+        }
         true
     }
 
@@ -399,6 +500,14 @@ impl Viewer {
 
     pub(super) fn poll(&mut self, clock: f64, look: &Look, tx: &mut Tx) -> bool {
         match self {
+            Self::Archive(archive) => {
+                let focused = tx.focused() == Some(archive::ARCHIVE_KEY);
+                let changed = archive.coll.focused() != focused;
+                if changed {
+                    archive.coll.set_focused(focused);
+                }
+                changed
+            }
             Self::Code(code) => code.poll(tx),
             Self::Document(doc) => doc.poll(clock, look, tx),
             _ => false,
@@ -418,6 +527,13 @@ impl Viewer {
             Self::Code(code) => code.set_wrap(wrap),
             Self::Document(doc) => doc.set_wrap(wrap),
             _ => {}
+        }
+    }
+
+    pub(super) fn sync_audio(&mut self, volume: f32, muted: bool) -> bool {
+        match self {
+            Self::Media(media) => media.sync_audio(volume, muted),
+            _ => false,
         }
     }
 
@@ -558,6 +674,8 @@ fn document_menu_snapshot(
         None
     } else if doc.selects_whole(sel) {
         Some(crate::menus::SavedPreviewSelection::All)
+    } else if let Some((lo, hi)) = doc.keyboard_selection_for(sel) {
+        Some(crate::menus::SavedPreviewSelection::DocumentRange(lo, hi))
     } else {
         single_node_selection(sel)
     };
@@ -814,6 +932,13 @@ impl HostedPreview for Viewer {
         }
     }
 
+    fn find_partial(&self) -> bool {
+        match self {
+            Self::Pdf(pdf) => pdf.state.find_partial(),
+            _ => false,
+        }
+    }
+
     fn find_end(&mut self) {
         match self {
             Self::Pdf(pdf) => pdf.find_end(),
@@ -1027,7 +1152,14 @@ fn loading_view(look: &Look) -> El {
         .child(Spinner::new().build(&look.kit))
 }
 
+fn distinct_detail(title: &str, detail: &str) -> bool {
+    let title = title.trim();
+    let detail = detail.trim();
+    !detail.is_empty() && detail != title && !detail.eq_ignore_ascii_case(title)
+}
+
 fn message_view(app: &App, title: &str, detail: Option<&str>, can_open: bool) -> El {
+    let can_open = can_open && !app.browser.is_chooser_mode();
     let look = &app.look;
     let mut card = col()
         .key(MESSAGE_KEY)
@@ -1042,25 +1174,32 @@ fn message_view(app: &App, title: &str, detail: Option<&str>, can_open: bool) ->
                 .font(look.kit.ty.ui_medium)
                 .color(look.kit.c.text_base),
         );
-    if !can_open && app.preview.content_focus != super::ContentFocus::None {
+    if app.preview.content_focus != super::ContentFocus::None {
         card = card.focusable(true).no_focus_ring();
     }
-    if let Some(detail) = detail.filter(|detail| !detail.is_empty()) {
+    if let Some(detail) = detail.filter(|detail| distinct_detail(title, detail)) {
         card = card.child(
             text(detail.to_owned())
                 .font(look.kit.ty.ui)
-                .color(look.kit.c.text_muted),
+                .color(look.kit.c.text_muted)
+                .align(Align::Center)
+                .wrap(),
         );
+    }
+    if detail.is_some_and(strata_preview::sandbox::points_to_diagnostics) {
+        let button = confirm_button(
+            look,
+            tr("Open Diagnostics"),
+            Some(crate::settings_dialog::open_diagnostics_tx),
+        );
+        card = card.child(buttons::on_return(DIAGNOSTICS_KEY, button));
     }
     if can_open {
         let open_label = tr("Open");
         let button = Button::new(&open_label)
             .on_press(|app: &mut App| super::open_current(app))
             .build(&look.kit);
-        card = card.child(buttons::on_return(
-            "preview-open-external".to_owned(),
-            button,
-        ));
+        card = card.child(buttons::on_return(OPEN_EXTERNAL_KEY.to_owned(), button));
     }
     card
 }

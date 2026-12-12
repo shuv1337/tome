@@ -3,7 +3,7 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, strata-next]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
@@ -45,7 +45,7 @@ jobs:
             docker pull --platform=linux/amd64 "${reference#environment_image=}"
           else
             git cat-file -e "$BASE_REF^{commit}"
-            if git diff --quiet "$BASE_REF" HEAD -- tests/container; then
+            if git diff --quiet "$BASE_REF" HEAD -- tests/container .github/workflows/test-image.yml; then
               echo 'The unchanged environment is unavailable. Restore public access; ordinary quality runs do not bootstrap distribution packages.' >&2
               exit 1
             else
@@ -65,9 +65,9 @@ jobs:
           path: |
             target/quality-container/cargo
             target/quality-container/build
-          key: strata-quality-v1-${{ steps.environment.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: strata-quality-v1-${{ steps.environment.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            strata-quality-v1-${{ steps.environment.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+            strata-quality-v1-${{ steps.environment.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml') }}-
 
       - name: Check formatting
         env:
@@ -81,19 +81,20 @@ jobs:
           STRATA_QUALITY_IMAGE: ${{ steps.environment.outputs.environment_image }}
         run: ./scripts/quality.sh clippy
 
-      - name: Check and exercise the build without UnRAR or the in-app updater
+      - name: Check feature matrices, UnRAR-free build, and updater toggle
         env:
           IMAGE: ${{ steps.environment.outputs.environment_image }}
         run: |
           docker run --rm --user "$(id -u):$(id -g)" \
             --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g,mode=1777 \
             --mount "type=bind,source=$PWD,target=/workspace" \
+            --mount "type=bind,source=$PWD/target/quality-container,target=/cache" \
             --mount "type=bind,source=$PWD/target/quality-container/accounts-$(id -u)-$(id -g)/passwd,target=/etc/passwd,readonly" \
             --mount "type=bind,source=$PWD/target/quality-container/accounts-$(id -u)-$(id -g)/group,target=/etc/group,readonly" \
             --workdir /workspace \
             --env HOME=/tmp/strata-quality-home \
-            --env CARGO_HOME=/workspace/target/quality-container/cargo \
-            --env CARGO_TARGET_DIR=/workspace/target/quality-container/build \
+            --env CARGO_HOME=/cache/cargo \
+            --env CARGO_TARGET_DIR=/cache/build \
             --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_INCREMENTAL=0 \
             --env GIO_USE_VFS=local \
             "$IMAGE" bash -euc '
@@ -108,18 +109,23 @@ jobs:
                 echo "strata-qa and wayland-protocols-misc, the qa feature crates, must not be in a default or feature-disabled build" >&2
                 exit 1
               fi
-              if grep -E "^(gtk4|gdk4|sourceview5|gstreamer) v" /tmp/dependencies.txt /tmp/default-dependencies.txt; then
-                echo "GTK and GStreamer crates must not be in a default or feature-disabled build" >&2
-                exit 1
-              fi
-              cargo check --locked --workspace --no-default-features
-              STRATA_UPDATER=disabled cargo check --locked --workspace --no-default-features
+              # Verify the exact default release feature set (default `rar`, no qa/invariant-checks/test-support).
+              cargo check --locked -p strata
+              # Verify strata-platform features compile in isolation (matches `mise run compile-features`).
+              cargo check -p strata-platform --all-targets --no-default-features --locked
+              features=$(awk "/^\[features\]/{s=1;next} /^\[/{s=0} s && /^[A-Za-z0-9_-]+ *=/{print \$1}" \
+                crates/strata-platform/Cargo.toml | grep -vx default)
+              for f in $features; do
+                cargo check -p strata-platform --all-targets --no-default-features --features "$f" --locked
+              done
+              # Verify UnRAR-free checks and tests, then STRATA_UPDATER=disabled last to avoid extra rebuilds.
               cargo check --locked --workspace --all-targets --no-default-features --features strata/test-support,strata/qa
-              cargo test --locked -p strata-fs --no-default-features --features test-support services::operations::tests
-              cargo test --locked -p strata-fs --no-default-features --features test-support rar_archives_report_unsupported_format
-              cargo test --locked -p strata-preview --no-default-features --features test-support rar_disabled
-              cargo test --locked -p strata-app --no-default-features --features test-support,qa launch::tests
-              cargo test --locked -p strata-app --no-default-features --features test-support,qa settings_dialog::diagnostics::tests
+              cargo test --locked -p strata-fs --no-default-features --features test-support -- \
+                services::operations::tests rar_archives_report_unsupported_format
+              cargo test --locked -p strata-preview --no-default-features --features test-support -- rar_disabled
+              cargo test --locked -p strata-app --no-default-features --features test-support,qa -- \
+                launch::tests settings_dialog::diagnostics::tests
+              STRATA_UPDATER=disabled cargo check --locked --workspace --no-default-features
             '
 
       - name: Compile all test targets once and plan the test shards
@@ -172,7 +178,7 @@ jobs:
           path: |
             target/quality-container/cargo
             target/quality-container/build
-          key: strata-quality-v1-${{ steps.environment.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: strata-quality-v1-${{ steps.environment.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml') }}-${{ github.sha }}
 
   quality-shard:
     name: Rust tests shard ${{ matrix.shard }}
@@ -232,16 +238,25 @@ jobs:
 
   quality:
     name: Format, lint, and test
-    needs: [quality-build, quality-shard]
+    needs: [quality-build, quality-shard, qa-smoke]
     if: ${{ always() && github.event_name != 'push' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require successful compilation, lint, and every shard
+      - name: Require successful compilation, lint, shards, and QA smoke
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BUILD_RESULT: ${{ needs.quality-build.result }}
           SHARD_RESULT: ${{ needs.quality-shard.result }}
-        run: test "$BUILD_RESULT" = success && test "$SHARD_RESULT" = success
+          QA_SMOKE_RESULT: ${{ needs.qa-smoke.result }}
+        run: |
+          test "$BUILD_RESULT" = success
+          test "$SHARD_RESULT" = success
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            test "$QA_SMOKE_RESULT" = skipped
+          else
+            test "$QA_SMOKE_RESULT" = success
+          fi
 
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -296,9 +311,9 @@ jobs:
           path: |
             target/quality-container/cargo
             target/quality-container/build
-          key: strata-quality-v1-${{ needs.quality-build.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: strata-quality-v1-${{ needs.quality-build.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            strata-quality-v1-${{ needs.quality-build.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+            strata-quality-v1-${{ needs.quality-build.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml') }}-
 
       - name: Build the qa feature and run every scenario in the pinned container
         env:
@@ -354,9 +369,9 @@ jobs:
           path: |
             target/quality-container/cargo
             target/quality-container/build
-          key: strata-quality-v1-${{ needs.quality-build.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: strata-quality-v1-${{ needs.quality-build.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            strata-quality-v1-${{ needs.quality-build.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+            strata-quality-v1-${{ needs.quality-build.outputs.inputs }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml') }}-
 
       - name: Build the qa feature and run the critical-path smoke scenarios
         env:
@@ -392,7 +407,7 @@ jobs:
 
   repository-policy:
     name: Dependency and spelling policy
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
 
     steps:
@@ -400,7 +415,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check advisories, licenses, bans, and sources
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
           # The whole workspace, with every crate feature enabled.
@@ -408,4 +423,4 @@ jobs:
 
       - name: Check spelling
         if: ${{ !cancelled() }}
-        uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0

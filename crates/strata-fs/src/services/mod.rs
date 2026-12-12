@@ -11,6 +11,7 @@ pub(crate) mod jobs;
 pub mod letter_bookmarks;
 mod listeners;
 mod mime_type;
+mod mount_errors;
 mod name_field;
 mod native_fs;
 mod navigation_history;
@@ -26,7 +27,7 @@ pub use strata_preview::services::*;
 
 pub use actions::{
     ActionAvailability, ActionCatalog, ActionHandle, ActionLoadFailure, ActionProgram,
-    ActionRegistry, ActionScript, ActionWriteRequest, MatchedAction,
+    ActionRegistry, ActionScript, ActionStoreError, ActionWriteRequest, MatchedAction,
 };
 pub use dropped_content::{
     DroppedFile, MAX_DROPPED_FILE_BYTES, WebLink, has_link_extension, save_dropped_files,
@@ -41,7 +42,8 @@ pub use file_source::{
 pub use file_source::{
     INVALID_NAME_REASON, UNEXPECTED_SYSTEM_ERROR, describes_refused_credentials, error_detail,
     gio_backend_error_message, gio_device_error_message, gio_error_detail, gio_error_message,
-    io_error_detail, io_error_message, sanitize_failure_message, system_error_text,
+    io_error_detail, io_error_message, sanitize_diagnostic_target, sanitize_failure_message,
+    system_error_text,
 };
 pub use item_identity::{Attributes, Evidence, IdentityTraits, InodeNumbers, ItemIdentity, Proof};
 pub use jobs::{
@@ -54,6 +56,10 @@ pub use mime_type::{
     EntryType, FOLDER_TYPE_NAME, OTHER_TYPE_NAME, entry_type, entry_type_description_for_name,
     entry_type_for_name, mime_description_rc,
 };
+pub use mount_errors::{
+    MountStrategy, log_mount_finished, log_mount_started, mount_error_is_authentication_failure,
+    mount_error_is_cancelled, mount_failure_message, mount_result_is_ok, trust_question_result,
+};
 pub use name_field::{Naming, name_field_error, rename_stem_end};
 pub(crate) use native_fs::{
     is_hidden_name, link_target_kind, listed_kind, native_hidden_names, native_kind, symlink_kind,
@@ -61,13 +67,13 @@ pub(crate) use native_fs::{
 pub use navigation_history::NavigationHistory;
 pub use operations::{
     ArchiveFormat, CancelledOperation, CompressRequest, CreateDirectoryRequest, CreateFileRequest,
-    DeleteRequest, ExtractRequest, Holder, KeptCause, KeptItem, LeftoverInside, MoveRecord,
-    NameMode, OperationEvent, OperationProvider, OperationRequestId, PasswordFailure, PasteItem,
-    PasteRequest, PlaceEntryRequest, PlacedSnapshot, RecoverRequest, RenameCause, RenameRecord,
-    RenameRequest, RenamedItem, ReplacedOriginal, RestoreRequest, RestoreSource, RestoreTrashItem,
-    ReviewedLeftover, ShownName, SkippedItem, SpecialKind, TransferConflict, TransferReport,
-    TypedPath, UndoCopyRequest, UndoMergeRequest, UndoMoveItem, UndoMoveRequest, UndoRenameRequest,
-    validate_basename,
+    DeleteBlocker, DeleteRequest, ExtractRequest, Holder, KeptCause, KeptItem, LeftoverInside,
+    MoveRecord, NameMode, OperationEvent, OperationProvider, OperationRequestId, PasswordFailure,
+    PasteItem, PasteRequest, PlaceEntryRequest, PlacedSnapshot, RecoverRequest, RenameCause,
+    RenameRecord, RenameRequest, RenamedItem, ReplacedOriginal, RestoreRequest, RestoreSource,
+    RestoreTrashItem, ReviewedLeftover, ShownName, SkippedItem, SpecialKind, TransferConflict,
+    TransferReport, TypedPath, UndoCopyRequest, UndoMergeRequest, UndoMoveItem, UndoMoveRequest,
+    UndoRenameRequest, validate_basename,
 };
 pub use path_match::{PathMatcher, PathQuery};
 pub use remote_download::{

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::ffi::OsStr;
+use std::{borrow::Cow, ffi::OsStr};
 
 use rune::{El, Tx};
 use strata_components::{
     contract::EntryId,
-    rename::{By, RenameEditor, RenameIntent, RenameState},
+    rename::{By, Initial, RenameEditor, RenameIntent, RenameState},
 };
 use strata_core::{
     i18n::tr,
@@ -21,7 +21,7 @@ use crate::{
     App,
     commands::{Action, Call, Holds, Keys, On, Outcome, Stage},
     new_item, rename_failed, shell,
-    slots::{Frame, Listener, Part, Place, Setup, View},
+    slots::{Frame, Listener, Part, Place, RenameStart, Setup, View},
 };
 
 /// How a rename the browser was asked for ended.
@@ -79,6 +79,8 @@ pub(crate) struct Rename {
     pub(crate) state: RenameState,
     editing: Option<Editing>,
     asked: Option<Asked>,
+    /// Optimistic label override for a committed plain rename ([`optimistic`]).
+    optimistic: Option<optimistic::Pending>,
     /// A completed rename whose row waits to be shown ([`shown`]).
     shown: Option<shown::Pending>,
     label: String,
@@ -96,6 +98,7 @@ impl Rename {
             state: RenameState::new(),
             editing: None,
             asked: None,
+            optimistic: None,
             shown: None,
             label: tr("Rename"),
         }
@@ -110,6 +113,11 @@ impl Rename {
     /// Whether a rename waits for the browser's answer (`rename_operation_pending`).
     fn pending(&self) -> bool {
         self.asked.is_some()
+    }
+
+    /// Whether an inline rename is open or a rename commit waits for the browser's answer.
+    pub(crate) fn holds_freshness(&self) -> bool {
+        self.state.is_open() || self.editing.is_some() || self.pending()
     }
 }
 
@@ -178,6 +186,8 @@ pub(crate) fn editor(app: &App) -> RenameEditor<App> {
     )
     .validate(|app: &App, _, name| app.rename.error(name))
     .label(|app: &App, _| app.rename.label.clone())
+    .message_boundary(shell::files_boundary(app))
+    .field_menu(false)
     .on_intent(heard);
     // The keyboard goes back to the view: a column takes none of its own.
     match shell::view_focus(app) {
@@ -191,6 +201,11 @@ pub(crate) fn can_rename(entry: &FileEntry) -> bool {
         .location
         .uri_value()
         .is_some_and(|uri| uri.starts_with("trash:"))
+}
+
+/// The optimistic display name shown for `id` while its plain inline rename settles.
+pub(crate) fn pending_name(app: &App, id: EntryId) -> Option<&str> {
+    optimistic::name(app, id)
 }
 
 /// The view the editor edits in: the rows it opens on and moves between.
@@ -212,14 +227,47 @@ fn naming_of(entry: &FileEntry) -> Naming {
     }
 }
 
-fn open(app: &mut App, depth: usize, entry: FileEntry, naming: Naming, tx: &mut Tx) -> bool {
+fn initial_name(entry: &FileEntry) -> Cow<'_, str> {
+    if entry.location.native_path().is_some() && !entry.native_name.is_empty() {
+        entry.native_name.to_string_lossy()
+    } else {
+        Cow::Borrowed(&entry.display_name)
+    }
+}
+
+struct Target {
+    depth: usize,
+    entry: FileEntry,
+    naming: Naming,
+    initial: Initial,
+}
+
+fn open(app: &mut App, target: Target, tx: &mut Tx) -> bool {
+    let Target {
+        depth,
+        entry,
+        naming,
+        initial: selection,
+    } = target;
     let Some(view) = host(app).filter(|_| can_rename(&entry)) else {
         return false;
     };
     let id = shell::id_of(app, &entry.location);
+    optimistic::clear_for(app, id);
     // An edit still open ends for this one, and keeps its name: nothing to act on.
-    let Some(_ended) = (view.editing.begin)(app, (depth, id), tx) else {
+    let initial = initial_name(&entry).into_owned();
+    let start = RenameStart {
+        at: (depth, id),
+        name: &initial,
+        initial: selection,
+    };
+    let Some(_ended) = (view.editing.begin)(app, start, tx) else {
         return false;
+    };
+    let naming = if entry.location.native_path().is_some() {
+        naming
+    } else {
+        Naming::Single
     };
     app.rename.editing = Some(Editing {
         depth,
@@ -228,6 +276,7 @@ fn open(app: &mut App, depth: usize, entry: FileEntry, naming: Naming, tx: &mut 
         naming,
     });
     hold(app, view, true);
+    shell::sync_freshness_hold(app);
     true
 }
 
@@ -240,7 +289,16 @@ fn begin_focused(app: &mut App, tx: &mut Tx) -> bool {
         return match crate::filter::targets::under_cursor(app) {
             Some((depth, entry)) => {
                 let naming = naming_of(&entry);
-                open(app, depth, entry, naming, tx)
+                open(
+                    app,
+                    Target {
+                        depth,
+                        entry,
+                        naming,
+                        initial: Initial::Stem,
+                    },
+                    tx,
+                )
             }
             None => false,
         };
@@ -248,7 +306,16 @@ fn begin_focused(app: &mut App, tx: &mut Tx) -> bool {
     match app.browser.rename_item() {
         Some((depth, _, entry)) => {
             let naming = naming_of(&entry);
-            open(app, depth, entry, naming, tx)
+            open(
+                app,
+                Target {
+                    depth,
+                    entry,
+                    naming,
+                    initial: Initial::Stem,
+                },
+                tx,
+            )
         }
         None => false,
     }
@@ -261,7 +328,16 @@ pub(crate) fn begin_on(app: &mut App, depth: usize, id: EntryId, tx: &mut Tx) {
     new_item::cancel(app);
     if let Some(entry) = entry_of(app, depth, id) {
         let naming = naming_of(&entry);
-        open(app, depth, entry, naming, tx);
+        open(
+            app,
+            Target {
+                depth,
+                entry,
+                naming,
+                initial: Initial::Stem,
+            },
+            tx,
+        );
     }
 }
 
@@ -280,7 +356,17 @@ pub(crate) fn begin_new_item(
     naming: Naming,
     tx: &mut Tx,
 ) -> bool {
-    !app.rename.pending() && open(app, depth, entry, naming, tx)
+    !app.rename.pending()
+        && open(
+            app,
+            Target {
+                depth,
+                entry,
+                naming,
+                initial: Initial::All,
+            },
+            tx,
+        )
 }
 
 pub(crate) fn cancel(app: &mut App, tx: &mut Tx) {
@@ -288,6 +374,7 @@ pub(crate) fn cancel(app: &mut App, tx: &mut Tx) {
     for intent in polled.intents {
         heard(app, intent, tx);
     }
+    shell::sync_freshness_hold(app);
 }
 
 fn wanted(editing: &Editing, typed: &str) -> Option<Wanted> {
@@ -308,7 +395,7 @@ fn wanted(editing: &Editing, typed: &str) -> Option<Wanted> {
         Some(path) => path.name,
         None => typed.to_owned(),
     };
-    let changed = name != entry.display_name && validate_basename(&name).is_ok();
+    let changed = name != initial_name(entry).as_ref() && validate_basename(&name).is_ok();
     changed.then_some(Wanted::Name(name))
 }
 
@@ -320,15 +407,22 @@ fn ask(app: &mut App, editing: Editing, typed: String) {
     let Some(wanted) = wanted(&editing, &typed) else {
         // A folder made for a selection keeps the name it was made with.
         app.browser.clear_group_folder();
+        shell::sync_freshness_hold(app);
         return;
     };
-    let renamed = match &wanted {
-        Wanted::Name(name) => editing
-            .entry
-            .location
-            .parent()
-            .and_then(|folder| folder.child(OsStr::new(name))),
-        Wanted::Path(_) => None,
+    let parent = editing.entry.location.parent();
+    let request_at_ask = parent
+        .as_ref()
+        .and_then(|folder| app.browser.open_depth(folder))
+        .and_then(|depth| app.browser.column_request_id(depth));
+    let (plain_name, renamed) = match &wanted {
+        Wanted::Name(name) => (
+            Some(name.clone()),
+            parent
+                .as_ref()
+                .and_then(|folder| folder.child(OsStr::new(name))),
+        ),
+        Wanted::Path(_) => (None, None),
     };
     let entry = editing.entry.clone();
     let new_item = editing.naming == Naming::NewItem;
@@ -342,6 +436,11 @@ fn ask(app: &mut App, editing: Editing, typed: String) {
     };
     if request.is_some() {
         crate::filter::follow_renamed(app, &editing.entry.location, renamed.as_ref());
+        if let Some(name) = plain_name {
+            optimistic::start(app, editing.id, parent, name, request_at_ask);
+        } else {
+            optimistic::clear(app);
+        }
     }
     app.rename.asked = Some(Asked {
         request,
@@ -350,6 +449,7 @@ fn ask(app: &mut App, editing: Editing, typed: String) {
         renamed,
         advanced: false,
     });
+    shell::sync_freshness_hold(app);
 }
 
 pub(crate) fn start_typed_rename(app: &mut App, depth: usize, entry: FileEntry, typed: String) {
@@ -389,7 +489,16 @@ fn advance(app: &mut App, (depth, id): (usize, EntryId), step: isize, tx: &mut T
     }
     if let Some(entry) = entry_of(app, depth, next) {
         let naming = naming_of(&entry);
-        open(app, depth, entry, naming, tx);
+        open(
+            app,
+            Target {
+                depth,
+                entry,
+                naming,
+                initial: Initial::Stem,
+            },
+            tx,
+        );
     }
 }
 
@@ -400,6 +509,7 @@ pub(crate) fn heard(app: &mut App, intent: RenameIntent, tx: &mut Tx) {
     }
     let step = intent.by().and_then(By::step);
     let Some(editing) = app.rename.editing.take() else {
+        shell::sync_freshness_hold(app);
         return;
     };
     if let Some(view) = host(app) {
@@ -415,18 +525,25 @@ pub(crate) fn heard(app: &mut App, intent: RenameIntent, tx: &mut Tx) {
     if let Some(step) = step {
         advance(app, from, step, tx);
     }
+    shell::sync_freshness_hold(app);
     shell::settle(app, tx);
 }
 
 fn tick(app: &mut App, tx: &mut Tx) -> bool {
     let Some(view) = host(app) else {
+        shell::sync_freshness_hold(app);
         return false;
     };
+    app.rename
+        .state
+        .hold(crate::menus::field_menu_open(app, tx));
     let polled = (view.editing.tick)(app);
     for intent in polled.intents {
         heard(app, intent, tx);
     }
-    polled.changed | shown::tick(app, tx)
+    let changed = polled.changed | shown::tick(app, tx) | optimistic::tick(app, tx);
+    shell::sync_freshness_hold(app);
+    changed
 }
 
 pub(crate) fn commit(app: &mut App, tx: &mut Tx) {
@@ -434,6 +551,7 @@ pub(crate) fn commit(app: &mut App, tx: &mut Tx) {
     for intent in polled.intents {
         heard(app, intent, tx);
     }
+    shell::sync_freshness_hold(app);
 }
 
 /// The rename the browser answers, when it is the one it was last asked for.
@@ -461,6 +579,7 @@ fn completed(app: &mut App, asked: &Asked, tx: &mut Tx) {
 }
 
 fn failed(app: &mut App, asked: &Asked, message: String, tx: &mut Tx) {
+    optimistic::clear_for(app, asked.editing.id);
     crate::filter::forget_renamed(app, &asked.editing.entry.location, asked.renamed.as_ref());
     app.browser
         .clear_group_folder_for(&asked.editing.entry.location);
@@ -483,11 +602,13 @@ fn answered(app: &mut App, answer: Answer, tx: &mut Tx) {
     match answer {
         Answer::Completed(request) => {
             if let Some(asked) = asked_for(app, Some(request)) {
+                optimistic::mark_completed(app, asked.editing.id, tx);
                 completed(app, &asked, tx);
             }
         }
         Answer::Abandoned(request) => {
             if let Some(asked) = asked_for(app, Some(request)) {
+                optimistic::clear_for(app, asked.editing.id);
                 crate::filter::forget_renamed(
                     app,
                     &asked.editing.entry.location,
@@ -502,8 +623,10 @@ fn answered(app: &mut App, answer: Answer, tx: &mut Tx) {
             None => rename_failed::show(app, message),
         },
     }
+    shell::sync_freshness_hold(app);
 }
 
+mod optimistic;
 mod shown;
 
 #[cfg(test)]
