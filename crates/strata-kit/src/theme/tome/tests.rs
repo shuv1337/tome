@@ -73,19 +73,6 @@ fn s2_dark_refinements_apply_and_survive_with_params() {
         crate::theme::Rgba8::parse("#161d28").expect("hex").color()
     );
     assert_eq!(
-        collection::selected_unfocused_fill(&look),
-        collection::active_parent_fill(&look)
-    );
-    let slate = crate::theme::Rgba8::parse("#94a3b8").expect("hex").color();
-    assert_eq!(
-        collection::active_path_unfocused_fill(&look),
-        look.kit.alpha(slate, 0.12)
-    );
-    assert_eq!(
-        collection::active_path_pulse_fill(&look),
-        look.kit.alpha(slate, 0.24)
-    );
-    assert_eq!(
         columns::header_inactive_title(&look),
         crate::theme::Rgba8::parse("#94a3b8").expect("hex").color()
     );

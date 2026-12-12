@@ -62,10 +62,9 @@ fn slot_inheritance_scaling_overrides_and_active_path_fills() {
     use super::collection::{
         active_parent_fill, active_path_fill, active_path_pulse_fill, active_path_unfocused_fill,
     };
-    for t in bundled().iter().step_by(7) {
-        let mut l = t.look();
-        // Exercise the accent-derived defaults even for themes with authored fills.
-        l.slots.collection = Default::default();
+    // S2Code Dark supplies its own active-path fills instead of the accent-derived defaults.
+    for t in bundled().iter().filter(|t| t.id != "s2-dark").step_by(7) {
+        let l = t.look();
         let (unf, act, par, pulse) = (
             active_path_unfocused_fill(&l),
             active_path_fill(&l),

@@ -271,7 +271,7 @@ fn current_notes_toggle(ctx: PageCtx<'_>, (title, summary): (&str, &str), expand
         .child(copy)
         .child(
             icon(look.icon(chevron), fonts::icon_size(look, 16.0))
-                .color(kit.alpha(kit.c.icon_accent, 0.65))
+                .color(kit.alpha(strata_kit::slots::chrome::action_icon(look), 0.65))
                 .a11y_hidden(),
         )
         .on_press_tx(on_toggle_current_notes);

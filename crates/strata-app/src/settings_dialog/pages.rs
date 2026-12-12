@@ -182,7 +182,7 @@ fn about_link_row(ctx: PageCtx<'_>, spec: AboutLink) -> Option<El> {
     }
     let look = &ctx.app.look;
     let kit = &look.kit;
-    let icon_color = kit.alpha(kit.c.icon_accent, 0.65);
+    let icon_color = kit.alpha(strata_kit::slots::chrome::action_icon(look), 0.65);
     let label = tr(spec.label);
     let leading = icon(look.icon(spec.icon), fonts::icon_size(look, 18.0))
         .color(icon_color)
