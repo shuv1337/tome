@@ -131,12 +131,18 @@ verify its input label and platform, and record it locally. They **never
 automatically build images or fetch distribution packages**. A missing publication
 fails with an actionable message rather than silently bootstrapping.
 
-When intentionally updating the environment, or before its first publication,
-explicitly build the local base once:
+If your checkout needs an unpublished base (for example, after changing
+`tests/container/`), prefer dispatching the publisher after merge:
 
 ```bash
-STRATA_CONTAINER_ENGINE=podman python3 scripts/image_base.py build
-./scripts/qa.sh
+gh workflow run test-image.yml --repo shuv1337/tome --ref strata-next
+```
+
+If you need the base locally before publication, build it outside any shared
+Cargo build lock. Set a deadline because the dated Arch archive can be throttled:
+
+```bash
+timeout 45m python3 scripts/image_base.py build
 ```
 
 The build makes the recipe's `dependencies` stage, the one the publisher pushes
@@ -821,14 +827,15 @@ failure. CI does not run `scripts/qa-mutation.sh`.
 ### Persistent published environments
 
 `Publish the pinned test image` (`test-image.yml`) publishes
-`ghcr.io/lgse/strata-test-image` from trusted `main` when `tests/container/`,
-Cargo manifests, or `.dockerignore` change, or on manual dispatch. The image
+`ghcr.io/shuv1337/tome-test-image` from `strata-next` or `main` when its
+inputs change or on manual dispatch. The image
 holds the pinned Arch Linux snapshot, Rust toolchain, runtime/compositor
 packages, and locked Cargo dependencies (with stubbed workspace manifests
 cleaned after precompiling dependencies).
 
-Only the trusted `main` publisher holds `packages: write`; PR CI pulls
-anonymously and builds an attempt-scoped candidate environment only when a PR
+Only the trusted publisher holds `packages: write`. After the first publication,
+make the GHCR package public for anonymous pulls and rerun the publisher to
+verify access. PR CI builds an attempt-scoped candidate environment only when a PR
 deliberately edits `tests/container/`.
 
 ### Maintaining behavioral coverage

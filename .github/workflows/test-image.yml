@@ -25,14 +25,22 @@ concurrency:
 jobs:
   publish:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/strata-next'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
     env:
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
     steps:
+      - name: Verify the published image account
+        run: |
+          account="$(id -u):$(id -g)"
+          if [ "$account" != "1001:1001" ]; then
+            echo "::error::Runner UID:GID is $account. scripts/image_base.py ensure requires 1001:1001 for the published image tag."
+            exit 1
+          fi
+
       - name: Check out trusted branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
