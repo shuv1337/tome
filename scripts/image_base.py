@@ -57,8 +57,11 @@ def ensure_base(engine, repository=REPOSITORY):
         result = subprocess.run([engine, "pull", "--platform=linux/amd64", remote],
                                 stdout=sys.stderr, check=False)
         if result.returncode:
-            raise ValueError(f"published base unavailable: {remote}. After merge, run "
-                             f"`gh workflow run test-image.yml --repo {image_repo} --ref strata-next` "
+            if image_repo == DEFAULT_IMAGE_REPOSITORY:
+                publish = f"Run `gh workflow run test-image.yml --repo {image_repo} --ref strata-next`"
+            else:
+                publish = f"Publish the matching environment from {image_repo}'s trusted branch"
+            raise ValueError(f"published base unavailable: {remote}. {publish} "
                              "or explicitly build locally with `timeout 45m python3 scripts/image_base.py build` "
                              "outside any shared Cargo build lock")
         image = inspect(engine, remote)

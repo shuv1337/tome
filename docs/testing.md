@@ -131,8 +131,9 @@ verify its input label and platform, and record it locally. They **never
 automatically build images or fetch distribution packages**. A missing publication
 fails with an actionable message rather than silently bootstrapping.
 
-If your checkout needs an unpublished base (for example, after changing
-`tests/container/`), prefer dispatching the publisher after merge:
+When a merge into `strata-next` changes image inputs such as `tests/container/`,
+the push triggers the publisher automatically. Use this command to retry
+publication or publish the first base manually:
 
 ```bash
 gh workflow run test-image.yml --repo shuv1337/tome --ref strata-next
@@ -827,16 +828,16 @@ failure. CI does not run `scripts/qa-mutation.sh`.
 ### Persistent published environments
 
 `Publish the pinned test image` (`test-image.yml`) publishes
-`ghcr.io/shuv1337/tome-test-image` from `strata-next` or `main` when its
-inputs change or on manual dispatch. The image
-holds the pinned Arch Linux snapshot, Rust toolchain, runtime/compositor
-packages, and locked Cargo dependencies (with stubbed workspace manifests
-cleaned after precompiling dependencies).
+`ghcr.io/shuv1337/tome-test-image` from `strata-next` when its inputs change
+or on manual dispatch. The image holds the pinned Arch Linux snapshot,
+Rust toolchain, runtime/compositor packages, and locked Cargo dependencies
+(with stubbed workspace manifests cleaned after precompiling dependencies).
 
 Only the trusted publisher holds `packages: write`. After the first publication,
 make the GHCR package public for anonymous pulls and rerun the publisher to
-verify access. PR CI builds an attempt-scoped candidate environment only when a PR
-deliberately edits `tests/container/`.
+verify access. If the published base is unavailable, PR CI builds a candidate
+for that run only when the PR changes `tests/container/` or
+`.github/workflows/test-image.yml`.
 
 ### Maintaining behavioral coverage
 
