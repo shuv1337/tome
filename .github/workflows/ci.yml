@@ -17,7 +17,7 @@ concurrency:
 jobs:
   quality-build:
     name: Quality build and lint
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 20
     outputs:
@@ -184,7 +184,7 @@ jobs:
     name: Rust tests shard ${{ matrix.shard }}
     if: ${{ github.event_name != 'push' }}
     needs: quality-build
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -340,7 +340,7 @@ jobs:
     name: QA smoke
     needs: quality-build
     if: ${{ github.event_name != 'push' && github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Check out repository
