@@ -185,7 +185,7 @@ jobs:
     if: ${{ github.event_name != 'push' }}
     needs: quality-build
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -223,8 +223,8 @@ jobs:
           STRATA_QUALITY_IMAGE: ${{ needs.quality-build.outputs.environment_image }}
           STRATA_QUALITY_TASK: shard
           STRATA_QUALITY_SHARD: ${{ matrix.shard }}
-        # Use one lane per two vCPUs on the 4-vCPU runner to limit contention in timing-sensitive tests.
-        run: ./scripts/quality.sh test --jobs 2
+        # Four shards run in parallel. One lane keeps timing-sensitive offscreen tests from competing.
+        run: ./scripts/quality.sh test --jobs 1
 
       # Lane logs are written as tests run, so they explain a shard that hit its timeout too.
       - name: Share quality reports and logs even on failure

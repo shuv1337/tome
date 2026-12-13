@@ -246,10 +246,10 @@ ignored tests) and assigns every entry longest-first across four shards using
 the weights in `scripts/quality-durations.json`. Unknown tests receive a
 one-second weight and always participate.
 
-Each **Rust tests shard N** verifies the checkout revision, source fingerprint,
-image inputs, executable checksums, and libtest inventory before running its
-assigned tests across parallel headless lanes with no display and an unreachable
-session bus. The runner checks libtest's actual selection and
+The four **Rust tests shard N** jobs run in parallel. Each verifies the checkout
+revision, source fingerprint, image inputs, executable checksums, and libtest
+inventory before running its assigned tests in one headless lane with no display
+and an unreachable session bus. The runner checks libtest's actual selection and
 final passed/ignored counts before writing a success receipt; nonzero exits,
 empty runnable shards, or changed inventories fail.
 
@@ -263,7 +263,7 @@ To reproduce the CI shard handoff locally in the pinned container:
 ```bash
 STRATA_QUALITY_TASK=build ./scripts/quality.sh test
 for shard in 0 1 2 3; do
-  STRATA_QUALITY_TASK=shard STRATA_QUALITY_SHARD="$shard" ./scripts/quality.sh test
+  STRATA_QUALITY_TASK=shard STRATA_QUALITY_SHARD="$shard" ./scripts/quality.sh test --jobs 1
 done
 python3 scripts/quality_ci.py verify
 ```
