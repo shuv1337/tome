@@ -123,9 +123,10 @@ desktop or an inherited session bus.
 
 ### The pinned test image
 
-The container runners prefer Podman when available; select an engine explicitly with
-`STRATA_CONTAINER_ENGINE=podman` or `docker`. CI explicitly selects Docker; an
-image in one engine's store is not visible to the other. Normal runs verify and
+The container runners prefer Podman when available. Select an engine explicitly with
+`STRATA_CONTAINER_ENGINE=podman` or `docker`. CI uses rootless Podman for QA smoke
+and Docker for the quality build, Rust shards, and manual full QA. Each engine
+has its own image store. Normal runs verify and
 reuse the local base image. If missing, they pull the published environment once,
 verify its input label and platform, and record it locally. They **never
 automatically build images or fetch distribution packages**. A missing publication

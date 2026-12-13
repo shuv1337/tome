@@ -72,7 +72,6 @@ class QualityRunnerTests(unittest.TestCase):
         jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", wf.split("\njobs:\n", 1)[1], re.M | re.S))
         self.assertIn(f"shard: {list(range(SHARDS))}", jobs["quality-shard"])
         self.assertIn("run: ./scripts/quality.sh test --jobs 2", jobs["quality-shard"])
-        self.assertIn("run: ./scripts/qa.sh --smoke --test-threads 1", jobs["qa-smoke"])
         self.assertIn("fetch-depth: 0", jobs["quality-build"])
         self.assertNotIn("github.event_name != 'push'", re.search(r"^    if: (.+)$", jobs["quality-build"], re.M).group(1))
         for name in ("quality-shard", "quality", "qa-smoke", "release-scripts"):

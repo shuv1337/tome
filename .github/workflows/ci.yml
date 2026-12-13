@@ -350,7 +350,7 @@ jobs:
         if: needs.quality-build.outputs.candidate != 'true'
         env:
           IMAGE: ${{ needs.quality-build.outputs.environment_image }}
-        run: docker pull --platform=linux/amd64 "$IMAGE"
+        run: podman pull --platform=linux/amd64 "$IMAGE"
 
       - name: Download an unpublished candidate environment
         if: needs.quality-build.outputs.candidate == 'true'
@@ -361,7 +361,7 @@ jobs:
 
       - name: Load the unpublished candidate
         if: needs.quality-build.outputs.candidate == 'true'
-        run: zstd -dc target/quality-environment/image.tar.zst | docker load
+        run: zstd -dc target/quality-environment/image.tar.zst | podman load
 
       - name: Restore the quality build's Cargo cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -375,10 +375,10 @@ jobs:
 
       - name: Build the qa feature and run the critical-path smoke scenarios
         env:
-          STRATA_CONTAINER_ENGINE: docker
+          STRATA_CONTAINER_ENGINE: podman
           STRATA_TEST_IMAGE: ${{ needs.quality-build.outputs.environment_image }}
           STRATA_TEST_CARGO_CACHE: target/quality-container
-        run: ./scripts/qa.sh --smoke --test-threads 1
+        run: ./scripts/qa.sh --smoke
 
       - name: Confirm a qa build contains the text the release check rejects
         run: |
