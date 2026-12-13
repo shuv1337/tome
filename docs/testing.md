@@ -123,9 +123,10 @@ desktop or an inherited session bus.
 
 ### The pinned test image
 
-The container runners prefer Podman when available; select an engine explicitly with
-`STRATA_CONTAINER_ENGINE=podman` or `docker`. CI explicitly selects Docker; an
-image in one engine's store is not visible to the other. Normal runs verify and
+The container runners prefer Podman when available. Select an engine explicitly with
+`STRATA_CONTAINER_ENGINE=podman` or `docker`. CI uses rootless Podman for QA smoke
+and Docker for the quality build, Rust shards, and manual full QA. Each engine
+has its own image store. Normal runs verify and
 reuse the local base image. If missing, they pull the published environment once,
 verify its input label and platform, and record it locally. They **never
 automatically build images or fetch distribution packages**. A missing publication
@@ -245,10 +246,10 @@ ignored tests) and assigns every entry longest-first across four shards using
 the weights in `scripts/quality-durations.json`. Unknown tests receive a
 one-second weight and always participate.
 
-Each **Rust tests shard N** verifies the checkout revision, source fingerprint,
-image inputs, executable checksums, and libtest inventory before running its
-assigned tests across parallel headless lanes with no display and an unreachable
-session bus. The runner checks libtest's actual selection and
+The four **Rust tests shard N** jobs run in parallel. Each verifies the checkout
+revision, source fingerprint, image inputs, executable checksums, and libtest
+inventory before running its assigned tests in one headless lane with no display
+and an unreachable session bus. The runner checks libtest's actual selection and
 final passed/ignored counts before writing a success receipt; nonzero exits,
 empty runnable shards, or changed inventories fail.
 
@@ -262,7 +263,7 @@ To reproduce the CI shard handoff locally in the pinned container:
 ```bash
 STRATA_QUALITY_TASK=build ./scripts/quality.sh test
 for shard in 0 1 2 3; do
-  STRATA_QUALITY_TASK=shard STRATA_QUALITY_SHARD="$shard" ./scripts/quality.sh test
+  STRATA_QUALITY_TASK=shard STRATA_QUALITY_SHARD="$shard" ./scripts/quality.sh test --jobs 1
 done
 python3 scripts/quality_ci.py verify
 ```

@@ -172,8 +172,9 @@ fn ext_offer(path: &Path, serial: u64) -> P1Offer {
     o
 }
 fn dwell(h: &mut Offscreen, secs: f64) {
-    h.runtime().frame(secs);
-    h.turn();
+    h.step_virtual(secs);
+    // Pump callbacks without adding frame processing time to the hover.
+    h.step_virtual(0.0);
 }
 struct DragGuard;
 impl Drop for DragGuard {

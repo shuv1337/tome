@@ -17,7 +17,7 @@ concurrency:
 jobs:
   quality-build:
     name: Quality build and lint
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 20
     outputs:
@@ -184,8 +184,8 @@ jobs:
     name: Rust tests shard ${{ matrix.shard }}
     if: ${{ github.event_name != 'push' }}
     needs: quality-build
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -223,8 +223,8 @@ jobs:
           STRATA_QUALITY_IMAGE: ${{ needs.quality-build.outputs.environment_image }}
           STRATA_QUALITY_TASK: shard
           STRATA_QUALITY_SHARD: ${{ matrix.shard }}
-        # Three concurrent lanes on the 4-vCPU runner; at one per CPU, load-sensitive tests start to fail.
-        run: ./scripts/quality.sh test --jobs 3
+        # Four shards run in parallel. One lane keeps timing-sensitive offscreen tests from competing.
+        run: ./scripts/quality.sh test --jobs 1
 
       # Lane logs are written as tests run, so they explain a shard that hit its timeout too.
       - name: Share quality reports and logs even on failure
@@ -340,7 +340,7 @@ jobs:
     name: QA smoke
     needs: quality-build
     if: ${{ github.event_name != 'push' && github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Check out repository
@@ -350,7 +350,7 @@ jobs:
         if: needs.quality-build.outputs.candidate != 'true'
         env:
           IMAGE: ${{ needs.quality-build.outputs.environment_image }}
-        run: docker pull --platform=linux/amd64 "$IMAGE"
+        run: podman pull --platform=linux/amd64 "$IMAGE"
 
       - name: Download an unpublished candidate environment
         if: needs.quality-build.outputs.candidate == 'true'
@@ -361,7 +361,7 @@ jobs:
 
       - name: Load the unpublished candidate
         if: needs.quality-build.outputs.candidate == 'true'
-        run: zstd -dc target/quality-environment/image.tar.zst | docker load
+        run: zstd -dc target/quality-environment/image.tar.zst | podman load
 
       - name: Restore the quality build's Cargo cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -375,7 +375,7 @@ jobs:
 
       - name: Build the qa feature and run the critical-path smoke scenarios
         env:
-          STRATA_CONTAINER_ENGINE: docker
+          STRATA_CONTAINER_ENGINE: podman
           STRATA_TEST_IMAGE: ${{ needs.quality-build.outputs.environment_image }}
           STRATA_TEST_CARGO_CACHE: target/quality-container
         run: ./scripts/qa.sh --smoke
