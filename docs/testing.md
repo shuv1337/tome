@@ -131,12 +131,19 @@ verify its input label and platform, and record it locally. They **never
 automatically build images or fetch distribution packages**. A missing publication
 fails with an actionable message rather than silently bootstrapping.
 
-When intentionally updating the environment, or before its first publication,
-explicitly build the local base once:
+When a merge into `strata-next` changes image inputs such as `tests/container/`,
+the push triggers the publisher automatically. Use this command to retry
+publication or publish the first base manually:
 
 ```bash
-STRATA_CONTAINER_ENGINE=podman python3 scripts/image_base.py build
-./scripts/qa.sh
+gh workflow run test-image.yml --repo shuv1337/tome --ref strata-next
+```
+
+If you need the base locally before publication, build it outside any shared
+Cargo build lock. Set a deadline because the dated Arch archive can be throttled:
+
+```bash
+timeout 45m python3 scripts/image_base.py build
 ```
 
 The build makes the recipe's `dependencies` stage, the one the publisher pushes
@@ -821,15 +828,16 @@ failure. CI does not run `scripts/qa-mutation.sh`.
 ### Persistent published environments
 
 `Publish the pinned test image` (`test-image.yml`) publishes
-`ghcr.io/lgse/strata-test-image` from trusted `main` when `tests/container/`,
-Cargo manifests, or `.dockerignore` change, or on manual dispatch. The image
-holds the pinned Arch Linux snapshot, Rust toolchain, runtime/compositor
-packages, and locked Cargo dependencies (with stubbed workspace manifests
-cleaned after precompiling dependencies).
+`ghcr.io/shuv1337/tome-test-image` from `strata-next` when its inputs change
+or on manual dispatch. The image holds the pinned Arch Linux snapshot,
+Rust toolchain, runtime/compositor packages, and locked Cargo dependencies
+(with stubbed workspace manifests cleaned after precompiling dependencies).
 
-Only the trusted `main` publisher holds `packages: write`; PR CI pulls
-anonymously and builds an attempt-scoped candidate environment only when a PR
-deliberately edits `tests/container/`.
+Only the trusted publisher holds `packages: write`. After the first publication,
+make the GHCR package public for anonymous pulls and rerun the publisher to
+verify access. If the published base is unavailable, PR CI builds a candidate
+for that run only when the PR changes `tests/container/` or
+`.github/workflows/test-image.yml`.
 
 ### Maintaining behavioral coverage
 

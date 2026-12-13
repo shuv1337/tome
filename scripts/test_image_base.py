@@ -27,17 +27,36 @@ class LocalBaseTests(unittest.TestCase):
             ensure_base("podman")
         self.assertEqual(run.call_args.args[0][:2], ["podman", "tag"])
 
-        with patch("image_base.inspect", side_effect=[None, None, valid_image()]), \
+        with patch.dict("os.environ", clear=True), \
+             patch("image_base.inspect", side_effect=[None, None, valid_image()]), \
              patch("image_base.subprocess.run", return_value=Mock(returncode=0)) as run, patch("builtins.print"):
             ensure_base("podman")
         self.assertEqual([c.args[0][1] for c in run.call_args_list], ["pull", "tag"])
-        self.assertIn("-1001-1001", run.call_args_list[0].args[0][-1])
+        self.assertEqual(run.call_args_list[0].args[0][-1],
+                         f"ghcr.io/shuv1337/tome-test-image:base-{image_key()}-linux-amd64-1001-1001")
 
         # Missing publication never silently builds; wrong provenance or runtime-only image fails closed.
-        with patch("image_base.inspect", return_value=None), patch("image_base.subprocess.run", return_value=Mock(returncode=1)) as run, \
-             patch("builtins.print"), self.assertRaisesRegex(ValueError, "explicit local environment build"):
-            ensure_base("podman")
-        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["pull"])
+        for env, repo in [
+            ({}, "shuv1337/tome"),
+            ({"STRATA_TEST_IMAGE_REPOSITORY": "example/tome"}, "example/tome"),
+        ]:
+            with self.subTest(repo=repo), patch.dict("os.environ", env, clear=True), \
+                 patch("image_base.inspect", return_value=None), \
+                 patch("image_base.subprocess.run", return_value=Mock(returncode=1)) as run, \
+                 patch("builtins.print"):
+                with self.assertRaisesRegex(ValueError, "published base unavailable") as error:
+                    ensure_base("podman")
+                self.assertEqual([c.args[0][1] for c in run.call_args_list], ["pull"])
+                remote = f"ghcr.io/{repo}-test-image:base-{image_key()}-linux-amd64-1001-1001"
+                self.assertEqual(run.call_args.args[0][-1], remote)
+                message = str(error.exception)
+                self.assertIn(remote, message)
+                self.assertIn("python3 scripts/image_base.py build", message)
+                if env:
+                    self.assertNotIn("strata-next", message)
+                    self.assertIn("trusted branch", message)
+                else:
+                    self.assertIn("gh workflow run test-image.yml --repo shuv1337/tome --ref strata-next", message)
 
         bad = valid_image()
         bad["Config"]["Labels"]["org.strata.test.inputs"] = "wrong"

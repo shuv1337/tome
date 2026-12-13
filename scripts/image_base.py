@@ -14,6 +14,9 @@ import sys
 from image_inputs import REPOSITORY, dependency_key, image_key
 from image_registry import check_image_labels, references
 
+# Tome's Dockerfile copies vendored Rune, so its image key differs from upstream's.
+DEFAULT_IMAGE_REPOSITORY = "shuv1337/tome"
+
 
 def inspect(engine, reference):
     result = subprocess.run([engine, "image", "inspect", reference],
@@ -45,8 +48,8 @@ def ensure_base(engine, repository=REPOSITORY):
         return verify_image(image, inputs)
     # Published environments use the CI account. The runner supplies its own
     # minimal passwd/group entries and executes with the invoking user's IDs.
-    refs = references(os.environ.get("STRATA_TEST_IMAGE_REPOSITORY", "lgse/strata"),
-                      inputs, dependency_key(repository), 1001, 1001)
+    image_repo = os.environ.get("STRATA_TEST_IMAGE_REPOSITORY", DEFAULT_IMAGE_REPOSITORY)
+    refs = references(image_repo, inputs, dependency_key(repository), 1001, 1001)
     remote = refs["environment_image"]
     image = inspect(engine, remote)
     if image is None:
@@ -54,9 +57,13 @@ def ensure_base(engine, repository=REPOSITORY):
         result = subprocess.run([engine, "pull", "--platform=linux/amd64", remote],
                                 stdout=sys.stderr, check=False)
         if result.returncode:
-            raise ValueError("published base unavailable. Run `python3 scripts/image_base.py build` "
-                             "only when an explicit local environment build is intended; "
-                             "otherwise publish the matching environment first")
+            if image_repo == DEFAULT_IMAGE_REPOSITORY:
+                publish = f"Run `gh workflow run test-image.yml --repo {image_repo} --ref strata-next`"
+            else:
+                publish = f"Publish the matching environment from {image_repo}'s trusted branch"
+            raise ValueError(f"published base unavailable: {remote}. {publish} "
+                             "or explicitly build locally with `timeout 45m python3 scripts/image_base.py build` "
+                             "outside any shared Cargo build lock")
         image = inspect(engine, remote)
     if image is None:
         raise ValueError("the pulled base could not be inspected")
