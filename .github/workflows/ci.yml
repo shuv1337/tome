@@ -223,8 +223,8 @@ jobs:
           STRATA_QUALITY_IMAGE: ${{ needs.quality-build.outputs.environment_image }}
           STRATA_QUALITY_TASK: shard
           STRATA_QUALITY_SHARD: ${{ matrix.shard }}
-        # Three concurrent lanes on the 4-vCPU runner; at one per CPU, load-sensitive tests start to fail.
-        run: ./scripts/quality.sh test --jobs 3
+        # Use one lane per two vCPUs on the 4-vCPU runner to limit contention in timing-sensitive tests.
+        run: ./scripts/quality.sh test --jobs 2
 
       # Lane logs are written as tests run, so they explain a shard that hit its timeout too.
       - name: Share quality reports and logs even on failure
@@ -378,7 +378,7 @@ jobs:
           STRATA_CONTAINER_ENGINE: docker
           STRATA_TEST_IMAGE: ${{ needs.quality-build.outputs.environment_image }}
           STRATA_TEST_CARGO_CACHE: target/quality-container
-        run: ./scripts/qa.sh --smoke
+        run: ./scripts/qa.sh --smoke --test-threads 1
 
       - name: Confirm a qa build contains the text the release check rejects
         run: |
